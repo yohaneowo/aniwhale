@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - name: Typecheck and build (tsc --noEmit && vite build)
+        run: pnpm build
+
+  rust:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      # Tests compare embedded SQL and split embedded Rust source using LF.
+      - name: Preserve LF on the hosted Windows runner
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Use rust-toolchain.toml
+        run: rustup toolchain install --profile minimal --component clippy,rustfmt --no-self-update
+      - name: Check formatting of changed Rust files
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          # Manual runs compare the branch to main, or check the last commit on main.
+          if [[ -z "${BASE:-}" || "$BASE" == 0000000000000000000000000000000000000000 ]]; then
+            BASE=$(git merge-base origin/main HEAD)
+            if [[ "$BASE" == "$(git rev-parse HEAD)" ]]; then
+              BASE=$(git rev-parse --verify --quiet HEAD^ || git rev-parse HEAD)
+            fi
+          fi
+          git diff --name-only -z --diff-filter=ACMR "$BASE" HEAD -- '*.rs' |
+            while IFS= read -r -d '' file; do
+              edition=2021
+              if [[ "$file" == third_party/librqbit-*/** ]]; then edition=2024; fi
+              rustfmt --edition "$edition" --config skip_children=true --check -- "$file"
+            done
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --locked --workspace --all-targets
+      # The upload_cap tests use timed loopback traffic. Isolate them from other BT tests.
+      - run: cargo test --locked -p anime-bt -- --test-threads=1
+      - run: cargo test --locked --workspace --exclude anime-bt --no-fail-fast

@@ -1,0 +1,45 @@
+# AniWhale development in t3code and Orca
+
+`yohaneowo/aniwhale` is a public Rust + Tauri desktop app with a web frontend.
+Use only free GitHub-hosted runners for CI. Never connect MSI or any self-hosted runner.
+For tasks over three steps, keep progress and next steps in the ignored root `TASKS.md`.
+Never put `/target/` in `.worktreeinclude`.
+
+## Quick checks from the repository root (PowerShell)
+
+On Windows use `git clone -c core.autocrlf=false` to keep SQL fixtures in LF and follow `rust-toolchain.toml`.
+Stage new Rust files first. Set `$crate` to each affected crate (`anime-core`, `anime-bt` or `anime-desktop`).
+
+```powershell
+git fetch origin main
+$files = git -c core.quotepath=false diff --name-only --diff-filter=ACMR (git merge-base origin/main HEAD) -- '*.rs'
+foreach ($file in $files) {
+  $edition = if ($file -like 'third_party/librqbit-*/*') { 2024 } else { 2021 }
+  rustfmt --edition $edition --config skip_children=true --check -- $file
+  if ($LASTEXITCODE) { throw "rustfmt failed for $file" }
+}
+$crate = 'anime-core'
+cargo clippy -p $crate --locked --all-targets
+$argsForTests = if ($crate -eq 'anime-bt') { '--test-threads=1' } # timed upload_cap loopback tests
+cargo test -p $crate --locked -- $argsForTests
+```
+
+For `web/` use Node 24 and pnpm 10. Run `pnpm -C web install --frozen-lockfile` on setup or lock changes.
+Run `pnpm -C web typecheck` and `pnpm -C web test <test-file>` with the affected test path.
+Use `pnpm -C web build` for build changes. Leave full cross-platform checks and release packaging to cloud CI.
+
+## Pull requests and local AI review (babysit-pr)
+
+Use `74855079+yohaneowo@users.noreply.github.com` for author and committer on every commit,
+rebase and cherry-pick. Verify with `git log --format='%ae %ce' origin/main..HEAD`. Never merge into main yourself.
+Pick one PR label from another vendor family (`review:opus`, `review:neon`, `review:astra` or `review:hydrogen`).
+Run locally after labeling and after each push, replacing `<number>` with the PR number.
+
+```powershell
+bun run "$env:USERPROFILE\Documents\ai-pr-reviewer\src\cli.ts" --repo yohaneowo/aniwhale --pr <number>
+```
+
+Check the review comment and `AI PR Review` on each SHA. Fix, retest and push until green with zero blockers. No round limit.
+Stop and report immediately on a second consecutive rejection without progress on the same issue,
+a product decision or a review system error.
+Never poll in a large context. Once only CI remains, confirm it started, report the PR URL and status, then exit for the coordinator's `watch-pr`.
