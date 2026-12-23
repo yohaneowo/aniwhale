@@ -78,4 +78,15 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets
       # The upload_cap tests use timed loopback traffic. Isolate them from other BT tests.
       - run: cargo test --locked -p anime-bt -- --test-threads=1
-      - run: cargo test --locked --workspace --exclude anime-bt --no-fail-fast
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+      # Keep temp paths free of 8.3 aliases and let Windows PowerShell 5.1 find its own modules.
+      - name: Test core and desktop
+        shell: cmd
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          set "PSModulePath="
+          cargo test --locked --workspace --exclude anime-bt --no-fail-fast
