@@ -53,7 +53,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Use rust-toolchain.toml
-        run: rustup toolchain install --profile minimal --component clippy,rustfmt --no-self-update
+        run: rustup toolchain install --profile minimal --no-self-update
+      - run: rustup component add clippy rustfmt
       - name: Check formatting of changed Rust files
         shell: bash
         env:
