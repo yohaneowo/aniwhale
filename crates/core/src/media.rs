@@ -1,0 +1,1053 @@
+//! Phase 2A bookkeeping: BT cache items, danmaku matches, file hashes and
+//! the switches that control them. Nothing here is read by the Trakt planner;
+//! a BT episode reaches Trakt only through the same episode event as a local
+//! file ([`bt_end_play`] mirrors [`crate::store::end_play`]).
+
+use crate::db::{now, Db};
+use crate::fs_safe;
+use crate::model::EpisodeEvent;
+use crate::store::{add_event, update_shelf_after_progress, PlayEnd};
+use anyhow::{bail, Context, Result};
+use rusqlite::{params, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+// ------------------------------------------------------------ switches
+
+/// BT on/off. Off unless the owner turned it on (owner 2026-11-27).
+pub const S_BT_ENABLED: &str = "bt_enabled";
+/// Automatic source choice. Off until the owner has filled the blind-choice form.
+pub const S_AUTO_SOURCE: &str = "auto_source";
+/// Danmaku shown (when a source is configured). On by default; per video it
+/// can be switched off too.
+pub const S_DANMAKU_ENABLED: &str = "danmaku_enabled";
+/// The editable scoring table (JSON, see [`crate::sources::score`]).
+pub const S_SOURCE_SCORING: &str = "source_scoring";
+/// Danmaku look (JSON, see [`crate::danmaku::ass::Style`]).
+pub const S_DANMAKU_STYLE: &str = "danmaku_style";
+
+pub fn bt_enabled(db: &Db) -> Result<bool> {
+    Ok(db.setting(S_BT_ENABLED)?.as_deref() == Some("true"))
+}
+
+pub fn auto_source(db: &Db) -> Result<bool> {
+    Ok(db.setting(S_AUTO_SOURCE)?.as_deref() == Some("true"))
+}
+
+pub fn danmaku_enabled(db: &Db) -> Result<bool> {
+    Ok(db.setting(S_DANMAKU_ENABLED)?.as_deref() != Some("false"))
+}
+
+pub fn set_flag(db: &Db, key: &str, on: bool) -> Result<()> {
+    if ![S_BT_ENABLED, S_AUTO_SOURCE, S_DANMAKU_ENABLED].contains(&key) {
+        bail!("不是開關：{key}");
+    }
+    db.set_setting(key, if on { "true" } else { "false" })
+}
+
+// ------------------------------------------------------------ BT items
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BtState {
+    /// picked, never started
+    New,
+    /// in the engine right now (downloading, or still connected while playing)
+    Running,
+    /// taken out of the engine (playback ended, app closed, BT switched off)
+    Stopped,
+    /// the whole file is on disk and checked
+    Complete,
+    Error,
+}
+
+impl BtState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BtState::New => "new",
+            BtState::Running => "running",
+            BtState::Stopped => "stopped",
+            BtState::Complete => "complete",
+            BtState::Error => "error",
+        }
+    }
+    pub fn parse(s: &str) -> Option<BtState> {
+        Some(match s {
+            "new" => BtState::New,
+            "running" => BtState::Running,
+            "stopped" => BtState::Stopped,
+            "complete" => BtState::Complete,
+            "error" => BtState::Error,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BtItem {
+    pub id: i64,
+    pub work_id: Option<i64>,
+    pub episode: Option<u32>,
+    pub site: String,
+    pub title: String,
+    pub parsed: serde_json::Value,
+    pub source_url: String,
+    pub info_hash: Option<String>,
+    pub file_index: Option<usize>,
+    pub file_name: Option<String>,
+    pub file_len: Option<u64>,
+    /// the torrent's folder (inside the cache root)
+    pub dir: String,
+    pub state: BtState,
+    pub have_bytes: u64,
+    pub uploaded_bytes: u64,
+    pub error: Option<String>,
+    pub media_key: Option<String>,
+    pub position_sec: Option<f64>,
+    pub duration_sec: Option<f64>,
+    pub percent: Option<f64>,
+    pub added_at: String,
+    pub updated_at: String,
+}
+
+impl BtItem {
+    /// Where the chosen file lands on disk (once known).
+    pub fn file_path(&self) -> Option<PathBuf> {
+        self.file_name.as_ref().map(|n| Path::new(&self.dir).join(n))
+    }
+    /// The whole file is there and the engine said so.
+    pub fn complete(&self) -> bool {
+        self.state == BtState::Complete && self.file_len.is_some_and(|l| l > 0 && self.have_bytes >= l)
+    }
+}
+
+fn bt_row(r: &Row) -> rusqlite::Result<BtItem> {
+    let state: String = r.get("state")?;
+    let parsed: String = r.get("parsed_json")?;
+    Ok(BtItem {
+        id: r.get("id")?,
+        work_id: r.get("work_id")?,
+        episode: r.get::<_, Option<i64>>("episode")?.map(|e| e as u32),
+        site: r.get("site")?,
+        title: r.get("title")?,
+        parsed: serde_json::from_str(&parsed).unwrap_or(serde_json::Value::Null),
+        source_url: r.get("source_url")?,
+        info_hash: r.get("info_hash")?,
+        file_index: r.get::<_, Option<i64>>("file_index")?.map(|i| i as usize),
+        file_name: r.get("file_name")?,
+        file_len: r.get::<_, Option<i64>>("file_len")?.map(|l| l as u64),
+        dir: r.get("dir")?,
+        state: BtState::parse(&state).unwrap_or(BtState::Error),
+        have_bytes: r.get::<_, i64>("have_bytes")? as u64,
+        uploaded_bytes: r.get::<_, i64>("uploaded_bytes")? as u64,
+        error: r.get("error")?,
+        media_key: r.get("media_key")?,
+        position_sec: r.get("position_sec")?,
+        duration_sec: r.get("duration_sec")?,
+        percent: r.get("percent")?,
+        added_at: r.get("added_at")?,
+        updated_at: r.get("updated_at")?,
+    })
+}
+
+/// What the owner picked: one release for one episode of one work.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewBtItem {
+    pub work_id: Option<i64>,
+    pub episode: Option<u32>,
+    pub site: String,
+    pub title: String,
+    pub parsed: serde_json::Value,
+    pub source_url: String,
+    pub info_hash: Option<String>,
+}
+
+/// The folder of a release inside the cache root: by info hash when known
+/// (the same release is one folder whoever picked it), else a fresh name.
+pub fn item_dir(cache_root: &Path, info_hash: Option<&str>) -> PathBuf {
+    match info_hash.filter(|h| is_info_hash(h)) {
+        Some(h) => cache_root.join(h.to_ascii_lowercase()),
+        None => cache_root.join(format!("pending-{}", crate::trakt::auth::random_token(6).replace(['-', '_'], "x"))),
+    }
+}
+
+pub fn is_info_hash(h: &str) -> bool {
+    h.len() == 40 && h.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Insert (or find) the item for a release picked for one episode of one
+/// work. An item is never rebound to another episode or work (review H11,
+/// migration 9): the same link picked for another episode (a batch) is
+/// another item, with its own file and progress. The app calls this only
+/// once the release, its torrent and the file for the episode were checked.
+pub fn upsert_bt_item(db: &Db, cache_root: &Path, n: &NewBtItem) -> Result<BtItem> {
+    let dir = item_dir(cache_root, n.info_hash.as_deref());
+    let t = now();
+    db.immediate(|| {
+        let id: Option<i64> = db
+            .conn
+            .query_row("SELECT id FROM bt_items WHERE source_url = ?1 AND work_id IS ?2 AND episode IS ?3", params![n.source_url, n.work_id, n.episode], |r| r.get(0))
+            .optional()?;
+        let id = match id {
+            Some(id) => {
+                db.conn.execute("UPDATE bt_items SET title = ?2, parsed_json = ?3, updated_at = ?4 WHERE id = ?1", params![id, n.title, n.parsed.to_string(), t])?;
+                id
+            }
+            None => {
+                db.conn.execute(
+                    "INSERT INTO bt_items(work_id, episode, site, title, parsed_json, source_url, info_hash, dir, state, added_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'new', ?9, ?9)",
+                    params![n.work_id, n.episode, n.site, n.title, n.parsed.to_string(), n.source_url, n.info_hash.as_ref().map(|h| h.to_ascii_lowercase()), dir.to_string_lossy(), t],
+                )?;
+                db.conn.last_insert_rowid()
+            }
+        };
+        bt_item(db, id)
+    })
+}
+
+pub fn bt_item(db: &Db, id: i64) -> Result<BtItem> {
+    db.conn.query_row("SELECT * FROM bt_items WHERE id = ?1", [id], bt_row).with_context(|| format!("快取項目 {id} 不存在"))
+}
+
+pub fn bt_items(db: &Db) -> Result<Vec<BtItem>> {
+    let mut st = db.conn.prepare("SELECT * FROM bt_items ORDER BY updated_at DESC, id DESC")?;
+    let rows = st.query_map([], bt_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub fn bt_items_of_work(db: &Db, work_id: i64) -> Result<Vec<BtItem>> {
+    let mut st = db.conn.prepare("SELECT * FROM bt_items WHERE work_id = ?1 ORDER BY episode, id")?;
+    let rows = st.query_map([work_id], bt_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// The engine resolved the torrent and the file to play. Another file than
+/// the one stored (not expected for one link and episode, but checked): its
+/// download and resume point start over.
+pub fn set_bt_file(db: &Db, id: i64, info_hash: &str, dir: &Path, file_index: usize, file_name: &str, file_len: u64) -> Result<()> {
+    let same = "(file_index IS ?4 AND file_name IS ?5 AND info_hash IS ?2)";
+    db.conn.execute(
+        &format!(
+            "UPDATE bt_items SET
+               have_bytes = CASE WHEN {same} THEN have_bytes ELSE 0 END,
+               state = CASE WHEN {same} THEN state ELSE 'new' END,
+               position_sec = CASE WHEN {same} THEN position_sec END,
+               duration_sec = CASE WHEN {same} THEN duration_sec END,
+               percent = CASE WHEN {same} THEN percent END,
+               media_key = CASE WHEN {same} THEN media_key END,
+               info_hash = ?2, dir = ?3, file_index = ?4, file_name = ?5, file_len = ?6, updated_at = ?7
+             WHERE id = ?1"
+        ),
+        params![id, info_hash.to_ascii_lowercase(), dir.to_string_lossy(), file_index as i64, file_name, file_len as i64, now()],
+    )?;
+    Ok(())
+}
+
+/// Where a torrent's own file is kept: next to its folder, never inside it
+/// (a torrent can name any file in its folder, not this one; review H04).
+pub fn saved_torrent_path(cache_root: &Path, info_hash: &str) -> Option<PathBuf> {
+    is_info_hash(info_hash).then(|| cache_root.join(format!("{}.torrent", info_hash.to_ascii_lowercase())))
+}
+
+/// Keep a torrent's file for later plays (no network needed then): only
+/// while the cache and the way to it hold no link (R3-04), written under a
+/// fresh name (that must not exist) and renamed to a name nothing has yet;
+/// one that is already there is kept.
+pub fn save_torrent(cache_root: &Path, info_hash: &str, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let to = saved_torrent_path(cache_root, info_hash).context("不是 info hash")?;
+    fs_safe::check_tree(cache_root)?;
+    fs_safe::make_dirs(cache_root)?;
+    if std::fs::symlink_metadata(&to).is_ok() {
+        return Ok(());
+    }
+    let tmp = cache_root.join(format!("{}.torrent.tmp-{}", info_hash.to_ascii_lowercase(), crate::trakt::auth::random_token(6).replace(['-', '_'], "x")));
+    let written = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|mut f| f.write_all(bytes)).and_then(|_| std::fs::rename(&tmp, &to));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(written?)
+}
+
+pub fn set_bt_state(db: &Db, id: i64, state: BtState, error: Option<&str>) -> Result<()> {
+    db.conn.execute("UPDATE bt_items SET state = ?2, error = ?3, updated_at = ?4 WHERE id = ?1", params![id, state.as_str(), error, now()])?;
+    Ok(())
+}
+
+/// Download progress from the engine (best effort; skipped while sending).
+pub fn set_bt_progress(db: &Db, id: i64, have: u64, uploaded: u64) -> Result<()> {
+    db.conn.execute(
+        "UPDATE bt_items SET have_bytes = ?2, uploaded_bytes = MAX(uploaded_bytes, ?3) WHERE id = ?1",
+        params![id, have as i64, uploaded as i64],
+    )?;
+    Ok(())
+}
+
+pub fn set_bt_media_key(db: &Db, id: i64, key: &str) -> Result<()> {
+    db.conn.execute("UPDATE bt_items SET media_key = ?2 WHERE id = ?1", params![id, key])?;
+    Ok(())
+}
+
+/// Items left `running` by the last run: nothing runs at start-up (one app
+/// at a time, phase 2A fix 2).
+pub fn bt_recover(db: &Db) -> Result<usize> {
+    Ok(db.conn.execute("UPDATE bt_items SET state = 'stopped' WHERE state = 'running'", [])?)
+}
+
+/// A folder of the cache as stored: strictly inside the root.
+fn cache_dir(cache_root: &Path, dir: &Path) -> Result<()> {
+    fs_safe::inside(cache_root, dir).with_context(|| format!("{} 不在快取資料夾裡", dir.display()))?;
+    if dir == cache_root {
+        bail!("不是一個種子的資料夾：{}", dir.display());
+    }
+    Ok(())
+}
+
+/// Delete a cache folder (and its saved torrent next to it), only if it is
+/// inside the cache root and the cache holds no link (H04).
+pub fn remove_cache_dir(cache_root: &Path, dir: &Path) -> Result<()> {
+    cache_dir(cache_root, dir)?;
+    fs_safe::check_tree(cache_root)?;
+    if let Some(t) = dir.file_name().and_then(|n| saved_torrent_path(cache_root, &n.to_string_lossy())) {
+        let _ = std::fs::remove_file(t);
+    }
+    if std::fs::symlink_metadata(dir).is_err() {
+        return Ok(());
+    }
+    std::fs::remove_dir_all(dir).with_context(|| format!("刪不掉 {}", dir.display()))
+}
+
+/// Delete one file of a cache folder (`rel` as stored, checked).
+pub fn remove_cache_file(cache_root: &Path, dir: &Path, rel: &str) -> Result<()> {
+    cache_dir(cache_root, dir)?;
+    let p = fs_safe::join_checked(dir, rel)?;
+    fs_safe::check_tree(cache_root)?;
+    match std::fs::symlink_metadata(&p) {
+        Err(_) => Ok(()),
+        Ok(m) if !m.is_file() => bail!("{} 不是檔案，不刪", p.display()),
+        Ok(_) => std::fs::remove_file(&p).with_context(|| format!("刪不掉 {}", p.display())),
+    }
+}
+
+/// The finished file of an item, checked: its name is a plain relative
+/// path, its folder is inside the cache root, and the cache holds no link
+/// at any level (H04).
+pub fn cached_file(cache_root: &Path, item: &BtItem) -> Result<PathBuf> {
+    let name = item.file_name.as_deref().context("這一集還沒有檔案")?;
+    let dir = Path::new(&item.dir);
+    cache_dir(cache_root, dir)?;
+    let p = fs_safe::join_checked(dir, name)?;
+    fs_safe::check_tree(cache_root)?;
+    Ok(p)
+}
+
+// ------------------------------------------------------------ deleting from the cache (H07, H08)
+
+/// What a delete did.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct CacheDeletion {
+    /// files or folders removed from disk now
+    pub removed: usize,
+    /// the files stay: another item (the same torrent from another link, or
+    /// another episode of it) still uses them
+    pub shared: bool,
+    /// removals that failed and will be tried again
+    pub pending: usize,
+}
+
+/// Something plays (or downloads) from this folder now: a live play session
+/// of any item in it.
+fn leased(db: &Db, dir: &str) -> Result<bool> {
+    Ok(db
+        .conn
+        .query_row("SELECT 1 FROM bt_plays p JOIN bt_items i ON i.id = p.item_id WHERE i.dir = ?1 LIMIT 1", [dir], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+/// Forget a cached item. The files on disk belong to a torrent (its folder,
+/// one per info hash) and a file in it (the index), not to a link: they are
+/// removed only when no other item uses them, and never while anything
+/// plays from that folder (H07). The item is forgotten and what to remove
+/// is written to `cache_trash` in one transaction, then removed; a removal
+/// that fails is tried again later (H08). Call it while holding the media
+/// admission ([`crate::gate::admit_media`]).
+pub fn delete_cache_item(db: &Db, cache_root: &Path, id: i64) -> Result<CacheDeletion> {
+    let item = bt_item(db, id)?;
+    fs_safe::check_tree(cache_root)?;
+    let shared = db.immediate(|| {
+        if leased(db, &item.dir)? {
+            bail!("這一集（或同一個種子的另一個來源）正在播放：先關掉播放器");
+        }
+        let others: Vec<Option<i64>> =
+            db.conn.prepare("SELECT file_index FROM bt_items WHERE dir = ?1 AND id <> ?2")?.query_map(params![item.dir, id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let shared = if others.is_empty() {
+            db.conn.execute("INSERT INTO cache_trash(dir, file, file_index, added_at) VALUES (?1, NULL, NULL, ?2)", params![item.dir, now()])?;
+            false
+        } else {
+            match (item.file_index, item.file_name.as_deref()) {
+                (Some(fi), Some(name)) if !others.contains(&Some(fi as i64)) => {
+                    db.conn.execute("INSERT INTO cache_trash(dir, file, file_index, added_at) VALUES (?1, ?2, ?3, ?4)", params![item.dir, name, fi as i64, now()])?;
+                }
+                _ => {}
+            }
+            true
+        };
+        db.conn.execute("DELETE FROM bt_items WHERE id = ?1", [id])?;
+        Ok(shared)
+    })?;
+    let (removed, pending) = empty_trash(db, cache_root)?;
+    Ok(CacheDeletion { removed, shared, pending })
+}
+
+/// Remove what `cache_trash` lists, unless an item uses it again (picked
+/// again since) or something plays from the folder. Returns (removed, still
+/// pending). Call it while holding the media admission.
+pub fn empty_trash(db: &Db, cache_root: &Path) -> Result<(usize, usize)> {
+    let rows: Vec<(i64, String, Option<String>, Option<i64>)> = db
+        .conn
+        .prepare("SELECT id, dir, file, file_index FROM cache_trash ORDER BY id")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let (mut removed, mut pending) = (0, 0);
+    for (tid, dir, file, fi) in rows {
+        let used: bool = match fi {
+            None => db.conn.query_row("SELECT 1 FROM bt_items WHERE dir = ?1 LIMIT 1", [&dir], |_| Ok(())).optional()?.is_some(),
+            Some(fi) => db.conn.query_row("SELECT 1 FROM bt_items WHERE dir = ?1 AND file_index = ?2 LIMIT 1", params![dir, fi], |_| Ok(())).optional()?.is_some(),
+        };
+        if used || leased(db, &dir)? {
+            // someone's files again: nothing to remove
+            db.conn.execute("DELETE FROM cache_trash WHERE id = ?1", [tid])?;
+            continue;
+        }
+        let r = match &file {
+            None => remove_cache_dir(cache_root, Path::new(&dir)),
+            Some(f) => remove_cache_file(cache_root, Path::new(&dir), f),
+        };
+        match r {
+            Ok(()) => {
+                db.conn.execute("DELETE FROM cache_trash WHERE id = ?1", [tid])?;
+                removed += 1;
+            }
+            Err(_) => pending += 1,
+        }
+    }
+    Ok((removed, pending))
+}
+
+/// Bytes a cache folder takes on disk (what the cache page shows).
+pub fn dir_size(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    rd.flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_size(&e.path()),
+            Ok(_) => e.metadata().map(|m| m.len()).unwrap_or(0),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+// ------------------------------------------------------------ BT play sessions (H06)
+
+/// Where a BT item plays from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaySource {
+    /// streamed while downloading
+    Bt,
+    /// the finished file from disk
+    Cache,
+}
+
+impl PlaySource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlaySource::Bt => "bt",
+            PlaySource::Cache => "cache",
+        }
+    }
+}
+
+/// The same item as the one the caller read: the same row, link, torrent,
+/// file, work and episode (review H07: SQLite gives a deleted row's id to
+/// the next new row when it was the highest).
+fn same_item(a: &BtItem, b: &BtItem) -> bool {
+    (a.id, &a.source_url, &a.info_hash, &a.dir, a.file_index, &a.file_name, a.work_id, a.episode)
+        == (b.id, &b.source_url, &b.info_hash, &b.dir, b.file_index, &b.file_name, b.work_id, b.episode)
+}
+
+/// Start playing an item the caller read (and whose file it checked). The
+/// session row binds what mpv reports back to this item and the work and
+/// episode it has now. It is also the lease that keeps the item's files
+/// from being deleted (H07); it is made only if the row still is the item
+/// the caller read, so the file played and the lease are the same item's.
+pub fn bt_begin_play(db: &Db, expect: &BtItem, source: PlaySource) -> Result<String> {
+    let token = crate::trakt::auth::random_token(12);
+    db.immediate(|| {
+        if !bt_item(db, expect.id).ok().is_some_and(|i| same_item(&i, expect)) {
+            bail!("這個快取項目在開始播放前被改了或刪了，沒有播放；請重新整理再按一次");
+        }
+        db.conn.execute(
+            "INSERT INTO bt_plays(token, item_id, work_id, episode, source, started_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![token, expect.id, expect.work_id, expect.episode, source.as_str(), now()],
+        )?;
+        Ok(())
+    })?;
+    Ok(token)
+}
+
+/// A BT play's download as it ended: the cache page's bytes and state
+/// (complete, or stopped). Before [`bt_end_play_with`], in its transaction.
+pub fn bt_item_end(db: &Db, token: &str, e: &crate::journal::ItemEnd) -> Result<()> {
+    db.conn.execute(
+        "UPDATE bt_items SET have_bytes = COALESCE(?2, have_bytes), uploaded_bytes = MAX(uploaded_bytes, COALESCE(?3, 0)), state = ?4, updated_at = ?5
+         WHERE id = (SELECT item_id FROM bt_plays WHERE token = ?1)",
+        params![token, e.have_bytes.map(|b| b as i64), e.uploaded_bytes.map(|b| b as i64), if e.complete { "complete" } else { "stopped" }, now()],
+    )?;
+    Ok(())
+}
+
+/// [`bt_end_play`] with the play's last sample (from the play journal): the
+/// item's resume point and the episode event in one transaction.
+pub fn bt_end_play_with(db: &Db, token: &str, s: &crate::store::Sample) -> Result<PlayEnd> {
+    db.immediate(|| {
+        if let Some(pos) = s.position {
+            db.conn.execute(
+                "UPDATE bt_items SET position_sec = ?2, duration_sec = COALESCE(?3, duration_sec), percent = COALESCE(?4, percent)
+                 WHERE id = (SELECT item_id FROM bt_plays WHERE token = ?1)",
+                params![token, pos, s.duration, s.percent],
+            )?;
+        }
+        // phase 3a: the seconds watched, while the play row still says what played
+        crate::watch::record_bt_play(db, token, s)?;
+        bt_end_play(db, token, s.percent)
+    })
+}
+
+/// A play session ends (mpv closed, the started file is over, BT switched
+/// off, the app closes, or the recovery after a crash). `percent` is the
+/// final progress if known (from the play journal).
+/// Counts only for the work and episode the item had when the play
+/// started; same thresholds as a local file. One transaction, once per
+/// session: a second end of the same session records nothing.
+pub fn bt_end_play(db: &Db, token: &str, percent: Option<f64>) -> Result<PlayEnd> {
+    db.immediate(|| {
+        let row: Option<(i64, Option<i64>, Option<i64>)> = db
+            .conn
+            .query_row("SELECT item_id, work_id, episode FROM bt_plays WHERE token = ?1", [token], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        let discard = |why: &str| Ok(PlayEnd::Discarded { reason: format!("{why}，這次播放不記錄") });
+        let Some((item_id, work_id, episode)) = row else { return discard("這次播放已經結束了") };
+        db.conn.execute("DELETE FROM bt_plays WHERE token = ?1", [token])?;
+        let now_row: Option<(Option<i64>, Option<i64>)> =
+            db.conn.query_row("SELECT work_id, episode FROM bt_items WHERE id = ?1", [item_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let Some(now_binding) = now_row else { return discard("播放途中快取項目被刪除了") };
+        if now_binding != (work_id, episode) {
+            return discard("播放途中這個來源改成了別的作品或集數");
+        }
+        let Some(work_id) = work_id else { return Ok(PlayEnd::NotRecorded { reason: "這個來源沒有指定作品".into() }) };
+        let Some(ep) = episode.map(|e| e as u32) else { return Ok(PlayEnd::NotRecorded { reason: "這個來源沒有指定集數".into() }) };
+        let Some(pct) = percent.filter(|p| *p >= crate::model::MIN_PROGRESS as f64) else {
+            return Ok(PlayEnd::NotRecorded { reason: "進度不明或太少".into() });
+        };
+        add_event(db, work_id, ep, EpisodeEvent::Progress(pct as f32), None)?;
+        update_shelf_after_progress(db, work_id)?;
+        Ok(PlayEnd::Recorded { work_id, episode: ep, watched: pct >= crate::model::WATCHED_THRESHOLD as f64 })
+    })
+}
+
+/// A play that never started (mpv did not open, BT was switched off before
+/// the torrent was added): its session row goes, nothing is recorded.
+pub fn bt_cancel_play(db: &Db, token: &str) -> Result<()> {
+    db.conn.execute("DELETE FROM bt_plays WHERE token = ?1", [token])?;
+    Ok(())
+}
+
+// ------------------------------------------------------------ file hashes
+
+/// The danmaku key of a file: dandanplay's hash (MD5 of the first 16 MiB)
+/// and the size. Cached per path while size and modification time agree.
+pub fn cached_media_key(db: &Db, path: &str) -> Result<Option<String>> {
+    let Some((size, mtime)) = fingerprint(path) else { return Ok(None) };
+    Ok(db
+        .conn
+        .query_row("SELECT media_key FROM media_keys WHERE path = ?1 AND size = ?2 AND mtime = ?3", params![path, size, mtime], |r| r.get(0))
+        .optional()?)
+}
+
+pub fn save_media_key(db: &Db, path: &str, key: &str) -> Result<()> {
+    let Some((size, mtime)) = fingerprint(path) else { return Ok(()) };
+    db.conn.execute(
+        "INSERT INTO media_keys(path, size, mtime, media_key) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(path) DO UPDATE SET size = excluded.size, mtime = excluded.mtime, media_key = excluded.media_key",
+        params![path, size, mtime, key],
+    )?;
+    Ok(())
+}
+
+fn fingerprint(path: &str) -> Option<(i64, String)> {
+    let md = std::fs::metadata(path).ok()?;
+    let mtime = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos().to_string();
+    Some((md.len() as i64, mtime))
+}
+
+pub fn media_key(hash: &str, size: u64) -> String {
+    format!("{}:{size}", hash.to_ascii_lowercase())
+}
+
+// ------------------------------------------------------------ danmaku rows
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DanmakuState {
+    /// one episode, loaded without asking (or the owner picked it)
+    Matched,
+    /// candidates wait for the owner
+    Confirm,
+    /// the source knows nothing about this file
+    None,
+    Error,
+}
+
+impl DanmakuState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DanmakuState::Matched => "matched",
+            DanmakuState::Confirm => "confirm",
+            DanmakuState::None => "none",
+            DanmakuState::Error => "error",
+        }
+    }
+    fn parse(s: &str) -> DanmakuState {
+        match s {
+            "matched" => DanmakuState::Matched,
+            "confirm" => DanmakuState::Confirm,
+            "none" => DanmakuState::None,
+            _ => DanmakuState::Error,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DanmakuRow {
+    pub media_key: String,
+    pub file_name: String,
+    pub source: String,
+    pub state: DanmakuState,
+    pub episode_id: Option<String>,
+    pub anime_title: String,
+    pub episode_title: String,
+    pub candidates: serde_json::Value,
+    /// the source's own suggested shift (seconds; positive = later)
+    pub shift_sec: f64,
+    /// the owner's adjustment on top (seconds; positive = later)
+    pub offset_sec: f64,
+    pub enabled: bool,
+    pub comment_count: Option<u32>,
+    pub error: Option<String>,
+    pub updated_at: String,
+}
+
+fn danmaku_row(r: &Row) -> rusqlite::Result<DanmakuRow> {
+    let state: String = r.get("state")?;
+    let c: String = r.get("candidates_json")?;
+    Ok(DanmakuRow {
+        media_key: r.get("media_key")?,
+        file_name: r.get("file_name")?,
+        source: r.get("source")?,
+        state: DanmakuState::parse(&state),
+        episode_id: r.get("episode_id")?,
+        anime_title: r.get("anime_title")?,
+        episode_title: r.get("episode_title")?,
+        candidates: serde_json::from_str(&c).unwrap_or(serde_json::Value::Null),
+        shift_sec: r.get("shift_sec")?,
+        offset_sec: r.get("offset_sec")?,
+        enabled: r.get::<_, i64>("enabled")? != 0,
+        comment_count: r.get::<_, Option<i64>>("comment_count")?.map(|n| n as u32),
+        error: r.get("error")?,
+        updated_at: r.get("updated_at")?,
+    })
+}
+
+pub fn danmaku(db: &Db, key: &str) -> Result<Option<DanmakuRow>> {
+    Ok(db.conn.query_row("SELECT * FROM danmaku WHERE media_key = ?1", [key], danmaku_row).optional()?)
+}
+
+/// Store what the source said about a file. The owner's offset and on/off
+/// switch survive a new match of the same file.
+#[allow(clippy::too_many_arguments)]
+pub fn save_danmaku_match(
+    db: &Db,
+    key: &str,
+    file_name: &str,
+    source: &str,
+    state: DanmakuState,
+    episode: Option<(&str, &str, &str, f64)>,
+    candidates: &serde_json::Value,
+    error: Option<&str>,
+) -> Result<()> {
+    let (episode_id, anime, ep_title, shift) = match episode {
+        Some((id, a, e, s)) => (Some(id), a, e, s),
+        None => (None, "", "", 0.0),
+    };
+    db.conn.execute(
+        "INSERT INTO danmaku(media_key, file_name, source, state, episode_id, anime_title, episode_title, candidates_json, shift_sec, error, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(media_key) DO UPDATE SET file_name = excluded.file_name, source = excluded.source, state = excluded.state,
+           episode_id = excluded.episode_id, anime_title = excluded.anime_title, episode_title = excluded.episode_title,
+           candidates_json = excluded.candidates_json, shift_sec = excluded.shift_sec, error = excluded.error, updated_at = excluded.updated_at",
+        params![key, file_name, source, state.as_str(), episode_id, anime, ep_title, candidates.to_string(), shift, error, now()],
+    )?;
+    Ok(())
+}
+
+pub fn set_danmaku_count(db: &Db, key: &str, n: u32) -> Result<()> {
+    db.conn.execute("UPDATE danmaku SET comment_count = ?2 WHERE media_key = ?1", params![key, n as i64])?;
+    Ok(())
+}
+
+/// The owner's time offset for one video (seconds, ±600 at most).
+pub fn set_danmaku_offset(db: &Db, key: &str, offset: f64) -> Result<f64> {
+    if !offset.is_finite() {
+        bail!("偏移要是數字");
+    }
+    let o = (offset.clamp(-600.0, 600.0) * 10.0).round() / 10.0;
+    let n = db.conn.execute("UPDATE danmaku SET offset_sec = ?2, updated_at = ?3 WHERE media_key = ?1", params![key, o, now()])?;
+    if n != 1 {
+        bail!("這個影片還沒有彈幕資料");
+    }
+    Ok(o)
+}
+
+pub fn set_danmaku_enabled(db: &Db, key: &str, on: bool) -> Result<()> {
+    let n = db.conn.execute("UPDATE danmaku SET enabled = ?2, updated_at = ?3 WHERE media_key = ?1", params![key, on as i64, now()])?;
+    if n != 1 {
+        bail!("這個影片還沒有彈幕資料");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{set_account, upsert_work, watched_episodes, NewWork};
+
+    fn db_with_work() -> (Db, i64) {
+        let db = Db::open_in_memory().unwrap();
+        let id = upsert_work(&db, &NewWork { bgm_id: Some(7), name: "テスト".into(), eps: Some(12), ..Default::default() }).unwrap();
+        set_account(&db, Some(("uuid", "me"))).unwrap();
+        (db, id)
+    }
+
+    fn release(work: Option<i64>, ep: u32, url: &str, hash: Option<&str>) -> NewBtItem {
+        NewBtItem {
+            work_id: work,
+            episode: Some(ep),
+            site: "feed".into(),
+            title: format!("[G] テスト - {ep:02} [1080p]"),
+            parsed: serde_json::json!({}),
+            source_url: url.into(),
+            info_hash: hash.map(String::from),
+        }
+    }
+
+    #[test]
+    fn switches_default_to_off_except_danmaku() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(!bt_enabled(&db).unwrap(), "BT stays off until the owner turns it on");
+        assert!(!auto_source(&db).unwrap(), "automatic source choice stays off");
+        assert!(danmaku_enabled(&db).unwrap());
+        set_flag(&db, S_BT_ENABLED, true).unwrap();
+        assert!(bt_enabled(&db).unwrap());
+        set_flag(&db, S_BT_ENABLED, false).unwrap();
+        assert!(!bt_enabled(&db).unwrap());
+        assert!(set_flag(&db, "trakt_live_write", true).is_err(), "not a way around the live-write switch");
+    }
+
+    #[test]
+    fn items_live_in_the_cache_root_by_info_hash() {
+        let (db, w) = db_with_work();
+        let root = Path::new(r"C:\cache");
+        let h = "02767050E0BE2FD4DB9A2AD6C12416AC806ED6ED";
+        let a = upsert_bt_item(&db, root, &release(Some(w), 1, "magnet:?xt=urn:btih:x", Some(h))).unwrap();
+        assert_eq!(a.state, BtState::New);
+        assert_eq!(PathBuf::from(&a.dir), root.join(h.to_ascii_lowercase()));
+        // the same release picked for the same episode again: the same item
+        assert_eq!(upsert_bt_item(&db, root, &release(Some(w), 1, "magnet:?xt=urn:btih:x", Some(h))).unwrap().id, a.id);
+        // H11: picked for another episode (a batch): another item, never a rebind
+        let b = upsert_bt_item(&db, root, &release(Some(w), 2, "magnet:?xt=urn:btih:x", Some(h))).unwrap();
+        assert_ne!(a.id, b.id);
+        assert_eq!((bt_item(&db, a.id).unwrap().episode, b.episode), (Some(1), Some(2)));
+        assert_eq!(a.dir, b.dir, "one torrent, one folder");
+        assert_eq!(bt_items_of_work(&db, w).unwrap().len(), 2);
+        // a release without a known hash gets a fresh folder, still under the root
+        let c = upsert_bt_item(&db, root, &release(Some(w), 3, "https://x/y.torrent", None)).unwrap();
+        assert!(PathBuf::from(&c.dir).starts_with(root));
+        assert_ne!(c.dir, b.dir);
+    }
+
+    fn sample(pos: f64, pct: f64) -> crate::store::Sample {
+        crate::store::Sample { position: Some(pos), duration: Some(1400.0), percent: Some(pct), watched_sec: 0.0 }
+    }
+
+    #[test]
+    fn a_bt_play_counts_like_a_local_file() {
+        let (db, w) = db_with_work();
+        let it = upsert_bt_item(&db, Path::new("C:/c"), &release(Some(w), 3, "u", None)).unwrap();
+        let tok = bt_begin_play(&db, &it, PlaySource::Bt).unwrap();
+        match bt_end_play_with(&db, &tok, &sample(1200.0, 85.0)).unwrap() {
+            PlayEnd::Recorded { work_id, episode, watched } => assert_eq!((work_id, episode, watched), (w, 3, true)),
+            e => panic!("{e:?}"),
+        }
+        assert!(watched_episodes(&db, w).unwrap().contains(&3));
+        assert_eq!(bt_item(&db, it.id).unwrap().position_sec, Some(1200.0), "where the next play resumes");
+        // the token is spent: the same end again records nothing, moves nothing
+        assert!(matches!(bt_end_play_with(&db, &tok, &sample(10.0, 90.0)).unwrap(), PlayEnd::Discarded { .. }));
+        assert_eq!(bt_item(&db, it.id).unwrap().position_sec, Some(1200.0));
+        // too little progress, or no work: nothing
+        let tok = bt_begin_play(&db, &it, PlaySource::Bt).unwrap();
+        assert!(matches!(bt_end_play(&db, &tok, Some(0.5)).unwrap(), PlayEnd::NotRecorded { .. }));
+        let orphan = upsert_bt_item(&db, Path::new("C:/c"), &release(None, 1, "v", None)).unwrap();
+        let tok = bt_begin_play(&db, &orphan, PlaySource::Bt).unwrap();
+        assert!(matches!(bt_end_play(&db, &tok, Some(99.0)).unwrap(), PlayEnd::NotRecorded { .. }));
+    }
+
+    /// H07: a cache play leases the item it read. If that row was deleted
+    /// and its id given to another item in between (SQLite reuses the highest
+    /// id), no lease is made: the file being played and the lease are always
+    /// the same item's.
+    #[test]
+    fn h07_a_lease_is_only_for_the_item_that_was_read() {
+        let (db, w) = db_with_work();
+        let root = Path::new("C:/c");
+        let a = upsert_bt_item(&db, root, &release(Some(w), 3, "magnet:?xt=urn:btih:02767050e0be2fd4db9a2ad6c12416ac806ed6ed", Some(H))).unwrap();
+        set_bt_file(&db, a.id, H, Path::new(&a.dir), 0, "ep03.mkv", 5).unwrap();
+        let read = bt_item(&db, a.id).unwrap();
+        // the row goes; another release takes its id
+        db.conn.execute("DELETE FROM bt_items WHERE id = ?1", [a.id]).unwrap();
+        let b = upsert_bt_item(&db, root, &release(Some(w), 4, "magnet:?xt=urn:btih:1111111111111111111111111111111111111111", Some("1111111111111111111111111111111111111111"))).unwrap();
+        assert_eq!(b.id, a.id, "SQLite gave the id again");
+        let e = bt_begin_play(&db, &read, PlaySource::Cache).unwrap_err();
+        assert!(e.to_string().contains("被改了或刪了"), "{e:#}");
+        let n: i64 = db.conn.query_row("SELECT COUNT(*) FROM bt_plays", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "no lease on the other item's folder");
+        // the item as it is now can be played
+        assert!(bt_begin_play(&db, &bt_item(&db, b.id).unwrap(), PlaySource::Cache).is_ok());
+    }
+
+    /// The write lock (owner 2026-11-27) covers the new tables too.
+    #[test]
+    fn nothing_changes_while_a_write_session_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sqlite3");
+        let session = Db::open(&path).unwrap();
+        let db = Db::open(&path).unwrap();
+        let w = upsert_work(&db, &NewWork { bgm_id: Some(7), name: "テスト".into(), ..Default::default() }).unwrap();
+        let it = upsert_bt_item(&db, Path::new("C:/c"), &release(Some(w), 1, "u", None)).unwrap();
+        let tok = bt_begin_play(&db, &it, PlaySource::Bt).unwrap();
+        let idle_item = upsert_bt_item(&db, dir.path(), &release(Some(w), 3, "x", None)).unwrap();
+        save_danmaku_match(&db, "k", "f", "dandanplay", DanmakuState::Matched, None, &serde_json::json!([]), None).unwrap();
+        session.set_session_guard(false).unwrap();
+        session.conn.execute("INSERT INTO write_session(id, plan_id, account_id, started_at) VALUES (1, 1, 'a', 'n')", []).unwrap();
+        for e in [
+            set_bt_state(&db, it.id, BtState::Running, None).unwrap_err(),
+            set_flag(&db, S_BT_ENABLED, true).unwrap_err(),
+            set_danmaku_offset(&db, "k", 1.0).unwrap_err(),
+            upsert_bt_item(&db, Path::new("C:/c"), &release(Some(w), 2, "v", None)).unwrap_err(),
+            bt_begin_play(&db, &it, PlaySource::Bt).unwrap_err(),
+            bt_end_play_with(&db, &tok, &sample(1300.0, 90.0)).unwrap_err(),
+            delete_cache_item(&db, dir.path(), idle_item.id).unwrap_err(),
+        ] {
+            assert!(crate::db::is_busy(&e), "{e:#}");
+        }
+        session.conn.execute("DELETE FROM write_session", []).unwrap();
+        set_bt_state(&db, it.id, BtState::Running, None).unwrap();
+        assert!(matches!(bt_end_play_with(&db, &tok, &sample(1300.0, 90.0)).unwrap(), PlayEnd::Recorded { .. }), "the end waited, nothing lost");
+    }
+
+    fn cache_world() -> (tempfile::TempDir, Db, i64, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("c.sqlite3")).unwrap();
+        let w = upsert_work(&db, &NewWork { bgm_id: Some(7), name: "テスト".into(), eps: Some(12), ..Default::default() }).unwrap();
+        let root = tmp.path().join("bt-cache");
+        std::fs::create_dir_all(&root).unwrap();
+        (tmp, db, w, root)
+    }
+
+    /// An item whose torrent resolved to `file` (index `fi`) in its folder.
+    fn cached(db: &Db, root: &Path, w: i64, ep: u32, url: &str, hash: &str, fi: usize, file: &str) -> BtItem {
+        let it = upsert_bt_item(db, root, &release(Some(w), ep, url, Some(hash))).unwrap();
+        let dir = PathBuf::from(&it.dir);
+        let p = dir.join(file);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"video").unwrap();
+        set_bt_file(db, it.id, hash, &dir, fi, file, 5).unwrap();
+        bt_item(db, it.id).unwrap()
+    }
+
+    const H: &str = "02767050e0be2fd4db9a2ad6c12416ac806ed6ed";
+
+    /// H07: the same torrent from two links is one folder. Deleting one item
+    /// keeps the files the other still shows; deleting the last one removes them.
+    #[test]
+    fn h07_two_links_of_one_torrent_share_its_files() {
+        let (_tmp, db, w, root) = cache_world();
+        let a = cached(&db, &root, w, 5, "magnet:?xt=urn:btih:02767050e0be2fd4db9a2ad6c12416ac806ed6ed", H, 0, "ep05.mkv");
+        let b = cached(&db, &root, w, 5, "https://feed.example/Download/x/02767050e0be2fd4db9a2ad6c12416ac806ed6ed.torrent", H, 0, "ep05.mkv");
+        assert_eq!(a.dir, b.dir);
+        let file = Path::new(&b.dir).join("ep05.mkv");
+        let r = delete_cache_item(&db, &root, a.id).unwrap();
+        assert!(r.shared);
+        assert!(file.exists(), "the other link's episode is still there");
+        assert_eq!(cached_file(&root, &bt_item(&db, b.id).unwrap()).unwrap(), file);
+        assert!(bt_item(&db, a.id).is_err());
+        let r = delete_cache_item(&db, &root, b.id).unwrap();
+        assert_eq!((r.shared, r.removed, r.pending), (false, 1, 0));
+        assert!(!Path::new(&b.dir).exists(), "the last one takes the folder");
+    }
+
+    /// H07: one torrent, two episodes (a batch): deleting one episode removes
+    /// its own file only.
+    #[test]
+    fn h07_two_episodes_of_one_torrent_keep_each_others_file() {
+        let (_tmp, db, w, root) = cache_world();
+        let e4 = cached(&db, &root, w, 4, "magnet:?xt=urn:btih:02767050e0be2fd4db9a2ad6c12416ac806ed6ed&e=4", H, 0, "S/ep04.mkv");
+        let e5 = cached(&db, &root, w, 5, "magnet:?xt=urn:btih:02767050e0be2fd4db9a2ad6c12416ac806ed6ed&e=5", H, 1, "S/ep05.mkv");
+        delete_cache_item(&db, &root, e4.id).unwrap();
+        assert!(!Path::new(&e4.dir).join("S/ep04.mkv").exists(), "its own file is removed");
+        assert!(Path::new(&e5.dir).join("S/ep05.mkv").exists(), "the other episode stays");
+        delete_cache_item(&db, &root, e5.id).unwrap();
+        assert!(!Path::new(&e5.dir).exists());
+    }
+
+    /// H07: nothing is deleted while anything plays from the folder — a
+    /// finished episode playing from the cache included — and the play
+    /// still records its end afterwards.
+    #[test]
+    fn h07_a_playing_cache_file_is_not_deleted() {
+        let (_tmp, db, w, root) = cache_world();
+        set_account(&db, Some(("uuid", "me"))).unwrap();
+        let a = cached(&db, &root, w, 5, "magnet:?xt=urn:btih:02767050e0be2fd4db9a2ad6c12416ac806ed6ed", H, 0, "ep05.mkv");
+        set_bt_state(&db, a.id, BtState::Complete, None).unwrap();
+        let b = cached(&db, &root, w, 5, "https://feed.example/Download/x/02767050e0be2fd4db9a2ad6c12416ac806ed6ed.torrent", H, 0, "ep05.mkv");
+        let tok = bt_begin_play(&db, &bt_item(&db, a.id).unwrap(), PlaySource::Cache).unwrap();
+        for id in [a.id, b.id] {
+            let e = delete_cache_item(&db, &root, id).unwrap_err();
+            assert!(format!("{e:#}").contains("正在播放"), "{e:#}");
+        }
+        assert!(Path::new(&a.dir).join("ep05.mkv").exists());
+        assert!(matches!(bt_end_play(&db, &tok, Some(92.0)).unwrap(), PlayEnd::Recorded { episode: 5, watched: true, .. }));
+        delete_cache_item(&db, &root, a.id).unwrap();
+        delete_cache_item(&db, &root, b.id).unwrap();
+        assert!(!Path::new(&a.dir).exists());
+    }
+
+    /// H08: what to remove is written with the item's removal; a file that
+    /// cannot be removed now (Windows keeps it while it is open) is removed
+    /// on a later try, and a folder picked again meanwhile is left alone.
+    #[test]
+    fn h08_a_removal_that_failed_is_finished_later() {
+        let (_tmp, db, w, root) = cache_world();
+        let a = cached(&db, &root, w, 5, "magnet:?xt=urn:btih:02767050e0be2fd4db9a2ad6c12416ac806ed6ed", H, 0, "ep05.mkv");
+        let file = Path::new(&a.dir).join("ep05.mkv");
+        {
+            // an open handle without delete sharing: removal fails on Windows
+            #[cfg(windows)]
+            let _held = {
+                use std::os::windows::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap()
+            };
+            let r = delete_cache_item(&db, &root, a.id).unwrap();
+            assert!(bt_item(&db, a.id).is_err(), "the item is gone in any case");
+            #[cfg(windows)]
+            assert_eq!(r.pending, 1, "{r:?}");
+            let _ = r;
+        }
+        let (_, pending) = empty_trash(&db, &root).unwrap();
+        assert_eq!(pending, 0, "the later try removes it");
+        assert!(!Path::new(&a.dir).exists());
+        // a folder queued for removal and picked again before the retry stays
+        let b = cached(&db, &root, w, 6, "magnet:?xt=urn:btih:02767050e0be2fd4db9a2ad6c12416ac806ed6ed&x=1", H, 0, "ep06.mkv");
+        db.conn.execute("INSERT INTO cache_trash(dir, file, file_index, added_at) VALUES (?1, NULL, NULL, 'n')", [&b.dir]).unwrap();
+        empty_trash(&db, &root).unwrap();
+        assert!(Path::new(&b.dir).join("ep06.mkv").exists());
+        let n: i64 = db.conn.query_row("SELECT COUNT(*) FROM cache_trash", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+    }
+
+    /// H04: a stored file name with a drive prefix, a folder outside the
+    /// cache, or a link anywhere in the cache: the file is not played.
+    #[test]
+    fn h04_a_cached_file_outside_the_cache_is_refused() {
+        let (tmp, db, w, root) = cache_world();
+        let a = cached(&db, &root, w, 5, "magnet:?xt=urn:btih:02767050e0be2fd4db9a2ad6c12416ac806ed6ed", H, 0, "ep05.mkv");
+        assert!(cached_file(&root, &a).is_ok());
+        for bad in ["C:evil.mkv", "../c.sqlite3", r"..\c.sqlite3", "C:/Windows/win.ini"] {
+            let mut x = a.clone();
+            x.file_name = Some(bad.into());
+            assert!(cached_file(&root, &x).is_err(), "{bad}");
+        }
+        let mut x = a.clone();
+        x.dir = tmp.path().to_string_lossy().to_string();
+        x.file_name = Some("c.sqlite3".into());
+        assert!(cached_file(&root, &x).is_err(), "a folder outside the cache");
+        // a junction somewhere else in the cache: nothing in it is used
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(crate::fs_safe::tests::junction(&Path::new(&a.dir).join("sub"), &outside));
+        assert!(cached_file(&root, &a).is_err());
+        assert!(delete_cache_item(&db, &root, a.id).is_err(), "refused before anything is forgotten");
+        assert!(bt_item(&db, a.id).is_ok());
+        assert!(outside.exists());
+    }
+
+    #[test]
+    fn danmaku_offset_and_switch_survive_a_new_match() {
+        let db = Db::open_in_memory().unwrap();
+        let k = media_key("ABC", 10);
+        assert_eq!(k, "abc:10");
+        assert!(set_danmaku_offset(&db, &k, 1.0).is_err(), "nothing to adjust yet");
+        save_danmaku_match(&db, &k, "f", "site:x", DanmakuState::Matched, Some(("1", "A", "第1话", -1.5)), &serde_json::json!([]), None).unwrap();
+        assert_eq!(set_danmaku_offset(&db, &k, 2.345).unwrap(), 2.3);
+        assert_eq!(set_danmaku_offset(&db, &k, 9999.0).unwrap(), 600.0, "clamped");
+        set_danmaku_offset(&db, &k, -0.5).unwrap();
+        set_danmaku_enabled(&db, &k, false).unwrap();
+        save_danmaku_match(&db, &k, "f", "site:x", DanmakuState::Matched, Some(("ep-2", "A", "第2话", 0.0)), &serde_json::json!([]), None).unwrap();
+        let r = danmaku(&db, &k).unwrap().unwrap();
+        assert_eq!((r.episode_id.as_deref(), r.offset_sec, r.enabled), (Some("ep-2"), -0.5, false));
+    }
+
+    #[test]
+    fn cache_dirs_outside_the_root_are_never_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let inside = root.join("abc");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::write(inside.join("a.mkv"), b"xx").unwrap();
+        let outside = tmp.path().join("other");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert_eq!(dir_size(&inside), 2);
+        assert!(remove_cache_dir(&root, &outside).is_err());
+        assert!(outside.exists());
+        assert!(remove_cache_dir(&root, &root).is_err(), "never the root itself");
+        assert!(remove_cache_dir(&root, &root.join("..").join("other")).is_err());
+        remove_cache_dir(&root, &inside).unwrap();
+        assert!(!inside.exists());
+        remove_cache_dir(&root, &inside).unwrap(); // already gone: fine
+    }
+
+    #[test]
+    fn media_keys_follow_the_file() {
+        let db = Db::open_in_memory().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("a.mkv");
+        std::fs::write(&f, b"one").unwrap();
+        let p = f.to_string_lossy().to_string();
+        assert_eq!(cached_media_key(&db, &p).unwrap(), None);
+        save_media_key(&db, &p, "k1").unwrap();
+        assert_eq!(cached_media_key(&db, &p).unwrap().as_deref(), Some("k1"));
+        std::fs::write(&f, b"changed!").unwrap();
+        assert_eq!(cached_media_key(&db, &p).unwrap(), None, "a changed file is hashed again");
+    }
+}

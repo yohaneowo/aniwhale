@@ -1,0 +1,190 @@
+# Release: pushing a tag v<version> builds the Windows installer (NSIS setup.exe with mpv),
+# signs the update package, writes latest.json and uploads the three to that tag's GitHub
+# Release. The app asks this repo's latest release for latest.json (docs/releasing.md).
+#
+# Only what is on the protected release branch (main) is signed:
+#   - job `check` (no secrets, read-only): the tag's commit is on main, the tag is
+#     v + Cargo.toml's version, the release notes exist;
+#   - job `release` runs only after it, in the environment `release`, which holds the signing
+#     secrets and needs the owner's approval (and is limited to tags v*).
+# What the owner turns on in the repo's settings (docs/releasing.md):
+#   - a branch ruleset on main (no deletion, no force push) and a tag ruleset on v* (only the
+#     owner creates, moves or deletes them);
+#   - Settings → Environments → release: required reviewer (the owner), deployment branches
+#     and tags = the tag pattern v*, and these environment secrets (not repo secrets):
+#       TAURI_SIGNING_PRIVATE_KEY           the update signing private key (the key file's text)
+#       TAURI_SIGNING_PRIVATE_KEY_PASSWORD  its password
+#   - the variable MPV_SOURCE_URL: where the complete source of the mpv build below (mpv, FFmpeg
+#     and the libraries in it) can be downloaded. The GPL asks for it; unset, nothing is released.
+#   - optional variable APP_PRODUCT_NAME: the installer's product name (unset: tauri.conf.json's)
+# No names are written here: the repo the app asks for updates is the one this runs in.
+# Every action is pinned to a full commit (the version it was tagged as in the comment).
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      notes: ${{ steps.version.outputs.notes }}
+    env:
+      # used through the environment, never pasted into a script
+      TAG: ${{ github.ref_name }}
+      REF_TYPE: ${{ github.ref_type }}
+      RELEASE_BRANCH: main
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # every branch and tag: the release branch is compared with the tag below
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: The tag's commit is on the release branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "$REF_TYPE" = "tag" ] || { echo "::error::not a tag push ($REF_TYPE)"; exit 1; }
+          head=$(git rev-parse HEAD)
+          [ "$head" = "$GITHUB_SHA" ] || { echo "::error::checked out $head, not $GITHUB_SHA"; exit 1; }
+          tagged=$(git rev-parse "refs/tags/$TAG^{commit}")
+          [ "$tagged" = "$GITHUB_SHA" ] || { echo "::error::tag $TAG is on $tagged now, not $GITHUB_SHA"; exit 1; }
+          git rev-parse --verify --quiet "refs/remotes/origin/$RELEASE_BRANCH" > /dev/null || { echo "::error::no $RELEASE_BRANCH branch"; exit 1; }
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/$RELEASE_BRANCH"; then
+            echo "::error::tag $TAG ($GITHUB_SHA) is not a commit of $RELEASE_BRANCH: only what is on $RELEASE_BRANCH is released"
+            exit 1
+          fi
+          echo "tag $TAG = $GITHUB_SHA, on $RELEASE_BRANCH"
+
+      - name: The tag is the version in Cargo.toml
+        id: version
+        shell: pwsh
+        run: |
+          $tag = $env:TAG
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -notmatch '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([0-9A-Za-z.+-]+)"') { throw "no version in Cargo.toml" }
+          $version = $Matches[1]
+          if ($tag -ne "v$version") { throw "tag $tag is not v$version (Cargo.toml [workspace.package] version)" }
+          $notes = "docs/release-notes/$version.md"
+          if (-not (Test-Path $notes)) { throw "no release notes: $notes" }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "notes=$notes" >> $env:GITHUB_OUTPUT
+
+  release:
+    needs: check
+    runs-on: windows-latest
+    timeout-minutes: 90
+    # the signing secrets are this environment's; it waits for the owner's approval
+    environment: release
+    permissions:
+      contents: write
+    env:
+      RELEASE_REPO: ${{ github.repository }}
+      # used through the environment, never pasted into a script
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.check.outputs.version }}
+      NOTES: ${{ needs.check.outputs.notes }}
+      RELEASE_BRANCH: main
+      APP_PRODUCT_NAME: ${{ vars.APP_PRODUCT_NAME }}
+      MPV_SOURCE_URL: ${{ vars.MPV_SOURCE_URL }}
+      # the mpv put in the installer: the official Windows build, checked against its hash
+      MPV_URL: https://github.com/mpv-player/mpv/releases/download/v0.42.0/mpv-v0.42.0-x86_64-w64-mingw32-full.zip
+      MPV_SHA256: c7d4ff6a67dd33659f71d81efa56335fea2213c7522fd67235f3abf0d9ea1dbd
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: The same commit the check passed, still on the release branch
+        shell: pwsh
+        run: |
+          $head = (git rev-parse HEAD).Trim()
+          if ($head -ne $env:GITHUB_SHA) { throw "checked out $head, not $env:GITHUB_SHA" }
+          git merge-base --is-ancestor $env:GITHUB_SHA "refs/remotes/origin/$env:RELEASE_BRANCH"
+          if ($LASTEXITCODE -ne 0) { throw "$env:GITHUB_SHA is not a commit of $env:RELEASE_BRANCH" }
+
+      - name: The source of the mpv in the installer is offered
+        shell: pwsh
+        run: |
+          if ($env:MPV_SOURCE_URL -notmatch '^https://\S+$') { throw "the variable MPV_SOURCE_URL is not set (docs/releasing.md): the installer has a GPL mpv in it, its source has to be offered with it" }
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+      - name: Web dependencies
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+
+      # rust-toolchain.toml picks the Rust version
+      - name: Rust toolchain and tauri-cli
+        shell: pwsh
+        run: |
+          rustup show active-toolchain
+          cargo install tauri-cli --version 2.12.6 --locked
+
+      - name: mpv
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "mpv.zip"
+          Invoke-WebRequest $env:MPV_URL -OutFile $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:MPV_SHA256) { throw "mpv download hash $hash is not $env:MPV_SHA256" }
+          $dir = Join-Path $env:RUNNER_TEMP "mpv"
+          Expand-Archive $zip -DestinationPath $dir
+          "MPV_DIR=$dir" >> $env:GITHUB_ENV
+
+      # build.ps1 also downloads the WebView2 bootstrapper and checks its Microsoft signature
+      - name: Build, sign, latest.json
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if (-not $env:TAURI_SIGNING_PRIVATE_KEY) { throw "the environment secret TAURI_SIGNING_PRIVATE_KEY (environment: release) is not set" }
+          ./tools/build.ps1 -Out dist -NotesFile $env:NOTES -Jobs 4
+
+      - name: Upload to the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:TAG
+          $body = Join-Path $env:RUNNER_TEMP "release-body.md"
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8  # how gh's output is read below
+          $source = "mpv $env:MPV_URL , source: $env:MPV_SOURCE_URL"
+          (Get-Content $env:NOTES -Raw -Encoding utf8) + "`n`n---`n$source`n" | Set-Content $body -Encoding utf8
+          $files = @(Get-ChildItem dist -File | Where-Object { $_.Name -like "*_$($env:VERSION)_x64-setup.exe*" -or $_.Name -eq "latest.json" } | ForEach-Object { $_.FullName })
+          if ($files.Count -ne 3) { throw "expected setup.exe, its .sig and latest.json, got: $($files -join ', ')" }
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            # an earlier run's or a hand-written text: kept, with the address of mpv's source added
+            $old = (gh release view $tag --json body --jq .body) -join "`n"
+            if ($LASTEXITCODE -ne 0) { throw "can't read the release's text ($LASTEXITCODE)" }
+            # the whole address, not the start of a longer one
+            if ($old -notmatch ([regex]::Escape($env:MPV_SOURCE_URL) + '(?![\w/?#&=%+~-]|\.\w)')) {
+              "$old`n`n---`n$source`n" | Set-Content $body -Encoding utf8
+              gh release edit $tag --notes-file $body
+              if ($LASTEXITCODE -ne 0) { throw "can't add the source of mpv to the release ($LASTEXITCODE)" }
+            }
+            gh release upload $tag @files --clobber
+          } else {
+            gh release create $tag @files --verify-tag --title $tag --notes-file $body
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release failed ($LASTEXITCODE)" }

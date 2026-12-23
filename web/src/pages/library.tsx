@@ -1,0 +1,125 @@
+import { useEffect, useState } from "react";
+import { FolderPlusIcon, PlayIcon, RefreshCwIcon, Trash2Icon } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { api, errorText } from "@/lib/api";
+import { formatTime, scanMessage, workTitle } from "@/lib/format";
+import { useSending } from "@/lib/sending";
+import type { PlayStarted } from "@/lib/media-types";
+import type { FolderView, ShelfItem } from "@/lib/types";
+
+export function LibraryPage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted) => void }) {
+  const [folders, setFolders] = useState<FolderView[] | null>(null);
+  const [works, setWorks] = useState<ShelfItem[]>([]);
+  const [msg, setMsg] = useState<string | null>(null);
+  // folders and playback cannot change while Trakt is being written to
+  const sending = useSending();
+
+  const load = () => {
+    api.folders().then(setFolders).catch((e) => setMsg(errorText(e)));
+    api.shelf().then(setWorks).catch(() => undefined);
+  };
+  useEffect(load, []);
+
+  const run = async (f: () => Promise<unknown>, ok?: string) => {
+    setMsg(null);
+    try {
+      await f();
+      if (ok) setMsg(ok);
+      load();
+    } catch (e) {
+      setMsg(errorText(e));
+    }
+  };
+
+  const addFolder = async () => {
+    const path = await api.pickFolder().catch((e) => {
+      setMsg(errorText(e));
+      return null;
+    });
+    if (!path) return;
+    run(async () => {
+      const r = await api.addFolder(path, null);
+      setMsg(`${scanMessage(r)}請在下面選它屬於哪部作品。`);
+    });
+  };
+
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="flex items-center gap-3">
+        <h1 className="text-xl font-semibold">本機影片</h1>
+        <Button size="sm" className="ml-auto" disabled={sending} onClick={addFolder}>
+          <FolderPlusIcon /> 加入資料夾
+        </Button>
+      </div>
+      <p className="text-xs text-muted-foreground">一個資料夾對應書架上的一部作品；檔名用原型的解析器認集數。播放在上方的「正在播放」分頁裡（mpv 嵌在 app 視窗內），停止時記住看到哪裡。</p>
+      {msg && <p className="text-sm">{msg}</p>}
+      {folders?.length === 0 && <p className="text-sm text-muted-foreground">還沒有資料夾。</p>}
+      {folders?.map((fv) => (
+        <Card key={fv.folder.id}>
+          <CardHeader>
+            <CardTitle className="flex flex-wrap items-center gap-2 text-sm">
+              <span className="font-mono break-all">{fv.folder.path}</span>
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3 text-sm">
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="flex items-center gap-2">
+                屬於
+                <select
+                  className="h-8 rounded-lg border bg-background px-2"
+                  disabled={sending}
+                  value={fv.folder.work_id ?? ""}
+                  onChange={(e) => run(() => api.setFolderWork(fv.folder.id, e.target.value ? Number(e.target.value) : null))}
+                >
+                  <option value="">（未指定）</option>
+                  {works.map((w) => (
+                    <option key={w.work.id} value={w.work.id}>
+                      {workTitle(w.work)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <Button size="sm" variant="outline" disabled={sending} onClick={() => run(async () => setMsg(`重新掃描完成。${scanMessage(await api.rescanFolder(fv.folder.id))}`))}>
+                <RefreshCwIcon /> 重新掃描
+              </Button>
+              <Button size="sm" variant="ghost" disabled={sending} onClick={() => run(() => api.removeFolder(fv.folder.id), "已從清單移除（檔案沒有刪）")}>
+                <Trash2Icon /> 從清單移除
+              </Button>
+            </div>
+            <ul className="thin-scroll flex max-h-72 flex-col gap-1 overflow-auto">
+              {fv.files.map((f) => (
+                <li key={f.id} className="flex items-center gap-2">
+                  <Button
+                    size="icon-xs"
+                    variant="outline"
+                    aria-label="播放"
+                    disabled={sending}
+                    onClick={() =>
+                      run(async () => {
+                        const r = await api.playFile(f.id);
+                        onPlayStarted(r);
+                      })
+                    }
+                  >
+                    <PlayIcon />
+                  </Button>
+                  <span className="w-14 shrink-0 text-muted-foreground">{f.episode ? `第 ${f.episode} 集` : "—"}</span>
+                  <span className="min-w-0 flex-1 truncate" title={f.path}>
+                    {f.path.split(/[\\/]/).pop()}
+                  </span>
+                  {f.position_sec !== null && (
+                    <span className="shrink-0 text-xs text-muted-foreground">
+                      {formatTime(f.position_sec)}
+                      {f.percent !== null ? ` · ${Math.round(f.percent)}%` : ""}
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </CardContent>
+        </Card>
+      ))}
+    </div>
+  );
+}

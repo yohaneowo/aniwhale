@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Made up for the tests: the shape of a feed that links .torrent files named by their info hash. -->
+<rss version="2.0">
+  <channel>
+    <title>Example</title>
+    <link>https://feed.example/RSS</link>
+    <item>
+      <guid isPermaLink="false">a</guid>
+      <link>https://feed.example/Episode/1111</link>
+      <title>[LoliHouse] 葬送的芙莉莲 第二季 / Sousou no Frieren S2 [01-10 合集][WebRip 1080p HEVC-10bit AAC][简繁内封字幕][Fin]</title>
+      <torrent xmlns="https://feed.example/0.1/">
+        <link>https://feed.example/Episode/1111</link>
+        <contentLength>734003200</contentLength>
+        <pubDate>2026-01-20T12:00:00</pubDate>
+      </torrent>
+      <enclosure type="application/x-bittorrent" length="734003200" url="https://feed.example/Download/20260101/1111111111111111111111111111111111111111.torrent" />
+    </item>
+    <item>
+      <link>https://feed.example/Episode/1112</link>
+      <title>[Example-Raws] 葬送的芙莉莲 / Sousou no Frieren - 01 [1080p][简体内嵌]</title>
+      <enclosure type="application/x-bittorrent" length="1" url="https://feed.example/Download/20260101/1111111111111111111111111111111111111112.torrent" />
+    </item>
+    <item>
+      <link>https://feed.example/Episode/1113</link>
+      <title>[Example-Sub] 葬送的芙莉莲 第二季 - 07 [1080p][繁體內嵌]</title>
+      <enclosure type="application/x-bittorrent" length="1" url="https://feed.example/Download/20260101/1111111111111111111111111111111111111113.torrent" />
+    </item>
+    <item>
+      <link>https://feed.example/Episode/1114</link>
+      <title>[Example-Sub] 葬送的芙莉莲 [01-28][BDRip 1080p][简繁外挂]</title>
+      <enclosure type="application/x-bittorrent" length="1" url="https://feed.example/Download/20260101/1111111111111111111111111111111111111114.torrent" />
+    </item>
+  </channel>
+</rss>

@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/bt", "src-tauri"]
+# the vendored librqbit (patched upload limiter, see third_party/librqbit-9.1.0/ANIME-DESKTOP-PATCH.md)
+# is a dependency, not a member: its own tests are not ours to run
+exclude = ["third_party/librqbit-9.1.0"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.2"
+license = "AGPL-3.0-only"
+publish = false
+
+# phase 2A fix 1 (H03): librqbit 9.1.0 with one change, a limiter that never
+# lets a second's worth of upload out at once
+[patch.crates-io]
+librqbit = { path = "third_party/librqbit-9.1.0" }

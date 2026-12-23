@@ -1,0 +1,14 @@
+target/
+node_modules/
+web/dist/
+*.sqlite3
+*.sqlite3-*
+/tools/cache/
+/tools/bin/
+__pycache__/
+.venv/
+*.mkv
+*.mp4
+*.webm
+# BT test data and caches (never in git)
+/crates/bt/tests/data/

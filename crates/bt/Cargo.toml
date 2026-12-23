@@ -1,0 +1,18 @@
+[package]
+name = "anime-bt"
+description = "BT for anime-desktop: librqbit as a library, a local HTTP Range server for mpv, stop-seeding rules."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anime-core = { path = "../core" }
+anyhow = "1"
+librqbit = { version = "9.1.0", default-features = false, features = ["default-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "fs"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"

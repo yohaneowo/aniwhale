@@ -1,0 +1,25 @@
+{
+  "_comment": "Fresh pairs written after v2 was finished and before running it (acceptance set for v2). Subjects carry the Bangumi first-air year.",
+  "pairs": [
+    {"id": "FN01", "subject": {"names": ["进击的巨人", "進撃の巨人", "Shingeki no Kyojin"], "season": 1, "year": 2013}, "candidate": "[某字幕组] 进击的巨人 最终季 / Shingeki no Kyojin The Final Season - 05 [1080p][简繁内封]", "should_match": false},
+    {"id": "FN02", "subject": {"names": ["鬼灭之刃", "鬼滅の刃", "Kimetsu no Yaiba"], "season": 1, "year": 2019}, "candidate": "[某字幕组] 鬼灭之刃 无限城篇 / Kimetsu no Yaiba Mugen Jou-hen - 01 [1080p][简日内嵌]", "should_match": false},
+    {"id": "FN03", "subject": {"names": ["间谍过家家", "SPY×FAMILY"], "season": 1, "year": 2022}, "candidate": "[某字幕组] 间谍过家家 第三季 / SPY×FAMILY Season 3 - 02 [1080p][简日内嵌]", "should_match": false},
+    {"id": "FN04", "subject": {"names": ["咒术回战", "呪術廻戦", "Jujutsu Kaisen"], "season": 1, "year": 2020}, "candidate": "[某字幕组] 剧场版 咒术回战 0 / Jujutsu Kaisen 0 [BDRip 1080p][简繁内封]", "should_match": false},
+    {"id": "FN05", "subject": {"names": ["海贼王", "ONE PIECE"], "season": 1, "year": 1999}, "candidate": "[某字幕组] ONE PIECE FILM RED [BDRip 1080p][简繁内封]", "should_match": false},
+    {"id": "FN06", "subject": {"names": ["银魂", "銀魂", "Gintama"], "season": 1, "year": 2006}, "candidate": "[某字幕组] 银魂° / Gintama° - 10 [1080p][简日内嵌]", "should_match": false},
+    {"id": "FN07", "subject": {"names": ["某科学的超电磁炮", "Toaru Kagaku no Railgun"], "season": 1, "year": 2009}, "candidate": "[某字幕组] 某科学的超电磁炮T / Toaru Kagaku no Railgun T - 03 [1080p][简繁内封]", "should_match": false},
+    {"id": "FN08", "subject": {"names": ["我推的孩子", "【推しの子】", "Oshi no Ko"], "season": 1, "year": 2023}, "candidate": "[某字幕组] 我推的孩子 第二季 / Oshi no Ko 2nd Season - 03 [1080p][简日内嵌]", "should_match": false},
+    {"id": "FN09", "subject": {"names": ["葬送的芙莉莲", "葬送のフリーレン", "Sousou no Frieren"], "season": 1, "year": 2023}, "candidate": "[某字幕组] 葬送的芙莉莲 第二季 / Sousou no Frieren S2 - 04 [1080p][简日内嵌]", "should_match": false},
+    {"id": "FN10", "subject": {"names": ["排球少年!!", "ハイキュー!!", "Haikyuu!!"], "season": 1, "year": 2014}, "candidate": "[某字幕组] 排球少年!! 到顶 / Haikyuu!! To the Top - 05 [1080p][简繁内封]", "should_match": false},
+    {"id": "FN11", "subject": {"names": ["魔法少女小圆", "魔法少女まどか☆マギカ", "Mahou Shoujo Madoka Magica"], "season": 1, "year": 2011}, "candidate": "[某字幕组] 剧场版 魔法少女小圆 叛逆的物语 / Madoka Magica Movie 3 [BDRip 1080p][简繁内封]", "should_match": false},
+    {"id": "FN12", "subject": {"names": ["新世纪福音战士", "Neon Genesis Evangelion"], "season": 1, "year": 1995}, "candidate": "[某字幕组] 福音战士新剧场版：终 / Evangelion 3.0+1.0 [BDRip 2160p][简繁内封]", "should_match": false},
+    {"id": "FN13", "subject": {"names": ["城市猎人", "シティーハンター", "City Hunter"], "season": 1, "year": 1987}, "candidate": "[某字幕组] 城市猎人 (2023) / City Hunter (2023) [WebRip 1080p][简繁内封]", "should_match": false},
+    {"id": "FN14", "subject": {"names": ["头文字D", "頭文字D", "Initial D"], "season": 1, "year": 1998}, "candidate": "[某字幕组] 头文字D 第五部 / Initial D Fifth Stage - 03 [BDRip 1080p][简繁内封]", "should_match": false},
+    {"id": "FP01", "subject": {"names": ["葬送的芙莉莲", "Sousou no Frieren"], "season": 2, "year": 2026}, "candidate": "[某字幕组] 葬送的芙莉莲 第二季 / Sousou no Frieren S2 - 04 [1080p][简日内嵌]", "should_match": true},
+    {"id": "FP02", "subject": {"names": ["银魂°", "Gintama°"], "season": 1, "year": 2015}, "candidate": "[某字幕组] 银魂° / Gintama° - 10 [1080p][简日内嵌]", "should_match": true},
+    {"id": "FP03", "subject": {"names": ["城市猎人", "City Hunter"], "season": 1, "year": 1987}, "candidate": "[某字幕组] 城市猎人 / City Hunter - 12 [BDRip 1080p][简繁内封]", "should_match": true},
+    {"id": "FP04", "subject": {"names": ["间谍过家家", "SPY×FAMILY"], "season": 3, "year": 2025}, "candidate": "[某字幕组] 间谍过家家 第三季 / SPY×FAMILY Season 3 - 02 [1080p][简日内嵌]", "should_match": true},
+    {"id": "FP05", "subject": {"names": ["宝石之国", "Houseki no Kuni"], "season": 1, "year": 2017}, "candidate": "[某字幕组] 宝石之国 (2017) / Houseki no Kuni - 03 [BDRip 1080p][简繁内封]", "should_match": true},
+    {"id": "FP06", "subject": {"names": ["剧场版 咒术回战 0", "Jujutsu Kaisen 0"], "season": 0, "movie": true, "year": 2021}, "candidate": "[某字幕组] 剧场版 咒术回战 0 / Jujutsu Kaisen 0 [BDRip 1080p][简繁内封]", "should_match": true}
+  ]
+}

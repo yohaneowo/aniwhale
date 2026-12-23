@@ -1,0 +1,55 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "anime-desktop",
+  "identifier": "com.yohaneowo.anime-desktop",
+  "build": {
+    "frontendDist": "../web/dist",
+    "devUrl": "http://127.0.0.1:5181",
+    "beforeDevCommand": { "script": "pnpm dev", "cwd": "../web", "wait": false },
+    "beforeBuildCommand": { "script": "pnpm build", "cwd": "../web" }
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "anime-desktop",
+        "width": 1200,
+        "height": 820,
+        "minWidth": 880,
+        "minHeight": 600
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: https://lain.bgm.tv https://image.tmdb.org https://s4.anilist.co; connect-src ipc: http://ipc.localhost",
+      "freezePrototype": true
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "license": "AGPL-3.0-only",
+    "licenseFile": "../LICENSE",
+    "shortDescription": "anime-desktop",
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico"],
+    "windows": {
+      "webviewInstallMode": { "type": "embedBootstrapper", "silent": true },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["TradChinese", "English"],
+        "template": "nsis/installer.nsi",
+        "installerHooks": "nsis/hooks.nsh",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico"
+      }
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEUwNDQxMEZENUUyRDRCODIKUldTQ1N5MWUvUkJFNExYYzZRVVJodVUzeU5FSmtLTGZUU0F5TkJGQkw5bTM5L21SVWg3QW1JR0MK",
+      "endpoints": ["https://updates.invalid/RELEASE_REPO/releases/latest/download/latest.json"],
+      "requireSignedVersion": true,
+      "windows": { "installMode": "passive" }
+    }
+  }
+}

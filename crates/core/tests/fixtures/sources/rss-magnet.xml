@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Made up for the tests: a feed of magnet links, and one release told by the feed's own tags. -->
+<rss version="2.0" xmlns:own="https://feed.example/xmlns/own">
+  <channel>
+    <title><![CDATA[Example]]></title>
+    <item>
+      <title><![CDATA[[Example-Sub] 葬送的芙莉莲 第二季 - 05 [1080p][简繁内封]]]></title>
+      <link>https://feed.example/topics/view/1.html</link>
+      <pubDate>Fri, 13 Feb 2026 23:30:00 +0800</pubDate>
+      <enclosure url="magnet:?xt=urn:btih:AJ3HAUHAXYX5JW42FLLMCJAWVSAG5VXN&amp;dn=&amp;tr=http%3A%2F%2Ftracker.example%2Fannounce" length="1" type="application/x-bittorrent"></enclosure>
+    </item>
+    <item>
+      <title>[Example-Sub] 葬送的芙莉莲 第二季 - 06 [1080p][简繁内封]</title>
+      <link>magnet:?xt=urn:btih:2222222222222222222222222222222222222222</link>
+    </item>
+    <item>
+      <title>[Example-Raws] Sousou no Frieren S2 - 07 (1080p)</title>
+      <link>https://feed.example/download/3.torrent</link>
+      <own:infoHash>3333333333333333333333333333333333333333</own:infoHash>
+      <own:size>1.4 GiB</own:size>
+    </item>
+  </channel>
+</rss>

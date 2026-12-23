@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Made up for the tests: an indexer manager's Torznab answer. Its API key (not a real one) is in the links. -->
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <title>Example indexer</title>
+    <item>
+      <title>[Example-Raws] Sousou no Frieren S2 - 08 (1080p)</title>
+      <guid>https://tracker.example/view/4</guid>
+      <comments>https://tracker.example/view/4</comments>
+      <pubDate>Fri, 06 Mar 2026 23:30:00 +0800</pubDate>
+      <size>1468006400</size>
+      <link>http://127.0.0.1:9117/dl/idx/?jackett_apikey=indexer%2Fkey%2B0123&amp;path=abc&amp;file=x</link>
+      <enclosure url="http://127.0.0.1:9117/dl/idx/?jackett_apikey=indexer%2Fkey%2B0123&amp;path=abc&amp;file=x" length="1468006400" type="application/x-bittorrent" />
+      <torznab:attr name="infohash" value="4444444444444444444444444444444444444444" />
+      <torznab:attr name="seeders" value="12" />
+    </item>
+    <item>
+      <title>[Example-Raws] Sousou no Frieren S2 - 09 (1080p)</title>
+      <link>http://127.0.0.1:9117/dl/idx/?jackett_apikey=indexer%2Fkey%2B0123&amp;path=def&amp;file=y</link>
+      <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:5555555555555555555555555555555555555555&amp;dn=y" />
+    </item>
+    <item>
+      <title>[Example-Raws] Sousou no Frieren S2 - 10 (1080p)</title>
+      <link>https://tracker.example/download/6.torrent</link>
+    </item>
+  </channel>
+</rss>

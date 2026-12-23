@@ -1,0 +1,341 @@
+// Phase 3a fix 2 (review 2, H3): the App's own event and answer handling, driven in the order the
+// review described. React is replaced by a stand-in that runs the component as a function (hooks
+// kept in order, effects run after each render, a state change renders again), the Tauri event
+// module by one that hands the listeners to the test, and the IPC by an invoker whose answers the
+// test releases one by one. Nothing here needs a DOM; the children are read from the element tree.
+import type { ReactElement, ReactNode } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// ---- the React stand-in: hooks in order, effects after the render, dirty state renders again
+type Slot = { value?: unknown; set?: (v: unknown) => void; deps?: unknown[]; cleanup?: (() => void) | undefined };
+const slots: Slot[] = [];
+let cursor = 0;
+let dirty = false;
+let effects: (() => void)[] = [];
+const slot = () => (slots[cursor] ??= {}) && slots[cursor++];
+const sameDeps = (a: unknown[] | undefined, b: unknown[] | undefined) => a !== undefined && b !== undefined && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+vi.mock("react", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("react")>();
+  const useMemo = <T,>(f: () => T, deps: unknown[]) => {
+    const s = slot();
+    if (!sameDeps(s.deps, deps)) {
+      s.value = f();
+      s.deps = deps;
+    }
+    return s.value as T;
+  };
+  return {
+    ...actual,
+    useState: (init: unknown) => {
+      const s = slot();
+      if (!("value" in s)) {
+        s.value = typeof init === "function" ? init() : init;
+        s.set = (v: unknown) => {
+          const next = typeof v === "function" ? v(s.value) : v;
+          if (!Object.is(next, s.value)) {
+            s.value = next;
+            dirty = true;
+          }
+        };
+      }
+      return [s.value, s.set];
+    },
+    useRef: (init: unknown) => {
+      const s = slot();
+      if (!("value" in s)) s.value = { current: init };
+      return s.value;
+    },
+    useMemo,
+    useCallback: (f: unknown, deps: unknown[]) => useMemo(() => f, deps),
+    useEffect: (f: () => void | (() => void), deps?: unknown[]) => {
+      const s = slot();
+      if (deps === undefined || !sameDeps(s.deps, deps)) {
+        s.deps = deps;
+        effects.push(() => {
+          s.cleanup?.();
+          const c = f();
+          s.cleanup = typeof c === "function" ? c : undefined;
+        });
+      }
+    },
+    // no provider in the tree: a context is its default value (the nav's: the 書架 page)
+    useContext: (ctx: { _currentValue: unknown }) => ctx._currentValue,
+    useSyncExternalStore: (_sub: unknown, get: () => unknown) => get(),
+  };
+});
+
+// ---- the Tauri event module: listeners go to the test
+const listeners = new Map<string, (event: { payload: unknown }) => void>();
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (name: string, handler: (event: { payload: unknown }) => void) => {
+    listeners.set(name, handler);
+    return () => listeners.delete(name);
+  },
+}));
+
+import { App } from "@/App";
+import { MiniPlayer } from "@/components/mini-player";
+import { setInvoker } from "@/lib/api";
+import type { NowPlaying, NowSnapshot } from "@/lib/media-types";
+import type { AppInfo, PlaybackEnded } from "@/lib/types";
+
+// ---- the IPC stand-in: every now_playing answer is held until the test releases it
+type Held = { resolve: (s: NowSnapshot) => void };
+let nowRequests: Held[] = [];
+let calls: string[] = [];
+const info: AppInfo = {
+  version: "t",
+  data_dir: "",
+  live_write: false,
+  trakt_client_id_set: false,
+  trakt_logged_in: false,
+  mpv_path: null,
+  tables_loaded: true,
+  pending_plans: 0,
+  sending: false,
+  interrupted_plans: 0,
+  holds: 0,
+  show_rating_write: false,
+  trakt_account: null,
+};
+
+const play = (id: number, title: string): NowPlaying => ({
+  id,
+  title,
+  source: "cache",
+  media_key: null,
+  danmaku: "matched",
+  danmaku_note: null,
+  danmaku_loaded: true,
+  offset: 0,
+  shift: 0,
+  enabled: true,
+  shown: 0,
+  work_id: 7,
+  episode: id,
+  paused: false,
+  position: 10,
+  duration: 1400,
+  fullscreen: false,
+});
+const endedEvent = (play_id: number, version: number | null): PlaybackEnded => ({ play_id, version, file_id: 1, work_id: 7, episode: play_id, percent: 92, watched: true, prepared: null, note: null, error: null });
+const snap = (version: number, now: NowPlaying | null): NowSnapshot => ({ version, now });
+
+/** Render the App until no state is dirty, running the effects each render; the element tree. */
+function render(): ReactElement {
+  let tree!: ReactElement;
+  let rounds = 0;
+  do {
+    if (++rounds > 50) throw new Error("the App never settles");
+    dirty = false;
+    cursor = 0;
+    tree = App();
+    const run = effects;
+    effects = [];
+    for (const e of run) e();
+  } while (dirty);
+  return tree;
+}
+/** Let pending promises (answers, the event module) settle, then render. */
+async function settle(): Promise<ReactElement> {
+  for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+  return render();
+}
+function* elements(node: ReactNode): Generator<ReactElement> {
+  if (node === null || node === undefined || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const n of node) yield* elements(n);
+    return;
+  }
+  const el = node as ReactElement<{ children?: ReactNode }>;
+  if (!("type" in el)) return;
+  yield el;
+  yield* elements(el.props.children);
+}
+/** The MiniPlayer the App shows (the 書架 page is open while something plays), or none. */
+const miniPlayer = (tree: ReactElement) => [...elements(tree)].find((e) => e.type === MiniPlayer)?.props as { now: NowPlaying } | undefined;
+const fire = (name: string, payload: unknown) => {
+  const l = listeners.get(name);
+  if (!l) throw new Error(`no listener for ${name}`);
+  l({ payload });
+};
+
+beforeEach(() => {
+  slots.length = 0;
+  effects = [];
+  nowRequests = [];
+  calls = [];
+  listeners.clear();
+  setInvoker(<T,>(cmd: string) => {
+    calls.push(cmd);
+    if (cmd === "app_info") return Promise.resolve(info as T);
+    if (cmd === "now_playing") return new Promise<T>((resolve) => nowRequests.push({ resolve: resolve as Held["resolve"] }));
+    return Promise.reject(new Error(`unexpected command ${cmd}`));
+  });
+});
+afterEach(() => {
+  // unmount: every effect's cleanup (the listeners, the polling timers)
+  for (const s of slots) s.cleanup?.();
+  setInvoker(async () => Promise.reject(new Error("no invoker")));
+});
+
+describe("App: what plays now, with answers out of order (phase 3a fix 2, review 2 H3; phase 3b, review 3 H3)", () => {
+  it("B shown first, then A's old snapshot and A's end arrive late: B stays, and the end asks for the newest record", async () => {
+    render();
+    await settle();
+    expect(listeners.has("playback-ended") && listeners.has("now-playing")).toBe(true);
+
+    // play A: the danmaku state changed → the App asks what plays (request 1) and shows A (backend version 5)
+    fire("now-playing", null);
+    render();
+    expect(nowRequests).toHaveLength(1);
+    nowRequests[0].resolve(snap(5, play(1, "A 第 1 集")));
+    expect(miniPlayer(await settle())?.now.id).toBe(1);
+
+    // a second read of A (request 2) is delayed on its way back
+    fire("now-playing", null);
+    render();
+    expect(nowRequests).toHaveLength(2);
+
+    // the switch to B (A cleared at 7, B begun at 8): its own read (request 3) answers first; the page shows B
+    fire("now-playing", null);
+    render();
+    expect(nowRequests).toHaveLength(3);
+    nowRequests[2].resolve(snap(8, play(2, "B 第 2 集")));
+    expect(miniPlayer(await settle())?.now.id).toBe(2);
+
+    // now request 2's old answer arrives: it says A (taken at 6), but B is newer — it must be dropped
+    nowRequests[1].resolve(snap(6, play(1, "A 第 1 集")));
+    const afterStale = miniPlayer(await settle());
+    // (soft: the test goes on to the end event, so one run shows every step of the review's order)
+    expect.soft(afterStale?.now.id, "the stale snapshot of A replaced B").toBe(2);
+
+    // then A's playback-ended arrives: the play shown is B, so B stays, and the App asks once more
+    const asked = nowRequests.length;
+    fire("playback-ended", endedEvent(1, 7));
+    const afterEnd = miniPlayer(await settle());
+    expect.soft(afterEnd, "A's late end hid B's video area (no mini player)").toBeDefined();
+    expect.soft(afterEnd?.now.id).toBe(2);
+    expect(nowRequests.length, "the end did not ask for the newest record").toBe(asked + 1);
+    // the backend still says B: that answer keeps B
+    nowRequests[asked].resolve(snap(8, play(2, "B 第 2 集")));
+    expect(miniPlayer(await settle())?.now.id).toBe(2);
+    expect(calls.filter((c) => c === "now_playing")).toHaveLength(asked + 1);
+  });
+
+  // review 3 (phase 3b): the page's send order and the backend's capture order are reversed —
+  // request 1 was sent first but the backend took its snapshot last (after the switch), request 2
+  // was sent later but captured first (A, before the switch); request 1's answer arrives first
+  it("review 3: request 1 sent first but captured after the switch (B), request 2 sent later but captured before it (A); A's answer and end arrive last — B stays", async () => {
+    render();
+    await settle();
+    // A plays (version 5)
+    fire("now-playing", null);
+    render();
+    nowRequests[0].resolve(snap(5, play(1, "A 第 1 集")));
+    expect(miniPlayer(await settle())?.now.id).toBe(1);
+    // request 1 (the 3-second poll) and request 2 (a danmaku event) are sent, in that order
+    fire("now-playing", null);
+    render();
+    fire("now-playing", null);
+    render();
+    expect(nowRequests).toHaveLength(3);
+    // the backend: request 2 takes A at version 6; then A is cleared (7) and B begins (8); request 1 takes B at 8.
+    // request 1's answer (B, v8) is delivered first — with the old frontend numbering, request 2 (sent later) would have won
+    nowRequests[1].resolve(snap(8, play(2, "B 第 2 集")));
+    expect(miniPlayer(await settle())?.now.id).toBe(2);
+    nowRequests[2].resolve(snap(6, play(1, "A 第 1 集")));
+    expect.soft(miniPlayer(await settle())?.now.id, "the snapshot of A, sent later but taken earlier, replaced B").toBe(2);
+    // A's end (cleared at 7) arrives last: B is newer than the end, so nothing is cleared; the App asks again
+    const asked = nowRequests.length;
+    fire("playback-ended", endedEvent(1, 7));
+    const after = miniPlayer(await settle());
+    expect.soft(after?.now.id, "A's end cleared B").toBe(2);
+    expect(nowRequests.length).toBe(asked + 1);
+    nowRequests[asked].resolve(snap(9, play(2, "B 第 2 集")));
+    expect(miniPlayer(await settle())?.now.id).toBe(2);
+  });
+
+  // 3b fix 1 (review 1, H6): A ended by itself while B started; B's record was in place before A's end reached
+  // the record (`remove(A) → begin(B) → end_now(A)`), so A's end cleared nothing and carries no version (null).
+  // Before fix 1 the end borrowed B's version (8) and B's own answer at 8 was dropped as "not newer than the end":
+  // the video area and the mini player vanished until the backend's next version.
+  it("H6: A's end that cleared nothing (version null) arrives first, then B's snapshot at B's own version: B shows", async () => {
+    render();
+    await settle();
+    fire("now-playing", null);
+    render();
+    nowRequests[0].resolve(snap(5, play(1, "A 第 1 集")));
+    expect(miniPlayer(await settle())?.now.id).toBe(1);
+    // A's end: it names the play shown, so the area clears; the App asks for the newest record
+    const asked = nowRequests.length;
+    fire("playback-ended", endedEvent(1, null));
+    expect(miniPlayer(await settle())).toBeUndefined();
+    expect(nowRequests.length).toBe(asked + 1);
+    // the answer is B at 8 — the version B began at (A's end moved no version)
+    nowRequests[asked].resolve(snap(8, play(2, "B 第 2 集")));
+    expect(miniPlayer(await settle())?.now.id, "B's snapshot at B's own version was dropped").toBe(2);
+  });
+
+  it("H6: B's snapshot at 8 arrives first, then A's end that cleared nothing: B stays, and a late A at 6 is dropped", async () => {
+    render();
+    await settle();
+    fire("now-playing", null);
+    render();
+    nowRequests[0].resolve(snap(5, play(1, "A 第 1 集")));
+    expect(miniPlayer(await settle())?.now.id).toBe(1);
+    fire("now-playing", null);
+    render();
+    fire("now-playing", null);
+    render();
+    expect(nowRequests).toHaveLength(3);
+    nowRequests[1].resolve(snap(8, play(2, "B 第 2 集")));
+    expect(miniPlayer(await settle())?.now.id).toBe(2);
+    const asked = nowRequests.length;
+    fire("playback-ended", endedEvent(1, null));
+    expect(miniPlayer(await settle())?.now.id, "A's end cleared B").toBe(2);
+    expect(nowRequests.length).toBe(asked + 1);
+    nowRequests[2].resolve(snap(6, play(1, "A 第 1 集")));
+    expect(miniPlayer(await settle())?.now.id, "a late A replaced B").toBe(2);
+    nowRequests[asked].resolve(snap(8, play(2, "B 第 2 集")));
+    expect(miniPlayer(await settle())?.now.id).toBe(2);
+  });
+
+  // phase 3 OSC: 小窗 on mpv's control bar: the app says so, the App leaves the 正在播放 page (the
+  // corner box shows on the shelf) and reads the record again
+  it("小窗 from the control bar is listened for and asks for the record again", async () => {
+    render();
+    await settle();
+    expect(listeners.has("show-mini")).toBe(true);
+    fire("now-playing", null);
+    render();
+    nowRequests[0].resolve(snap(1, play(1, "A 第 1 集")));
+    expect(miniPlayer(await settle())?.now.id).toBe(1);
+    const asked = nowRequests.length;
+    fire("show-mini", 1);
+    await settle();
+    expect(nowRequests.length).toBe(asked + 1);
+    nowRequests[asked].resolve(snap(2, play(1, "A 第 1 集")));
+    expect(miniPlayer(await settle())?.now.id).toBe(1);
+  });
+
+  it("the end of the play shown clears the video at once; an answer for that play arriving later does not bring it back", async () => {
+    render();
+    await settle();
+    fire("now-playing", null);
+    render();
+    nowRequests[0].resolve(snap(5, play(1, "A 第 1 集")));
+    expect(miniPlayer(await settle())?.now.id).toBe(1);
+    // a read of A is in flight when A ends (cleared at 6)
+    fire("now-playing", null);
+    render();
+    fire("playback-ended", endedEvent(1, 6));
+    expect(miniPlayer(await settle()), "the end of the play shown did not clear it").toBeUndefined();
+    // the end asked again; the old read answers A (taken at 5: stale), the new one answers nothing (6)
+    expect(nowRequests).toHaveLength(3);
+    nowRequests[1].resolve(snap(5, play(1, "A 第 1 集")));
+    expect(miniPlayer(await settle()), "a stale answer brought the ended play back").toBeUndefined();
+    nowRequests[2].resolve(snap(6, null));
+    expect(miniPlayer(await settle())).toBeUndefined();
+  });
+});
