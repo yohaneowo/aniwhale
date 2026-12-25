@@ -43,6 +43,30 @@ param(
     [int] $Jobs = 2
 )
 $ErrorActionPreference = "Stop"
+
+function Assert-BuildMemory {
+    $free = (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB
+    Write-Output "free memory: $([math]::Round($free, 2)) GB"
+    if ($free -lt $MinFreeGB) { throw "only $free GB free (need $MinFreeGB GB): not building now" }
+}
+
+# Cargo locks only one target directory. Coordinate installer builds across
+# checkouts in this Windows session, including preparation and output copies.
+$buildSlot = [System.Threading.Mutex]::new($false, 'Local\AniWhale.InstallerBuild')
+$ownsSlot = $false
+try {
+    try {
+        $ownsSlot = $buildSlot.WaitOne(0)
+        if (-not $ownsSlot) {
+            Write-Output "Waiting for the other AniWhale installer build to finish..."
+            $ownsSlot = $buildSlot.WaitOne()
+        }
+    } catch [System.Threading.AbandonedMutexException] {
+        # Windows grants ownership to the waiter if the previous process died.
+        $ownsSlot = $true
+    }
+    Assert-BuildMemory
+
 $repo = Split-Path -Parent $PSScriptRoot
 Set-Location $repo
 
@@ -194,6 +218,10 @@ $buildConf = Join-Path $repo "target\build-config.json"
 New-Item -ItemType Directory -Force -Path (Split-Path $buildConf) | Out-Null
 Write-Utf8 $buildConf ($extra | ConvertTo-Json -Depth 8)
 
+# Setup may have downloaded the bootstrapper. Recheck before loading signing
+# material and starting compilation.
+Assert-BuildMemory
+
 # ---- the signing key: from the environment (CI), or from Doppler for this build only
 $fromDoppler = $false
 if (-not $env:TAURI_SIGNING_PRIVATE_KEY) {
@@ -208,10 +236,6 @@ if (-not $env:TAURI_SIGNING_PRIVATE_KEY) {
     Write-Output "signing key: from the environment"
 }
 
-# ---- one build at a time, and enough memory for it
-$free = [math]::Round((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB, 2)
-Write-Output "free memory: $free GB"
-if ($free -lt $MinFreeGB) { throw "only $free GB free (need $MinFreeGB GB): not building now" }
 $env:CARGO_BUILD_JOBS = "$Jobs"
 $bundleDir = Join-Path $repo "target\release\bundle\nsis"
 if (Test-Path $bundleDir) { Remove-Item (Join-Path $bundleDir "*") -Force -ErrorAction SilentlyContinue }
@@ -271,3 +295,7 @@ if ($UpdateUrl) {
     Write-Utf8 (Join-Path $outDir "latest.json") ($latest | ConvertTo-Json -Depth 8)
 }
 Get-ChildItem $outDir -File | Where-Object { $_.Name -like "*$version*" -or $_.Name -eq "latest.json" } | ForEach-Object { "{0}  {1} bytes  sha256 {2}" -f $_.Name, $_.Length, (Get-FileHash $_.FullName -Algorithm SHA256).Hash }
+} finally {
+    if ($ownsSlot) { $buildSlot.ReleaseMutex() }
+    $buildSlot.Dispose()
+}

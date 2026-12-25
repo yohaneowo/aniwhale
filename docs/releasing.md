@@ -13,6 +13,8 @@ $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "…"
 powershell -ExecutionPolicy Bypass -File tools\build.ps1 -Out target\release-out
 ```
 
+同一個 Windows 工作階段內，跨資料夾執行的 `tools/build.ps1` 會依序建置。等到前一個建置完成後才檢查可用記憶體，預設至少需要 2 GB（`-MinFreeGB`），Cargo 預設同時跑 2 個工作（`-Jobs`）。直接執行的 Cargo 命令不會排隊，請避免同時在其他工作目錄做完整編譯。
+
 會得到 `setup.exe`、它的更新簽章 `setup.exe.sig` 和 `latest.json`。`tools/build.ps1` 開頭的註解列出所有參數。
 
 - 自己 fork 後要發布更新，先用 `cargo tauri signer generate` 產生自己的金鑰，把公鑰換進 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。
