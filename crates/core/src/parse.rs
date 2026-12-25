@@ -103,7 +103,6 @@ re!(re_ep_bar_range, r"(?:\|\s*|\s)(\d{1,3})\s*-\s*(\d{1,3})(?:\+|\s|\[|$)");
 re!(re_ep_word, r"(?i)\b(?:Episode\s*|EP)(\d{1,4})\b");
 re!(re_ep_before_bar, r"\s(\d{1,4})\s*(?:\||\()");
 re!(re_movie, r"(?i)剧场版|劇場版|\bMovie\b|\bthe movie\b");
-re!(re_pack, r"整理搬运|整理搬運|\bOVA Fin\b|\bFin\]|Reseed|BDRip|BDrip");
 re!(re_year_like, r"^(19|20)\d\d$");
 
 fn group_of(t: &str) -> Option<String> {
@@ -222,10 +221,12 @@ re!(re_lang_run, r"([简簡繁中日英]{1,4})(?:体|體)?(?:中文)?(双语|雙
 re!(re_lang_single, r"\[(简体|簡體|繁体|繁體|简中|繁中)\]|简中|繁體中文|繁体中文|繁體\]|简体\]|简体\+|繁体\+|簡體\+|繁體\+|\+简体|\+繁体");
 re!(re_token_split, r"[^A-Za-z0-9]+");
 
+re!(re_dual_audio, r"[日英粤粵国國]{2}雙語|[日英粤粵国國]{2}双语");
+re!(re_multi_sub, r"[0-9]+×Sub");
+
 fn langs(t: &str) -> Vec<&'static str> {
     let mut v: Vec<&'static str> = vec![];
-    let audio_dual = Regex::new(r"[日英粤粵国國]{2}雙語|[日英粤粵国國]{2}双语").unwrap();
-    let tt = audio_dual.replace_all(t, "");
+    let tt = re_dual_audio().replace_all(t, "");
     let t: &str = &tt;
     let add = |x: &'static str, v: &mut Vec<&'static str>| {
         if !v.contains(&x) {
@@ -281,7 +282,7 @@ fn langs(t: &str) -> Vec<&'static str> {
     if t.contains("英文") {
         add("eng", &mut v);
     }
-    if t.contains("多国") || t.contains("多國") || Regex::new(r"[0-9]+×Sub").unwrap().is_match(t) {
+    if t.contains("多国") || t.contains("多國") || re_multi_sub().is_match(t) {
         add("multi", &mut v);
     }
     if v.is_empty() && (t.contains("无字幕") || t.contains("無字幕") || t.contains("生肉")) {
@@ -329,17 +330,24 @@ fn aliases_v1(t: &str) -> Vec<String> {
     head.split('/').map(norm_alias).filter(|a| a.chars().count() >= 2).collect()
 }
 
+// A local file stem only needs its episode. A movie can still be a
+// range or a special, but a lone number is not an episode of a movie.
+fn labeled_episode(t: &str, is_movie: bool) -> Ep {
+    match episode(t, is_movie) {
+        Ep::One(_) if is_movie => Ep::None,
+        ep => ep,
+    }
+}
+
+pub(crate) fn parse_episode(raw: &str) -> Ep {
+    let t = normalize(raw);
+    labeled_episode(&t, re_movie().is_match(&t))
+}
+
 pub fn parse(raw: &str) -> Parsed {
     let t = normalize(raw);
     let is_movie = re_movie().is_match(&t);
-    let mut ep = episode(&t, is_movie);
-    if is_movie || (re_pack().is_match(&t) && !matches!(ep, Ep::One(_))) {
-        if let Ep::One(_) = ep {
-            if is_movie {
-                ep = Ep::None;
-            }
-        }
-    }
+    let ep = labeled_episode(&t, is_movie);
     Parsed {
         group: group_of(&t),
         season: season(&t),
@@ -469,4 +477,26 @@ pub fn matches_subject(p: &Parsed, s: &Subject) -> bool {
     });
     let season_ok = if p.season == 0 { s.season <= 1 } else { p.season == s.season };
     name_ok && season_ok && p.is_movie == s.movie
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn episode_only_agrees_with_full_labels() {
+        for title in ["Movie - 01", "Movie [01-12]", "Movie - SP", "BDRip [07]", "第３話", "Title S02E04", "Title"] {
+            assert_eq!(parse_episode(title), parse(title).ep, "{title}");
+        }
+        assert_eq!(parse_episode("Movie - 01"), Ep::None);
+        assert_eq!(parse_episode("Movie [01-12]"), Ep::Range(1, 12));
+        assert_eq!(parse_episode("BDRip [07]"), Ep::One(7));
+    }
+
+    #[test]
+    fn audio_labels_are_separate_from_subtitles() {
+        assert!(langs("日英雙語").is_empty());
+        assert_eq!(langs("国粤双语 12×Sub"), ["multi"]);
+        assert_eq!(langs("日英雙語 [CHT]"), ["cht"]);
+    }
 }

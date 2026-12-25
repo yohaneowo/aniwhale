@@ -7,6 +7,7 @@ use crate::store;
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -26,7 +27,7 @@ fn re_tail_number() -> &'static Regex {
 /// Episode number of a local file, or None if it cannot be told.
 pub fn episode_of(file_name: &str) -> Option<u32> {
     let stem = Path::new(file_name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    match parse::parse(&stem).ep {
+    match parse::parse_episode(&stem) {
         Ep::One(n) => return Some(n),
         Ep::Range(..) | Ep::Special => return None,
         Ep::None => {}
@@ -126,19 +127,20 @@ pub fn scan_with(db: &Db, folder_id: i64, list: Lister) -> Result<ScanReport> {
         // see but that is there now (a newer scan, the same path added
         // again) keeps its row and resume point (review 3M1).
         let gone = |p: &Path| matches!(std::fs::metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
-        let mut keep: Vec<String> = store::files_of_folder(db, folder_id)?.into_iter().map(|f| f.path).filter(|p| !gone(Path::new(p))).collect();
+        let mut keep: HashSet<String> = store::files_of_folder(db, folder_id)?.into_iter().map(|f| f.path).filter(|p| !gone(Path::new(p))).collect();
         for p in &found {
             let path = p.to_string_lossy().to_string();
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            if gone(p) {
-                continue;
-            }
-            let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            let size = match std::fs::metadata(p) {
+                Ok(m) => m.len(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => 0,
+            };
             let ep = episode_of(&name);
             with_episode += ep.is_some() as usize;
             let parsed = serde_json::to_value(parse::parse(&name))?;
             store::upsert_file(db, folder_id, &path, size, ep, &parsed)?;
-            keep.push(path);
+            keep.insert(path);
         }
         store::prune_files(db, folder_id, &keep, &unreadable)
     })?;
@@ -178,6 +180,7 @@ mod tests {
         let f = store::add_folder(&db, &dir.path().to_string_lossy(), None).unwrap();
         let r = scan(&db, f).unwrap();
         assert_eq!((r.files, r.with_episode, r.removed), (2, 2, 0));
+        assert_eq!(scan(&db, f).unwrap(), r, "a stable rescan keeps every row");
         std::fs::remove_file(dir.path().join("sub").join("02.mp4")).unwrap();
         let r = scan(&db, f).unwrap();
         assert_eq!((r.files, r.removed), (1, 1));
