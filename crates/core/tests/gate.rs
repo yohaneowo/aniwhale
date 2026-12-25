@@ -320,6 +320,7 @@ fn no_other_write_paths() {
             // the danmaku match is a POST to the website's proxy (it never names a Trakt host: see below)
             // phase 3c: member/mod.rs POSTs to admin's desktop API (抽一張, 觀看通知), never to a Trakt host
             // phase 3d: member/theater.rs POSTs only at its three call sites of the website's theater API (checked below)
+            // browser login: member/login.rs has one POST, to the website's own login routes (checked below)
             (
                 "Method::Post",
                 &[
@@ -328,6 +329,7 @@ fn no_other_write_paths() {
                     "crates/core/src/http.rs",
                     "crates/core/src/danmaku/site.rs",
                     "crates/core/src/member/mod.rs",
+                    "crates/core/src/member/login.rs",
                     "src-tauri/src/member_tests.rs",
                 ][..],
             ),
@@ -372,6 +374,13 @@ fn no_other_write_paths() {
             if !code.contains("let url = format!(\"{}{API_PREFIX}{path_and_query}\", self.site_base);") || !code.contains("pub const API_PREFIX: &str = \"/api/desktop/theater\";")
             {
                 problems.push(format!("{rel}: send() no longer builds the website's theater prefix"));
+            }
+        }
+        // browser login: its one POST goes to the website's login routes
+        if rel == "crates/core/src/member/login.rs" {
+            let posts: Vec<&str> = code.lines().filter(|l| l.contains("Method::Post")).collect();
+            if posts.len() != 1 || !posts[0].contains("url: format!(\"{base}/api/app-login/{path}\")") {
+                problems.push(format!("{rel}: a POST outside the website's login routes: {posts:?}"));
             }
         }
         // every other /sync/ literal must be a GET in read.rs

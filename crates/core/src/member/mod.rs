@@ -61,6 +61,7 @@
 //! (`expectedMemberId`, `traktUuid`: [`watch::WatchEvent::body_for`]), so
 //! admin can refuse one that is not the caller's.
 
+pub mod login;
 pub mod theater;
 pub mod theater_proxy;
 pub mod theater_rows;

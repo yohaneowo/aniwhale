@@ -9,7 +9,11 @@ export const memberApi = {
   status: (check = false) => call<MemberStatus>("member_status", { check }),
   // base "" = yohaneowo.com; the token is bound to that site (the same token 設定 → 彈幕 uses)
   login: (base: string, token: string, label: string) => call<MemberStatus>("member_login", { base, token, label }),
-  // removes the token from this computer only (revoke it on the website too)
+  // the website's page in the browser, 允許 there; answers once the browser came back. label "" = the computer's name
+  loginBrowser: (base: string, label: string) => call<MemberStatus>("member_login_browser", { base, label }),
+  loginCancel: () => call<boolean>("member_login_cancel"),
+  loginReopen: () => call<boolean>("member_login_reopen"),
+  // a token a browser login gave is revoked on the website too, a pasted one only removed from this computer
   logout: () => call<MemberStatus>("member_logout"),
   setAdminBase: (base: string) => call<MemberStatus>("member_set_admin_base", { base }),
   calendar: (start: string | null, days: number, refresh = false) => call<MemberCalendar>("member_calendar", { start, days, lang: "zh", refresh }),

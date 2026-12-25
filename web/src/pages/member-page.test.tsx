@@ -91,6 +91,7 @@ const signedIn = (set: string, remaining: number | null, over: Partial<MemberSta
   admin_base_saved: false,
   admin_fixed: true,
   admin_rebind: false,
+  login_pending: false,
   logged_in: true,
   token_hint: "ydt_0123",
   token_set: set,
@@ -297,9 +298,10 @@ describe("MemberPage (3c-M8): logout and another identity drop what the one befo
     expect(textOf(tree)).not.toContain("推薦今天還剩");
     expect(loginProps(tree)).toBeDefined();
     // B logs in (the tab is still 推薦): B's quota, no card, no lists of A's
-    loginProps(tree)!.onLogin("", "ydt_BBBB", "x");
+    loginProps(tree)!.onLogin("", "x");
     tree = await settle();
-    take("member_login").resolve(signedIn("set-b", 2));
+    expect(loginProps(tree)!.loggingIn, "cancel and reopen are offered while the browser is open").toBe(true);
+    take("member_login_browser").resolve(signedIn("set-b", 2));
     tree = await settle();
     const p = picksProps(tree)!;
     expect(p.card, "A's card after B logged in").toBeNull();

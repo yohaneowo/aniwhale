@@ -19,6 +19,11 @@ export function signedInLine(s: Pick<MemberStatus, "site_base" | "token_hint" | 
   return `已登入 ${s.site_base} 會員${name}${device}`;
 }
 
+/** What a login that was kept says. */
+export function loginDone(s: Pick<MemberStatus, "error">): string {
+  return s.error ? `登入資料已保存，但現在問不到伺服器：${s.error}` : "登入成功";
+}
+
 /** The one line under the signed-in line when 觀看通知 cannot be made (fix 1, H3); null when they can. */
 export function notifyLine(s: Pick<MemberStatus, "notify" | "notify_note">): string | null {
   if (!s.notify || s.notify === "ready") return null;
@@ -42,6 +47,7 @@ export function MemberPage() {
   const [tab, setTab] = useState<Tab>("calendar");
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [loggingIn, setLoggingIn] = useState(false);
   const [cal, setCal] = useState<MemberCalendar | null>(null);
   const [calError, setCalError] = useState<string | null>(null);
   const [start, setStart] = useState(() => localDate(new Date()));
@@ -248,12 +254,20 @@ export function MemberPage() {
         <MemberLoginCard
           status={status}
           locked={locked}
-          onLogin={(base, token, label) =>
+          loggingIn={loggingIn}
+          onLogin={(base, label) =>
             run(async () => {
-              const s = await statusCall(() => memberApi.login(base, token, label));
-              return s.error ? `已保存 token，但現在問不到伺服器：${s.error}` : "登入成功";
+              setLoggingIn(true);
+              try {
+                return loginDone(await statusCall(() => memberApi.loginBrowser(base, label)));
+              } finally {
+                setLoggingIn(false);
+              }
             })
           }
+          onCancelLogin={() => void memberApi.loginCancel().then(() => loadStatus(false), (e) => setMsg(errorText(e)))}
+          onReopen={() => void memberApi.loginReopen().catch((e) => setMsg(errorText(e)))}
+          onPaste={(base, token, label) => run(async () => loginDone(await statusCall(() => memberApi.login(base, token, label))))}
         />
       )}
       {status.logged_in && (
@@ -266,7 +280,7 @@ export function MemberPage() {
               <Button variant="outline" size="sm" disabled={locked} onClick={() => loadStatus(true)}>
                 重新確認
               </Button>
-              <Button variant="outline" size="sm" disabled={locked} onClick={() => run(async () => void (await statusCall(memberApi.logout)), "已登出（只清掉這台電腦的 token；要撤銷請到網站設定頁）")}>
+              <Button variant="outline" size="sm" disabled={locked} onClick={() => run(async () => void (await statusCall(memberApi.logout)), "已登出")}>
                 登出
               </Button>
             </span>

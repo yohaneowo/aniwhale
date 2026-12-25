@@ -186,6 +186,8 @@ pub struct Inner {
     pub secrets: Arc<dyn SecretStore>,
     /// the Trakt login waiting for the browser, if any
     pub login: LoginControl,
+    /// the 會員 login waiting for the browser, if any (its own port and page)
+    pub member_login: LoginControl,
     /// one pace for every Trakt client of the app: a 429 slows them all (L2)
     pub pacer: Arc<Pacer>,
     tables: Mutex<Option<Arc<Tables>>>,
@@ -267,6 +269,7 @@ impl AppState {
             http,
             secrets,
             login: LoginControl::default(),
+            member_login: LoginControl::default(),
             pacer: Arc::new(Pacer::default()),
             tables: Mutex::new(None),
             bt: Bt::new(move || Engine::start(engine(root.clone()))),

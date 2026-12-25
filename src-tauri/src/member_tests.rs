@@ -96,6 +96,10 @@ fn me_b() -> Value {
 
 impl Fake {
     fn answer(&self, r: &Request) -> Response {
+        // the website's own login routes
+        if let Some(path) = r.url.strip_prefix(&format!("{DEV}/api/app-login/")) {
+            return json_response(200, if path == "token" { json!({"token": TOKEN, "account": {"name": "Yohane", "avatar": null}}) } else { json!({}) });
+        }
         // any admin origin (admin-dev, or a custom one of the H1 test) answers the desktop routes
         let desktop = if r.url.starts_with(API) { None } else { r.url.find(member::API_PREFIX).map(|i| &r.url[i + member::API_PREFIX.len()..]) };
         if let Some(path) = desktop {
@@ -302,6 +306,77 @@ fn queue_plan(w: &World, db: &Db, plan_id: i64) -> anyhow::Result<usize> {
 /// What a login bound for the site: its admin origin and token set.
 fn binding(db: &Db, origin: &str) -> Option<member::Binding> {
     db.setting(&member::bound_setting_key(origin)).unwrap().and_then(|s| member::Binding::parse(&s))
+}
+
+/// The member in the browser: presses 允許 on the page opened.
+fn press_allow(url: &str) -> anyhow::Result<()> {
+    use std::io::{Read, Write};
+    let q: std::collections::HashMap<String, String> = tauri::Url::parse(url)?.query_pairs().into_owned().collect();
+    std::thread::spawn(move || {
+        let mut s = std::net::TcpStream::connect(format!("127.0.0.1:{}", q["port"])).unwrap();
+        write!(s, "GET /?code=yac_x&state={} HTTP/1.1\r\n\r\n", q["state"]).unwrap();
+        let _ = s.read_to_string(&mut String::new());
+    });
+    Ok(())
+}
+
+/// What was asked of the site's own login routes, once `n` came (a revoke is sent in the background).
+fn site_login_requests(w: &World, n: usize) -> Vec<Request> {
+    let start = std::time::Instant::now();
+    loop {
+        let r: Vec<Request> = w.http.requests().into_iter().filter(|r| r.url.starts_with(&format!("{DEV}/api/app-login/"))).collect();
+        if r.len() >= n || start.elapsed() > Duration::from_secs(5) {
+            return r;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// 登入 in the browser: the token the site gave is kept, bound and
+/// confirmed as a pasted one is; logging out revokes it on the site, with
+/// that very token. A pasted token is only removed here.
+#[test]
+fn a_browser_login_is_kept_like_a_pasted_one_and_revoked_at_logout() {
+    let w = world();
+    let db = w.st.db().unwrap();
+    let s = member_cmds::login_in_browser(&w.st, &db, DEV, " PC ", press_allow).unwrap();
+    assert!(s.logged_in && !s.login_pending && s.error.is_none());
+    assert_eq!((s.label.as_deref(), s.display_name.as_deref()), (Some("PC"), Some("Yohane")));
+    assert_eq!(w.st.secrets.get(&site::token_key(DEV)).unwrap().as_deref(), Some(TOKEN));
+    assert!(binding(&db, "https://dev.example.test:443").is_some());
+    assert_eq!(site_login_requests(&w, 1).len(), 1, "the trade");
+    assert!(!member_cmds::logout(&w.st, &db).unwrap().logged_in);
+    let sent = site_login_requests(&w, 2);
+    assert_eq!((sent.len(), sent[1].url.as_str(), bearer(&sent[1]).as_deref()), (2, "https://dev.example.test/api/app-login/sign-out", Some(TOKEN)));
+
+    // the same site, pasted this time: the earlier browser login says nothing about it
+    login(&w, &db);
+    member_cmds::logout(&w.st, &db).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(site_login_requests(&w, 2).len(), 2, "a pasted token may be in use elsewhere");
+}
+
+/// A token that is not kept is revoked again: admin refuses it, the site
+/// was changed meanwhile, or a write to Trakt began.
+#[test]
+fn a_browser_logins_token_that_is_not_kept_is_revoked() {
+    let w = world();
+    let db = w.st.db().unwrap();
+    w.fake.admin_next.lock().unwrap().push(refused(401, "invalidDesktopToken"));
+    assert!(member_cmds::login_in_browser(&w.st, &db, DEV, "", press_allow).is_err());
+    assert_eq!(w.st.secrets.get(&site::token_key(DEV)).unwrap(), None);
+    assert_eq!(site_login_requests(&w, 2).len(), 2, "refused by admin: revoked");
+
+    let other = w.st.db().unwrap();
+    let e = member_cmds::login_in_browser(&w.st, &db, DEV, "", |url| {
+        other.set_setting(site::S_SITE_BASE, "https://other.example")?;
+        press_allow(url)
+    })
+    .unwrap_err();
+    assert!(e.contains("網址改過"), "{e}");
+    assert_eq!(w.st.secrets.get(&site::token_key(DEV)).unwrap(), None);
+    assert_eq!(site_login_requests(&w, 4).len(), 4);
+    assert_eq!(db.setting(site::S_SITE_BASE).unwrap().as_deref(), Some("https://other.example"), "what was set stays");
 }
 
 /// Login: the token is kept for the dev site (as 設定 → 彈幕 keeps it),

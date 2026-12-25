@@ -270,6 +270,9 @@ fn main() {
             // phase 3c: member mode
             member_cmds::member_status,
             member_cmds::member_login,
+            member_cmds::member_login_browser,
+            member_cmds::member_login_cancel,
+            member_cmds::member_login_reopen,
             member_cmds::member_logout,
             member_cmds::member_set_admin_base,
             member_cmds::member_calendar,

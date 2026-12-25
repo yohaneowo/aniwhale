@@ -7,7 +7,7 @@ import { MemberWatches, watchLine } from "@/components/member-watches";
 import { setInvoker } from "@/lib/api";
 import { flushLine, identityKey, memberApi, memberErrorCode, quotaOfCard, quotaOfView, ROUND_RUNNING, shiftDate } from "@/lib/member";
 import type { CalendarItem, MemberCalendar, MemberQueue, MemberStatus, PickCard, PicksView } from "@/lib/member-types";
-import { notifyLine, signedInLine } from "@/pages/member";
+import { loginDone, notifyLine, signedInLine } from "@/pages/member";
 
 const noop = () => undefined;
 const render = (el: React.ReactElement) => renderToString(el).replaceAll("<!-- -->", "");
@@ -27,6 +27,7 @@ const status = (over: Partial<MemberStatus> = {}): MemberStatus => ({
   admin_fixed: true,
   admin_rebind: false,
   logged_in: false,
+  login_pending: false,
   token_hint: null,
   token_set: null,
   label: null,
@@ -103,22 +104,46 @@ const cal = (items: CalendarItem[], over: Partial<MemberCalendar> = {}): MemberC
 afterEach(() => setInvoker(async () => Promise.reject(new Error("no invoker"))));
 
 describe("member login card", () => {
-  it("logged out: explains the token, the button waits for a paste, the token field is a password", () => {
-    const html = render(<MemberLoginCard status={status()} locked={false} onLogin={noop} />);
+  const login = (over: Partial<MemberStatus> = {}, props: Partial<React.ComponentProps<typeof MemberLoginCard>> = {}) =>
+    render(
+      <MemberLoginCard status={status(over)} locked={false} loggingIn={false} onLogin={noop} onCancelLogin={noop} onReopen={noop} onPaste={noop} {...props} />,
+    );
+
+  it("logged out: one button, nothing to fill in; the pasted token is under 進階, a password field", () => {
+    const html = login();
     expect(html).toContain("登入會員");
-    expect(html).toContain("設定 → 追番桌面軟體");
-    expect(html).toContain('type="password"');
-    expect(html).toContain("ydt_ 開頭，47 個字元");
-    expect(button(html, "登入會員")).toContain('disabled=""');
+    expect(button(html, "登入（會打開瀏覽器）")).not.toContain('disabled=""');
+    expect(html).not.toContain("取消登入");
+    const advanced = html.slice(html.indexOf("<details"));
+    expect(advanced.slice(0, advanced.indexOf(">"))).not.toContain("open");
+    expect(advanced).toContain("設定 → 追番桌面軟體");
+    expect(advanced).toContain('type="password"');
+    expect(advanced).toContain("ydt_ 開頭，47 個字元");
+    expect(button(advanced, "用 token 登入")).toContain('disabled=""');
     expect(html).toContain("留空＝https://yohaneowo.com");
     expect(html).not.toContain("不知道 ");
   });
 
+  it("waiting for the browser: cancel and reopen work though the page is locked, also after it was left and opened again", () => {
+    for (const html of [login({}, { loggingIn: true, locked: true }), login({ login_pending: true })]) {
+      expect(button(html, "取消登入")).not.toContain('disabled=""');
+      expect(button(html, "重新打開登入頁")).not.toContain('disabled=""');
+      expect(html).not.toContain("登入（會打開瀏覽器）");
+      expect(button(html, "用 token 登入")).toContain('disabled=""');
+    }
+    expect(button(login({}, { locked: true }), "登入（會打開瀏覽器）")).toContain('disabled=""');
+  });
+
+  it("a login kept while the server can't be asked says so", () => {
+    expect(loginDone({ error: null })).toBe("登入成功");
+    expect(loginDone({ error: "離線" })).toContain("離線");
+  });
+
   it("a site without a known admin says so; a local test server asks for a test token", () => {
-    expect(render(<MemberLoginCard status={status({ site_base: "https://other.example", admin_base: null })} locked={false} onLogin={noop} />)).toContain(
-      "不知道 https://other.example 的 admin 網址",
-    );
-    const local = render(<MemberLoginCard status={status({ site_base: "http://127.0.0.1:3000", local_test: true })} locked={false} onLogin={noop} />);
+    const other = login({ site_base: "https://other.example", admin_base: null });
+    expect(other).toContain("不知道 https://other.example 的 admin 網址");
+    expect(other).toContain("網站：https://other.example");
+    const local = login({ site_base: "http://127.0.0.1:3000", local_test: true });
     expect(local).toContain("本機測試用的 token（ydtest_ 開頭）");
   });
 

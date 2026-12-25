@@ -58,7 +58,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::State;
+use tauri::{AppHandle, State};
 
 type R<T> = Result<T, String>;
 
@@ -615,6 +615,8 @@ pub struct MemberStatus {
     pub admin_rebind: bool,
     /// a token for this site is kept
     pub logged_in: bool,
+    /// a login is waiting for the browser
+    pub login_pending: bool,
     /// the token's first characters (`ydt_xxxx`), never the token
     pub token_hint: Option<String>,
     /// 3c-M8: the id the site's token was saved under ([`member::token_set_key`];
@@ -667,6 +669,7 @@ pub fn status_of(st: &AppState, db: &Db, check: bool) -> anyhow::Result<MemberSt
         admin_fixed: pairing.as_ref().is_some_and(|p| p.fixed),
         admin_rebind: token_hint.is_some() && client.as_ref().is_some_and(|c| c.needs_rebind()),
         logged_in: token_hint.is_some(),
+        login_pending: st.member_login.pending(),
         token_hint,
         token_set,
         label: db.setting(member::S_DEVICE_LABEL)?.filter(|l| !l.trim().is_empty()),
@@ -771,6 +774,77 @@ pub fn login(st: &AppState, db: &Db, base: &str, token: &str, label: &str) -> R<
     Ok(s)
 }
 
+/// 登入會員 in the browser ([`member::login`]): the website's own page is
+/// opened, the member presses 允許 there, and the device token it gives is
+/// kept as a pasted one is ([`login`]).
+#[tauri::command(async)]
+pub fn member_login_browser(app: AppHandle, state: State<AppState>, base: String, label: String) -> R<MemberStatus> {
+    use tauri_plugin_opener::OpenerExt;
+    let db = db!(state);
+    idle!(db);
+    login_in_browser(&state, &db, &base, &label, |url| app.opener().open_url(url, None::<&str>).map_err(|e| anyhow::anyhow!("打不開瀏覽器：{e}")))
+}
+
+/// [`member_login_browser`]'s work. A token that ends up not kept is
+/// revoked again: cancelled, the app busy writing by then, the site changed
+/// in 設定 meanwhile, or refused.
+pub fn login_in_browser(st: &AppState, db: &Db, base: &str, label: &str, open: impl FnOnce(&str) -> anyhow::Result<()>) -> R<MemberStatus> {
+    let typed = base.trim().trim_end_matches('/');
+    let to = if typed.is_empty() { site::DEFAULT_BASE } else { typed };
+    let device = Some(label.trim().to_string()).filter(|l| !l.is_empty()).or_else(|| std::env::var("COMPUTERNAME").ok()).unwrap_or_default();
+    let before = site_of(db).map_err(err)?;
+    // ends a login still waiting; 「取消登入」 ends this one
+    let attempt = st.member_login.begin();
+    let token = member::login::sign_in(st.http.as_ref(), to, &device, &attempt, open).map_err(err)?;
+    let kept = (|| {
+        idle!(db);
+        attempt.check().map_err(err)?;
+        if site_of(db).map_err(err)? != before {
+            return Err("登入途中網站網址改過了，這次登入沒有保存，請再登入一次".into());
+        }
+        // over: the status returned says no login is waiting
+        drop(attempt);
+        login(st, db, base, &token, label)
+    })();
+    let _g = st.credentials();
+    if st.secrets.get(&site::token_key(to)).ok().flatten().as_deref() == Some(token.as_str()) {
+        // logging out revokes it: it was made for this computer alone
+        let origin = site::origin(to).unwrap_or_default();
+        if let Some(set) = db.setting(&member::token_set_key(&origin)).map_err(err)? {
+            db.set_setting(&member::login::browser_login_key(&origin), &set).map_err(err)?;
+        }
+    } else {
+        revoke_later(st, to.to_string(), token);
+    }
+    kept
+}
+
+/// Have the site revoke `token`, without anyone waiting for it: offline, it
+/// stays on the website's list of devices, where it can be revoked too.
+fn revoke_later(st: &AppState, base: String, token: String) {
+    let http = st.http.clone();
+    std::thread::spawn(move || {
+        let _ = member::login::sign_out(http.as_ref(), &base, &token);
+    });
+}
+
+/// 「取消登入」: stop waiting for the browser now; the login's port is
+/// closed on return.
+#[tauri::command(async)]
+pub fn member_login_cancel(state: State<AppState>) -> R<bool> {
+    Ok(state.member_login.cancel())
+}
+
+/// 「重新打開登入頁」: the waiting login's page again, for a tab that was
+/// closed. False when no login is waiting.
+#[tauri::command(async)]
+pub fn member_login_reopen(app: AppHandle, state: State<AppState>) -> R<bool> {
+    use tauri_plugin_opener::OpenerExt;
+    let Some(url) = state.member_login.authorize_url() else { return Ok(false) };
+    app.opener().open_url(url, None::<&str>).map_err(|e| format!("打不開瀏覽器：{e}"))?;
+    Ok(true)
+}
+
 /// The site's token and everything that went with it: the binding, the
 /// identity, the token-set id, the label (登出, a refused login).
 fn forget_site_token(st: &AppState, db: &Db, base: &str) -> anyhow::Result<()> {
@@ -813,6 +887,7 @@ fn forget_site_token_locked(st: &AppState, db: &Db, base: &str) -> anyhow::Resul
 pub fn on_token_removed(db: &Db, base: &str) -> anyhow::Result<()> {
     let origin = site::origin(base).unwrap_or_else(|| "invalid".into());
     db.delete_setting(&member::bound_setting_key(&origin))?;
+    db.delete_setting(&member::login::browser_login_key(&origin))?;
     db.delete_setting(&member::token_set_key(&origin))?;
     forget_identity(db, &origin)
 }
@@ -830,9 +905,10 @@ pub fn on_token_saved(db: &Db, base: &str) -> anyhow::Result<()> {
 }
 
 /// 登出: the token of the site saved now is removed from Credential
-/// Manager (nothing is told to the server; revoke it on the website's
-/// settings page too), the identity, the label and the waiting 觀看通知
-/// are dropped. 設定 → 彈幕 loses the same token: it is one token.
+/// Manager, the identity, the label and the waiting 觀看通知 are dropped.
+/// 設定 → 彈幕 loses the same token: it is one token. One a browser login
+/// gave is revoked on the website too; a pasted one is not (it may be in use
+/// on another computer): the website's settings page revokes it.
 #[tauri::command(async)]
 pub fn member_logout(state: State<AppState>) -> R<MemberStatus> {
     let db = db!(state);
@@ -842,8 +918,21 @@ pub fn member_logout(state: State<AppState>) -> R<MemberStatus> {
 
 /// [`member_logout`]'s work.
 pub fn logout(st: &AppState, db: &Db) -> R<MemberStatus> {
-    let (base, _) = site_of(db).map_err(err)?;
+    let (base, origin) = site_of(db).map_err(err)?;
+    let revoked = {
+        let _g = st.credentials();
+        let set = db.setting(&member::token_set_key(&origin)).map_err(err)?;
+        let by_browser = set.is_some() && set == db.setting(&member::login::browser_login_key(&origin)).map_err(err)?;
+        if by_browser {
+            st.secrets.get(&site::token_key(&base)).map_err(err)?
+        } else {
+            None
+        }
+    };
     forget_site_token(st, db, &base).map_err(err)?;
+    if let Some(token) = revoked {
+        revoke_later(st, base.clone(), token);
+    }
     st.member.queue().clear().map_err(err)?;
     status_of(st, db, false).map_err(err)
 }

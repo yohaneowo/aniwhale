@@ -158,6 +158,8 @@ export type MemberStatus = {
   /** the custom admin changed since the token was bound: log in again before anything is sent */
   admin_rebind: boolean;
   logged_in: boolean;
+  /** a login is waiting for the browser */
+  login_pending: boolean;
   /** the token's first characters, never the token */
   token_hint: string | null;
   /** the id the token was saved under (a new one per login; nothing of the token), null logged out (3c-M8) */

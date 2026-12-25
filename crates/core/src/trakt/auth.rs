@@ -101,6 +101,37 @@ impl LoginAttempt<'_> {
         Ok(())
     }
 
+    /// Wait on the loopback address `addr` for the browser to come back to
+    /// `path` with this attempt's `state`: `page` makes the page to open from
+    /// the port listened on (`addr` may ask for any free one, port 0), `open`
+    /// opens it. The port is closed when this returns; the connection the
+    /// browser waits on comes back with its answer, still to be answered.
+    /// The website's login ([`crate::member::login`]).
+    pub(crate) fn browser_answer(
+        &self,
+        addr: &str,
+        path: &str,
+        state: &str,
+        timeout: Duration,
+        page: impl FnOnce(u16) -> String,
+        open: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<(TcpStream, Callback)> {
+        // marked before the cancel check, so a cancel either stops the bind
+        // or waits for the port to close again
+        self.set_listening(true);
+        let waited = (|| {
+            self.check()?;
+            let listener = TcpListener::bind(addr).with_context(|| format!("無法監聽 {addr}"))?;
+            let url = page(listener.local_addr()?.port());
+            *self.shared.url.lock().unwrap() = Some(url.clone());
+            open(&url)?;
+            wait_for_answer(&listener, path, state, timeout, &|| self.cancelled())
+        })();
+        *self.shared.url.lock().unwrap() = None;
+        self.set_listening(false); // the listener was dropped with the closure
+        waited
+    }
+
     fn set_listening(&self, on: bool) {
         *self.shared.listening.lock().unwrap() = on;
         if !on {
@@ -160,7 +191,11 @@ pub fn random_token(n: usize) -> String {
 
 /// (verifier, S256 challenge)
 pub fn pkce_pair() -> (String, String) {
-    let verifier = random_token(64);
+    pkce_of(random_token(64))
+}
+
+/// `verifier` with its S256 challenge.
+pub(crate) fn pkce_of(verifier: String) -> (String, String) {
     let challenge = b64url(&Sha256::digest(verifier.as_bytes()));
     (verifier, challenge)
 }
@@ -193,7 +228,7 @@ pub enum Callback {
     Error(String),
 }
 
-fn parse_callback(request_line: &str, path: &str, state: &str) -> Option<Result<Callback>> {
+fn parse_callback(request_line: &str, path: &str, state: &str) -> Option<Callback> {
     // "GET /callback?code=..&state=.. HTTP/1.1"
     let target = request_line.split_whitespace().nth(1)?;
     let u = url::Url::parse(&format!("http://localhost{target}")).ok()?;
@@ -208,10 +243,10 @@ fn parse_callback(request_line: &str, path: &str, state: &str) -> Option<Result<
         return None;
     }
     if let Some(e) = q.get("error") {
-        return Some(Ok(Callback::Error(e.clone())));
+        return Some(Callback::Error(e.clone()));
     }
     let code = q.get("code")?;
-    Some(Ok(Callback::Code(code.clone())))
+    Some(Callback::Code(code.clone()))
 }
 
 fn reply(mut s: TcpStream, msg: &str) {
@@ -222,6 +257,20 @@ fn reply(mut s: TcpStream, msg: &str) {
 /// Wait for the browser to come back to the loopback redirect, until the
 /// timeout or until `cancelled` says stop.
 pub fn wait_for_code(listener: &TcpListener, path: &str, state: &str, timeout: Duration, cancelled: &dyn Fn() -> bool) -> Result<String> {
+    match wait_for_answer(listener, path, state, timeout, cancelled)? {
+        (s, Callback::Code(code)) => {
+            reply(s, "授權完成，可以關掉這個分頁回到 anime-desktop。");
+            Ok(code)
+        }
+        (s, Callback::Error(e)) => {
+            reply(s, "授權失敗，請回到 anime-desktop。");
+            bail!("Trakt 授權失敗：{e}")
+        }
+    }
+}
+
+/// [`wait_for_code`]'s wait: the answer and the connection it came on.
+fn wait_for_answer(listener: &TcpListener, path: &str, state: &str, timeout: Duration, cancelled: &dyn Fn() -> bool) -> Result<(TcpStream, Callback)> {
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -238,18 +287,7 @@ pub fn wait_for_code(listener: &TcpListener, path: &str, state: &str, timeout: D
                 let line = text.lines().next().unwrap_or("");
                 match parse_callback(line, path, state) {
                     None => reply(s, ""),
-                    Some(Ok(Callback::Code(code))) => {
-                        reply(s, "授權完成，可以關掉這個分頁回到 anime-desktop。");
-                        return Ok(code);
-                    }
-                    Some(Ok(Callback::Error(e))) => {
-                        reply(s, "授權失敗，請回到 anime-desktop。");
-                        bail!("Trakt 授權失敗：{e}");
-                    }
-                    Some(Err(e)) => {
-                        reply(s, "授權失敗，請回到 anime-desktop。");
-                        return Err(e);
-                    }
+                    Some(answer) => return Ok((s, answer)),
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(50)),
@@ -523,9 +561,9 @@ mod tests {
     #[test]
     fn callback_checks_state_and_path() {
         assert!(parse_callback("GET /favicon.ico HTTP/1.1", "/callback", "s").is_none());
-        assert!(matches!(parse_callback("GET /callback?code=c&state=s HTTP/1.1", "/callback", "s"), Some(Ok(Callback::Code(c))) if c == "c"));
+        assert!(matches!(parse_callback("GET /callback?code=c&state=s HTTP/1.1", "/callback", "s"), Some(Callback::Code(c)) if c == "c"));
         assert!(parse_callback("GET /callback?code=c&state=x HTTP/1.1", "/callback", "s").is_none(), "an old tab's code is ignored");
-        assert!(matches!(parse_callback("GET /callback?error=access_denied&state=s HTTP/1.1", "/callback", "s"), Some(Ok(Callback::Error(_)))));
+        assert!(matches!(parse_callback("GET /callback?error=access_denied&state=s HTTP/1.1", "/callback", "s"), Some(Callback::Error(_))));
         assert!(parse_callback("GET /callback?error=access_denied&state=old HTTP/1.1", "/callback", "s").is_none(), "an old tab's denial is ignored");
         assert!(parse_callback("GET /callback?error=access_denied HTTP/1.1", "/callback", "s").is_none());
     }
