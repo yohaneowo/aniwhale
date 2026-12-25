@@ -233,13 +233,19 @@ pub fn remove_device_token(state: State<AppState>) -> R<MediaSettings> {
     let db = db!(state);
     idle!(db);
     let base = site::base_or_default(db.setting(site::S_SITE_BASE).map_err(err)?.as_deref());
-    {
+    let revoked = {
         let _g = state.credentials();
+        // a browser login's token is revoked on the site too, as 登出 does
+        let token = crate::member_cmds::browser_token(&state, &db, &base).map_err(err)?;
         // phase 3d (§7.5): the token goes — the theater's plays of its member end
         crate::theater::retire_locked(&state);
         site::store_token(state.secrets.as_ref(), &base, "").map_err(err)?;
         // fix 1 (H1, H3): the binding and the identity went with the token; member mode is logged out too
         crate::member_cmds::on_token_removed(&db, &base).map_err(err)?;
+        token
+    };
+    if let Some(token) = revoked {
+        crate::member_cmds::revoke_later(&state, base, token);
     }
     drop(db);
     media_settings(state)

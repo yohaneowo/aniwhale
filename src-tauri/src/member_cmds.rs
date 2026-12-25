@@ -742,22 +742,41 @@ pub fn login(st: &AppState, db: &Db, base: &str, token: &str, label: &str) -> R<
     if token.trim().is_empty() {
         return Err("要貼上網站「設定 → 追番桌面軟體」發的裝置 token".into());
     }
-    // the token set this login saved, and the admin it bound it to (review M3,
-    // review 2 M2: a refusal cleans up only that very credential)
-    let saved_set = {
+    let saved = {
         // one lock (fix 2, H1): the token, its new set id and the binding of that set to this site's admin go in together
         let _g = st.credentials();
-        media_cmds::save_site_locked(st, db, base, token)?;
-        let (base_now, origin) = site_of(db).map_err(err)?;
-        let token_set = db.setting(&member::token_set_key(&origin)).map_err(err)?.unwrap_or_default();
-        let mut admin_origin = String::new();
-        if let Some(p) = member::pairing_for(&base_now, custom_admin(db, &origin).map_err(err)?.as_deref()) {
-            admin_origin = p.admin_origin.clone();
-            let b = member::Binding { admin_origin: p.admin_origin, token_set: token_set.clone() };
-            db.set_setting(&member::bound_setting_key(&origin), &b.to_setting()).map_err(err)?;
-        }
-        (base_now, token_set, admin_origin)
+        save_login_locked(st, db, base, token)?
     };
+    confirm_login(st, db, &saved, label)
+}
+
+/// What a login saved: the site, the token's set id and the admin it was
+/// bound to (review M3, review 2 M2: a refusal cleans up only that very
+/// credential).
+struct SavedLogin {
+    base: String,
+    token_set: String,
+    admin_origin: String,
+}
+
+/// The token, its new set id and its binding to the site's admin. The caller
+/// holds the credentials lock.
+fn save_login_locked(st: &AppState, db: &Db, base: &str, token: &str) -> R<SavedLogin> {
+    media_cmds::save_site_locked(st, db, base, token)?;
+    let (base, origin) = site_of(db).map_err(err)?;
+    let token_set = db.setting(&member::token_set_key(&origin)).map_err(err)?.unwrap_or_default();
+    let mut admin_origin = String::new();
+    if let Some(p) = member::pairing_for(&base, custom_admin(db, &origin).map_err(err)?.as_deref()) {
+        admin_origin = p.admin_origin.clone();
+        let b = member::Binding { admin_origin: p.admin_origin, token_set: token_set.clone() };
+        db.set_setting(&member::bound_setting_key(&origin), &b.to_setting()).map_err(err)?;
+    }
+    Ok(SavedLogin { base, token_set, admin_origin })
+}
+
+/// The label of a login just saved, and what admin says to it. Err when admin
+/// refuses the token: it is removed again.
+fn confirm_login(st: &AppState, db: &Db, saved: &SavedLogin, label: &str) -> R<MemberStatus> {
     let label: String = label.trim().chars().take(40).collect();
     if label.is_empty() {
         db.delete_setting(member::S_DEVICE_LABEL).map_err(err)?;
@@ -768,7 +787,7 @@ pub fn login(st: &AppState, db: &Db, base: &str, token: &str, label: &str) -> R<
     if s.error_code.as_deref() == Some(MemberError::Unauthorized.code()) {
         // review M3: only the token this login saved, if it is still the one saved now
         // (a later login or another site meanwhile is left alone, its plays too)
-        let _ = forget_site_token_if(st, db, &saved_set.0, &saved_set.1, &saved_set.2);
+        let _ = forget_site_token_if(st, db, saved);
         return Err(format!("{}；這把 token 沒有保存", s.error.unwrap_or_default()));
     }
     Ok(s)
@@ -785,43 +804,93 @@ pub fn member_login_browser(app: AppHandle, state: State<AppState>, base: String
     login_in_browser(&state, &db, &base, &label, |url| app.opener().open_url(url, None::<&str>).map_err(|e| anyhow::anyhow!("打不開瀏覽器：{e}")))
 }
 
+/// The site and the logins a browser login found when it began: the site
+/// saved, its token set, and that of the site logged in to. Another one by
+/// the time the browser comes back was saved later, in 設定, and stays.
+type LoginsSeen = (String, Option<String>, Option<String>);
+
+fn logins_seen(db: &Db, to: &str) -> anyhow::Result<LoginsSeen> {
+    let (base, origin) = site_of(db)?;
+    let there = member::token_set_key(&site::origin(to).unwrap_or_default());
+    Ok((base, db.setting(&member::token_set_key(&origin))?, db.setting(&there)?))
+}
+
+/// A browser login's token goes in, unless another login did since `seen`;
+/// marked as a browser login's in the same hold, so that logging out revokes
+/// it. Err: it is not kept.
+fn save_browser_login(st: &AppState, db: &Db, base: &str, to: &str, token: &str, seen: &LoginsSeen) -> R<SavedLogin> {
+    let _g = st.credentials();
+    if logins_seen(db, to).map_err(err)? != *seen {
+        return Err(LOGIN_CHANGED.into());
+    }
+    let origin = site::origin(to).unwrap_or_default();
+    let saved = save_login_locked(st, db, base, token).and_then(|s| db.set_setting(&member::login::browser_login_key(&origin), &s.token_set).map_err(err).map(|()| s));
+    if saved.is_err() && matches!(st.secrets.get(&site::token_key(to)), Ok(Some(t)) if t == token) {
+        // half saved: out again
+        let _ = site::store_token(st.secrets.as_ref(), to, "");
+        let _ = on_token_removed(db, to);
+    }
+    saved
+}
+
+const LOGIN_CHANGED: &str = "登入途中網站網址或登入資料改過了，這次登入沒有保存，請再登入一次";
+
 /// [`member_login_browser`]'s work. A token that ends up not kept is
-/// revoked again: cancelled, the app busy writing by then, the site changed
-/// in 設定 meanwhile, or refused.
+/// revoked again: cancelled, the app busy writing by then, the site or its
+/// token changed in 設定 meanwhile, or refused.
 pub fn login_in_browser(st: &AppState, db: &Db, base: &str, label: &str, open: impl FnOnce(&str) -> anyhow::Result<()>) -> R<MemberStatus> {
     let typed = base.trim().trim_end_matches('/');
     let to = if typed.is_empty() { site::DEFAULT_BASE } else { typed };
     let device = Some(label.trim().to_string()).filter(|l| !l.is_empty()).or_else(|| std::env::var("COMPUTERNAME").ok()).unwrap_or_default();
-    let before = site_of(db).map_err(err)?;
+    let seen = logins_seen(db, to).map_err(err)?;
     // ends a login still waiting; 「取消登入」 ends this one
     let attempt = st.member_login.begin();
-    let token = member::login::sign_in(st.http.as_ref(), to, &device, &attempt, open).map_err(err)?;
-    let kept = (|| {
-        idle!(db);
-        attempt.check().map_err(err)?;
-        if site_of(db).map_err(err)? != before {
-            return Err("登入途中網站網址改過了，這次登入沒有保存，請再登入一次".into());
-        }
-        // over: the status returned says no login is waiting
-        drop(attempt);
-        login(st, db, base, &token, label)
-    })();
+    let keep = |token: &str| {
+        let kept = (|| {
+            idle!(db);
+            let saved = save_browser_login(st, db, base, to, token, &seen)?;
+            match confirm_login(st, db, &saved, label) {
+                Ok(s) if login_still_saved(st, db, &saved) => Ok(s),
+                Ok(_) => Err(LOGIN_CHANGED.to_string()),
+                Err(e) => {
+                    let _ = forget_site_token_if(st, db, &saved);
+                    Err(e)
+                }
+            }
+        })();
+        kept.map_err(|e: String| {
+            revoke_later(st, to.to_string(), token.to_string());
+            anyhow::anyhow!(e)
+        })
+    };
+    let mut s = member::login::sign_in(st.http.as_ref(), to, &device, &attempt, open, keep).map_err(err)?;
+    s.login_pending = false; // over with this answer
+    Ok(s)
+}
+
+/// Whether the login saved is still the one the app has. What can't be read
+/// counts as still there: a token in use is not revoked on a guess.
+fn login_still_saved(st: &AppState, db: &Db, saved: &SavedLogin) -> bool {
     let _g = st.credentials();
-    if st.secrets.get(&site::token_key(to)).ok().flatten().as_deref() == Some(token.as_str()) {
-        // logging out revokes it: it was made for this computer alone
-        let origin = site::origin(to).unwrap_or_default();
-        if let Some(set) = db.setting(&member::token_set_key(&origin)).map_err(err)? {
-            db.set_setting(&member::login::browser_login_key(&origin), &set).map_err(err)?;
-        }
-    } else {
-        revoke_later(st, to.to_string(), token);
+    let now = site_of(db).and_then(|(base, origin)| Ok((base, db.setting(&member::token_set_key(&origin))?)));
+    now.map_or(true, |(base, set)| base == saved.base && set.as_deref() == Some(saved.token_set.as_str()))
+}
+
+/// The token of `base` when a browser login gave it: whoever removes it has
+/// the site revoke it ([`revoke_later`]). The caller holds the credentials
+/// lock.
+pub fn browser_token(st: &AppState, db: &Db, base: &str) -> anyhow::Result<Option<String>> {
+    let origin = site::origin(base).unwrap_or_default();
+    let set = db.setting(&member::token_set_key(&origin))?;
+    if set.is_none() || set != db.setting(&member::login::browser_login_key(&origin))? {
+        return Ok(None);
     }
-    kept
+    st.secrets.get(&site::token_key(base))
 }
 
 /// Have the site revoke `token`, without anyone waiting for it: offline, it
 /// stays on the website's list of devices, where it can be revoked too.
-fn revoke_later(st: &AppState, base: String, token: String) {
+pub fn revoke_later(st: &AppState, base: String, token: String) {
     let http = st.http.clone();
     std::thread::spawn(move || {
         let _ = member::login::sign_out(http.as_ref(), &base, &token);
@@ -845,29 +914,21 @@ pub fn member_login_reopen(app: AppHandle, state: State<AppState>) -> R<bool> {
     Ok(true)
 }
 
-/// The site's token and everything that went with it: the binding, the
-/// identity, the token-set id, the label (登出, a refused login).
-fn forget_site_token(st: &AppState, db: &Db, base: &str) -> anyhow::Result<()> {
-    let _g = st.credentials();
-    // phase 3d (§7.5): the theater's plays of this identity end, in the same hold
-    crate::theater::retire_locked(st);
-    forget_site_token_locked(st, db, base)
-}
-
-/// [`forget_site_token`], only while the site saved now is `base`, its
+/// [`forget_site_token_locked`], only while the site saved now is `base`, its
 /// token set is still `token_set` (review M3: a late refusal of an older
 /// login) and its admin is still `admin_origin`, the one that refused
 /// (review 2 M2: a custom admin changed meanwhile — the refusal was the old
 /// admin's). Returns whether it was forgotten.
-fn forget_site_token_if(st: &AppState, db: &Db, base: &str, token_set: &str, admin_origin: &str) -> anyhow::Result<bool> {
+fn forget_site_token_if(st: &AppState, db: &Db, saved: &SavedLogin) -> anyhow::Result<bool> {
+    let SavedLogin { base, token_set, admin_origin } = saved;
     let _g = st.credentials();
     let (base_now, origin) = site_of(db)?;
     let set_now = db.setting(&member::token_set_key(&origin))?.unwrap_or_default();
-    if base_now != base || set_now.is_empty() || set_now != token_set {
+    if base_now != *base || set_now.is_empty() || set_now != *token_set {
         return Ok(false);
     }
     let admin_now = member::pairing_for(&base_now, custom_admin(db, &origin)?.as_deref()).map(|p| p.admin_origin).unwrap_or_default();
-    if admin_now != admin_origin {
+    if admin_now != *admin_origin {
         return Ok(false);
     }
     crate::theater::retire_locked(st);
@@ -875,7 +936,9 @@ fn forget_site_token_if(st: &AppState, db: &Db, base: &str, token_set: &str, adm
     Ok(true)
 }
 
-/// [`forget_site_token`]'s work. The caller holds `credentials`.
+/// The site's token and everything that went with it: the binding, the
+/// identity, the token-set id, the label (登出, a refused login). The caller
+/// holds `credentials`.
 fn forget_site_token_locked(st: &AppState, db: &Db, base: &str) -> anyhow::Result<()> {
     site::store_token(st.secrets.as_ref(), base, "")?;
     on_token_removed(db, base)?;
@@ -918,18 +981,15 @@ pub fn member_logout(state: State<AppState>) -> R<MemberStatus> {
 
 /// [`member_logout`]'s work.
 pub fn logout(st: &AppState, db: &Db) -> R<MemberStatus> {
-    let (base, origin) = site_of(db).map_err(err)?;
+    let (base, _) = site_of(db).map_err(err)?;
     let revoked = {
         let _g = st.credentials();
-        let set = db.setting(&member::token_set_key(&origin)).map_err(err)?;
-        let by_browser = set.is_some() && set == db.setting(&member::login::browser_login_key(&origin)).map_err(err)?;
-        if by_browser {
-            st.secrets.get(&site::token_key(&base)).map_err(err)?
-        } else {
-            None
-        }
+        let token = browser_token(st, db, &base).map_err(err)?;
+        // phase 3d (§7.5): the theater's plays of this identity end, in the same hold
+        crate::theater::retire_locked(st);
+        forget_site_token_locked(st, db, &base).map_err(err)?;
+        token
     };
-    forget_site_token(st, db, &base).map_err(err)?;
     if let Some(token) = revoked {
         revoke_later(st, base.clone(), token);
     }

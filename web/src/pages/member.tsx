@@ -137,6 +137,21 @@ export function MemberPage() {
   );
   useEffect(() => loadStatus(true), [loadStatus]);
 
+  // a login begun before this page was opened again: its answer went to the page of then, so follow it to its end
+  const loginElsewhere = !loggingIn && status?.login_pending === true;
+  useEffect(() => {
+    if (!loginElsewhere) return;
+    const t = setInterval(() => {
+      memberApi.status(false).then(
+        (s) => {
+          if (!s.login_pending) loadStatus(true);
+        },
+        () => undefined,
+      );
+    }, 2000);
+    return () => clearInterval(t);
+  }, [loginElsewhere, loadStatus]);
+
   const loadCalendar = useCallback((from: string, refresh: boolean) => {
     const n = ++calSeq.current;
     const g = gen.current;
@@ -260,12 +275,23 @@ export function MemberPage() {
               setLoggingIn(true);
               try {
                 return loginDone(await statusCall(() => memberApi.loginBrowser(base, label)));
+              } catch (e) {
+                loadStatus(false); // the site or its token may have changed meanwhile
+                throw e;
               } finally {
                 setLoggingIn(false);
               }
             })
           }
-          onCancelLogin={() => void memberApi.loginCancel().then(() => loadStatus(false), (e) => setMsg(errorText(e)))}
+          onCancelLogin={() =>
+            // a login begun here answers by itself, cancelled or (too late to cancel) kept
+            void memberApi.loginCancel().then(
+              () => {
+                if (!loggingIn) loadStatus(false);
+              },
+              (e) => setMsg(errorText(e)),
+            )
+          }
           onReopen={() => void memberApi.loginReopen().catch((e) => setMsg(errorText(e)))}
           onPaste={(base, token, label) => run(async () => loginDone(await statusCall(() => memberApi.login(base, token, label))))}
         />

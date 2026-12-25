@@ -32,6 +32,8 @@ pub const REFRESH_REFUSED: &str = "Trakt 不接受換新 token，請到設定頁
 /// whoever cancels it.
 struct Shared {
     cancelled: AtomicBool,
+    /// past cancelling: the login is being kept ([`LoginAttempt::settle`])
+    settled: AtomicBool,
     /// true while the loopback port may be open
     listening: Mutex<bool>,
     closed: Condvar,
@@ -61,16 +63,25 @@ impl LoginControl {
     pub fn begin(&self) -> LoginAttempt<'_> {
         self.cancel();
         let id = self.next.fetch_add(1, Ordering::SeqCst);
-        let shared = Arc::new(Shared { cancelled: AtomicBool::new(false), listening: Mutex::new(false), closed: Condvar::new(), url: Mutex::new(None) });
+        let shared =
+            Arc::new(Shared { cancelled: AtomicBool::new(false), settled: AtomicBool::new(false), listening: Mutex::new(false), closed: Condvar::new(), url: Mutex::new(None) });
         *self.current.lock().unwrap() = Some((id, shared.clone()));
         LoginAttempt { ctl: self, id, shared }
     }
 
     /// Cancel the waiting login: its state and PKCE verifier are void (a code
     /// that still comes back is neither exchanged nor kept), and when this
-    /// returns its loopback port is closed. False when no login was waiting.
+    /// returns its loopback port is closed. False when no login was waiting,
+    /// or it is being kept already.
     pub fn cancel(&self) -> bool {
-        let Some((_, shared)) = self.current.lock().unwrap().take() else { return false };
+        let shared = {
+            let mut current = self.current.lock().unwrap();
+            if current.as_ref().is_some_and(|(_, s)| s.settled.load(Ordering::SeqCst)) {
+                return false;
+            }
+            let Some((_, shared)) = current.take() else { return false };
+            shared
+        };
         shared.cancelled.store(true, Ordering::SeqCst);
         let open = shared.listening.lock().unwrap();
         let _ = shared.closed.wait_timeout_while(open, CANCEL_WAIT, |listening| *listening).unwrap();
@@ -98,6 +109,17 @@ impl LoginAttempt<'_> {
         if self.cancelled() {
             bail!(CANCELLED);
         }
+        Ok(())
+    }
+
+    /// From here on the login can't be cancelled (it still counts as pending
+    /// until the attempt is dropped); Err([`CANCELLED`]) when it was before.
+    pub(crate) fn settle(&self) -> Result<()> {
+        let current = self.ctl.current.lock().unwrap();
+        if !current.as_ref().is_some_and(|(id, _)| *id == self.id) {
+            bail!(CANCELLED);
+        }
+        self.shared.settled.store(true, Ordering::SeqCst);
         Ok(())
     }
 

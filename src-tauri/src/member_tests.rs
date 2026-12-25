@@ -308,16 +308,23 @@ fn binding(db: &Db, origin: &str) -> Option<member::Binding> {
     db.setting(&member::bound_setting_key(origin)).unwrap().and_then(|s| member::Binding::parse(&s))
 }
 
-/// The member in the browser: presses 允許 on the page opened.
-fn press_allow(url: &str) -> anyhow::Result<()> {
+/// The member in the browser: presses 允許 on the page opened. `told` gets
+/// where the app then sent the browser.
+fn press_allow_and_tell(url: &str, told: std::sync::mpsc::Sender<String>) -> anyhow::Result<()> {
     use std::io::{Read, Write};
     let q: std::collections::HashMap<String, String> = tauri::Url::parse(url)?.query_pairs().into_owned().collect();
     std::thread::spawn(move || {
         let mut s = std::net::TcpStream::connect(format!("127.0.0.1:{}", q["port"])).unwrap();
         write!(s, "GET /?code=yac_x&state={} HTTP/1.1\r\n\r\n", q["state"]).unwrap();
-        let _ = s.read_to_string(&mut String::new());
+        let mut answer = String::new();
+        let _ = s.read_to_string(&mut answer);
+        let _ = told.send(answer);
     });
     Ok(())
+}
+
+fn press_allow(url: &str) -> anyhow::Result<()> {
+    press_allow_and_tell(url, std::sync::mpsc::channel().0)
 }
 
 /// What was asked of the site's own login routes, once `n` came (a revoke is sent in the background).
@@ -363,7 +370,10 @@ fn a_browser_logins_token_that_is_not_kept_is_revoked() {
     let w = world();
     let db = w.st.db().unwrap();
     w.fake.admin_next.lock().unwrap().push(refused(401, "invalidDesktopToken"));
-    assert!(member_cmds::login_in_browser(&w.st, &db, DEV, "", press_allow).is_err());
+    let (tx, told) = std::sync::mpsc::channel();
+    assert!(member_cmds::login_in_browser(&w.st, &db, DEV, "", |url| press_allow_and_tell(url, tx)).is_err());
+    let told = told.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(told.contains("done=failed"), "the browser does not say it worked: {told}");
     assert_eq!(w.st.secrets.get(&site::token_key(DEV)).unwrap(), None);
     assert_eq!(site_login_requests(&w, 2).len(), 2, "refused by admin: revoked");
 
@@ -373,10 +383,44 @@ fn a_browser_logins_token_that_is_not_kept_is_revoked() {
         press_allow(url)
     })
     .unwrap_err();
-    assert!(e.contains("網址改過"), "{e}");
+    assert!(e.contains("改過了"), "{e}");
     assert_eq!(w.st.secrets.get(&site::token_key(DEV)).unwrap(), None);
     assert_eq!(site_login_requests(&w, 4).len(), 4);
     assert_eq!(db.setting(site::S_SITE_BASE).unwrap().as_deref(), Some("https://other.example"), "what was set stays");
+}
+
+/// Another token saved for the same site while the browser was open is the
+/// newer one: it stays, and the browser login's own is revoked.
+#[test]
+fn a_browser_login_does_not_replace_a_token_saved_meanwhile() {
+    let w = world();
+    let db = w.st.db().unwrap();
+    let newer = "ydt_NEWER6789abcdefghijklmnopqrstuvwxyzABCDEFGH";
+    let other = w.st.db().unwrap();
+    let e = member_cmds::login_in_browser(&w.st, &db, DEV, "", |url| {
+        media_cmds::save_site(&w.st, &other, DEV, newer).map_err(|e| anyhow::anyhow!(e))?;
+        press_allow(url)
+    })
+    .unwrap_err();
+    assert!(e.contains("改過了"), "{e}");
+    assert_eq!(w.st.secrets.get(&site::token_key(DEV)).unwrap().as_deref(), Some(newer));
+    let sent = site_login_requests(&w, 2);
+    assert_eq!((sent[1].url.ends_with("/sign-out"), bearer(&sent[1]).as_deref()), (true, Some(TOKEN)));
+    assert!(!w.st.member_login.pending());
+}
+
+/// A browser login is known as one from the moment its token is in, before
+/// admin has answered: an app closed right then still revokes it at logout.
+/// Admin out of reach is no refusal: the token is kept.
+#[test]
+fn a_browser_login_is_marked_before_admin_is_asked() {
+    let w = world();
+    let db = w.st.db().unwrap();
+    w.fake.admin_next.lock().unwrap().push(refused(503, "unavailable"));
+    let s = member_cmds::login_in_browser(&w.st, &db, DEV, "", press_allow).unwrap();
+    assert!(s.logged_in && s.error.is_some());
+    assert!(!member_cmds::logout(&w.st, &db).unwrap().logged_in);
+    assert_eq!(site_login_requests(&w, 2).len(), 2, "revoked at logout");
 }
 
 /// Login: the token is kept for the dev site (as 設定 → 彈幕 keeps it),

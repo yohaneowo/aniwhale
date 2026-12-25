@@ -317,6 +317,53 @@ describe("MemberPage (3c-M8): logout and another identity drop what the one befo
     expect(calendarProps(tree)!.cal?.window.items[0].show_title).toBe("B 的番");
   });
 
+  it("a login begun before the page was opened again is followed to its end", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      render();
+      await settle();
+      take("member_status").resolve({ ...signedOut(), login_pending: true });
+      let tree = await settle();
+      expect(loginProps(tree)!.loggingIn).toBe(false);
+      vi.advanceTimersByTime(2000);
+      take("member_status").resolve({ ...signedOut(), login_pending: true });
+      tree = await settle();
+      expect(waiting("member_status"), "still waiting: nothing else is asked").toBe(0);
+      vi.advanceTimersByTime(2000);
+      take("member_status").resolve(signedIn("set-b", null));
+      await settle();
+      const check = take("member_status");
+      expect(check.args).toEqual({ check: true });
+      check.resolve(signedIn("set-b", 2));
+      tree = await settle();
+      expect(loginProps(tree)).toBeUndefined();
+      expect(textOf(tree)).toContain("推薦今天還剩 2 次");
+      vi.advanceTimersByTime(10000);
+      expect(waiting("member_status"), "over: no longer followed").toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("取消登入 too late (the login is being kept): its own answer is still the one shown", async () => {
+    render();
+    await settle();
+    take("member_status").resolve(signedOut());
+    let tree = await settle();
+    loginProps(tree)!.onLogin("", "x");
+    tree = await settle();
+    loginProps(tree)!.onCancelLogin();
+    take("member_login_cancel").resolve(false);
+    tree = await settle();
+    expect(waiting("member_status")).toBe(0);
+    take("member_login_browser").reject(new Error("這把 token 沒有保存"));
+    tree = await settle();
+    take("member_status").resolve(signedOut());
+    tree = await settle();
+    expect(loginProps(tree)!.loggingIn).toBe(false);
+    expect(textOf(tree)).toContain("沒有保存");
+  });
+
   it("another token found by 重新確認 (saved in 設定 → 彈幕 meanwhile) is another identity: the same drop", async () => {
     let tree = await openAsA(5);
     picksProps(tree)!.onDraw({});

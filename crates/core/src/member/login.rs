@@ -8,11 +8,12 @@
 //! 2. The member signs in there if needed and presses 允許; the browser brings
 //!    a code that works once, for two minutes, to that port.
 //! 3. `POST <site>/api/app-login/token {code, verifier}` gives the device
-//!    token; the browser is sent on to the site's page that says so.
+//!    token.
+//! 4. The app keeps the token and confirms it; only then is the browser sent
+//!    on, to the site's page that says whether it worked.
 //!
 //! The page opened, the exchange and the token are all of one site. The
-//! verifier and the state live in one call only. The token is returned, never
-//! logged; what the site or the network says when something goes wrong is
+//! verifier and the state live in one call only. The token is never logged; what the site or the network says when something goes wrong is
 //! turned into the app's own words.
 
 use crate::danmaku::site::{self, USER_AGENT};
@@ -71,15 +72,24 @@ fn refusal(status: u16, body: &str) -> &'static str {
     }
 }
 
-/// Sign in to the site `base` in the browser as the device named `device`:
-/// the device token the site issued, not kept anywhere yet. Cancelling
-/// `attempt` stops the wait at once; a token issued to a login cancelled
-/// meanwhile is signed out again.
-pub fn sign_in(http: &dyn Http, base: &str, device: &str, attempt: &LoginAttempt, open: impl FnOnce(&str) -> Result<()>) -> Result<String> {
-    sign_in_within(http, base, device, attempt, LOGIN_TIMEOUT, open)
+/// Sign in to the site `base` in the browser as the device named `device`,
+/// and `keep` the device token the site issued; the browser is told what
+/// came of it. Cancelling `attempt` stops the wait at once; a token issued to
+/// a login cancelled meanwhile is signed out again. Once `keep` is called the
+/// login can't be cancelled; a token it does not keep is its to sign out.
+pub fn sign_in<T>(http: &dyn Http, base: &str, device: &str, attempt: &LoginAttempt, open: impl FnOnce(&str) -> Result<()>, keep: impl FnOnce(&str) -> Result<T>) -> Result<T> {
+    sign_in_within(http, base, device, attempt, LOGIN_TIMEOUT, open, keep)
 }
 
-fn sign_in_within(http: &dyn Http, base: &str, device: &str, attempt: &LoginAttempt, timeout: Duration, open: impl FnOnce(&str) -> Result<()>) -> Result<String> {
+fn sign_in_within<T>(
+    http: &dyn Http,
+    base: &str,
+    device: &str,
+    attempt: &LoginAttempt,
+    timeout: Duration,
+    open: impl FnOnce(&str) -> Result<()>,
+    keep: impl FnOnce(&str) -> Result<T>,
+) -> Result<T> {
     let base = base.trim().trim_end_matches('/');
     if !site::is_bare_origin(base) {
         bail!("網站網址要是 https://…，後面不能有路徑");
@@ -107,8 +117,8 @@ fn sign_in_within(http: &dyn Http, base: &str, device: &str, attempt: &LoginAtte
             _ => bail!("看不懂網站的回答，沒有登入"),
         }
     })();
-    let got = got.and_then(|t| match attempt.check() {
-        Ok(()) => Ok(t),
+    let got = got.and_then(|t| match attempt.settle() {
+        Ok(()) => keep(&t),
         Err(e) => {
             let _ = sign_out(http, base, &t);
             Err(e)
@@ -164,6 +174,7 @@ mod tests {
     fn run(
         answer: impl Fn(&Request) -> Response + Send + Sync + 'static,
         visit: impl FnOnce(HashMap<String, String>) -> String + Send + 'static,
+        keep: impl FnOnce(&str) -> Result<String>,
     ) -> (Result<String>, Vec<Request>, String, String) {
         let http = Recorder::new(answer);
         let ctl = LoginControl::default();
@@ -171,14 +182,22 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let opened = Arc::new(Mutex::new(String::new()));
         let seen = opened.clone();
-        let got = sign_in_within(&http, SITE, "My PC", &attempt, Duration::from_secs(10), move |url| {
+        let open = move |url: &str| {
             *seen.lock().unwrap() = url.to_string();
             let q = query(url);
             std::thread::spawn(move || tx.send(visit(q)).unwrap());
             Ok(())
+        };
+        let got = sign_in_within(&http, SITE, "My PC", &attempt, Duration::from_secs(10), open, |t| {
+            assert!(!ctl.cancel() && ctl.pending(), "being kept: past cancelling, not over");
+            keep(t)
         });
         let page = opened.lock().unwrap().clone();
         (got, http.requests(), rx.recv_timeout(Duration::from_secs(10)).unwrap(), page)
+    }
+
+    fn kept(token: &str) -> Result<String> {
+        Ok(token.to_string())
     }
 
     fn allow(q: HashMap<String, String>) -> String {
@@ -187,7 +206,7 @@ mod tests {
 
     #[test]
     fn the_whole_login_opens_the_sites_page_and_trades_the_code_there() {
-        let (got, sent, tab, page) = run(|_| json_response(200, json!({"token": TOKEN, "account": {"name": "A", "avatar": null}})), allow);
+        let (got, sent, tab, page) = run(|_| json_response(200, json!({"token": TOKEN, "account": {"name": "A", "avatar": null}})), allow, kept);
         assert_eq!(got.unwrap(), TOKEN);
         assert!(page.starts_with("https://site.example/app-login?"), "{page}");
         let q = query(&page);
@@ -205,6 +224,14 @@ mod tests {
         assert!(tab.starts_with("HTTP/1.1 302") && tab.contains("Location: https://site.example/app-login?done=ok\r\n"), "{tab}");
     }
 
+    /// The browser hears it worked only once the token is kept.
+    #[test]
+    fn a_token_that_could_not_be_kept_is_no_login_in_the_browser_either() {
+        let (got, _, tab, _) = run(|_| json_response(200, json!({"token": TOKEN})), allow, |_| bail!("not kept"));
+        assert_eq!(format!("{:#}", got.unwrap_err()), "not kept");
+        assert!(tab.contains("done=failed"), "{tab}");
+    }
+
     #[test]
     fn another_state_is_ignored_and_a_denial_ends_it() {
         let (got, sent, tab, _) = run(
@@ -214,6 +241,7 @@ mod tests {
                 browse(&q["port"], "/favicon.ico");
                 browse(&q["port"], &format!("/?error=denied&state={}", q["state"]))
             },
+            |_| panic!("nothing to keep"),
         );
         assert!(format!("{:#}", got.unwrap_err()).contains("不允許"));
         assert!(sent.is_empty());
@@ -232,7 +260,7 @@ mod tests {
             (200, json!({"token": "yat_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG"}), "看不懂"),
             (200, json!({}), "看不懂"),
         ] {
-            let (got, _, tab, _) = run(move |_| json_response(status, body.clone()), allow);
+            let (got, _, tab, _) = run(move |_| json_response(status, body.clone()), allow, |_| panic!("nothing to keep"));
             let e = format!("{:#}", got.unwrap_err());
             assert!(e.contains(says) && !e.contains("secret detail"), "{status}: {e}");
             assert!(tab.contains("done=failed"), "{tab}");
@@ -251,11 +279,19 @@ mod tests {
             json_response(200, json!({}))
         });
         let attempt = ctl.begin();
-        let e = sign_in_within(&http, SITE, "PC", &attempt, Duration::from_secs(10), |url| {
-            let q = query(url);
-            std::thread::spawn(move || allow(q));
-            Ok(())
-        })
+        let e = sign_in_within(
+            &http,
+            SITE,
+            "PC",
+            &attempt,
+            Duration::from_secs(10),
+            |url| {
+                let q = query(url);
+                std::thread::spawn(move || allow(q));
+                Ok(())
+            },
+            |_| -> Result<()> { panic!("not kept") },
+        )
         .unwrap_err();
         assert_eq!(format!("{e:#}"), CANCELLED);
         let sent = http.requests();
@@ -271,12 +307,20 @@ mod tests {
         let port = Arc::new(Mutex::new(String::new()));
         let (c, p) = (ctl.clone(), port.clone());
         let attempt = ctl.begin();
-        let e = sign_in_within(&http, SITE, "PC", &attempt, Duration::from_secs(10), move |url| {
-            *p.lock().unwrap() = query(url)["port"].clone();
-            assert_eq!(c.authorize_url().as_deref(), Some(url), "it can be opened again");
-            std::thread::spawn(move || c.cancel());
-            Ok(())
-        })
+        let e = sign_in_within(
+            &http,
+            SITE,
+            "PC",
+            &attempt,
+            Duration::from_secs(10),
+            move |url| {
+                *p.lock().unwrap() = query(url)["port"].clone();
+                assert_eq!(c.authorize_url().as_deref(), Some(url), "it can be opened again");
+                std::thread::spawn(move || c.cancel());
+                Ok(())
+            },
+            |_| -> Result<()> { panic!("not kept") },
+        )
         .unwrap_err();
         assert_eq!(format!("{e:#}"), CANCELLED);
         assert!(TcpStream::connect(format!("127.0.0.1:{}", port.lock().unwrap())).is_err());
@@ -287,7 +331,7 @@ mod tests {
         let ctl = LoginControl::default();
         let http = Recorder::new(|_| json_response(401, json!({"error": "unauthorized"})));
         for base in ["http://site.example", "https://site.example/path", "https://a@site.example", "ftp://x", ""] {
-            assert!(sign_in(&http, base, "PC", &ctl.begin(), |_| panic!("not opened")).is_err(), "{base}");
+            assert!(sign_in(&http, base, "PC", &ctl.begin(), |_| panic!("not opened"), kept).is_err(), "{base}");
             assert!(sign_out(&http, base, TOKEN).is_err(), "{base}");
         }
         assert!(sign_out(&http, "http://127.0.0.1:3000", TOKEN).is_err(), "a real token never leaves over http");
