@@ -607,7 +607,13 @@ mod job {
             // SAFETY: our own job handle and a properly sized out struct
             unsafe {
                 let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
-                let ok = QueryInformationJobObject(self.handle(), JobObjectBasicAccountingInformation, &mut info as *mut _ as *mut _, std::mem::size_of_val(&info) as u32, std::ptr::null_mut());
+                let ok = QueryInformationJobObject(
+                    self.handle(),
+                    JobObjectBasicAccountingInformation,
+                    &mut info as *mut _ as *mut _,
+                    std::mem::size_of_val(&info) as u32,
+                    std::ptr::null_mut(),
+                );
                 (ok != 0).then_some(info.ActiveProcesses)
             }
         }
@@ -746,7 +752,16 @@ mod job {
                     bail!("準備程序屬性失敗：{e}");
                 }
                 let mut job_handle: HANDLE = job.handle();
-                if UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST as usize, &mut job_handle as *mut HANDLE as *const c_void, std::mem::size_of::<HANDLE>(), std::ptr::null_mut(), std::ptr::null_mut()) == 0 {
+                if UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+                    &mut job_handle as *mut HANDLE as *const c_void,
+                    std::mem::size_of::<HANDLE>(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ) == 0
+                {
                     let e = std::io::Error::last_os_error();
                     DeleteProcThreadAttributeList(list);
                     CloseHandle(nul);
@@ -999,7 +1014,9 @@ pub fn ipc_command(pipe: &str, command: Value, timeout: Duration) -> Result<Valu
 pub mod ipc {
     use super::{bail, Context, Instant, Result};
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    };
     use windows_sys::Win32::Storage::FileSystem::{CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, OPEN_EXISTING};
     use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
     use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
@@ -1125,7 +1142,6 @@ pub mod ipc {
             }
         }
     }
-
 }
 
 /// Not Windows: the app does not run here (mpv's IPC is a named pipe), but
@@ -1359,7 +1375,17 @@ mod tests {
         assert!(!is_local_stream("https://127.0.0.1:1/x"));
         assert!(!is_local_stream("http://example.com:80/x"));
         assert!(!is_local_stream("file:///C:/x.mkv"));
-        let req = PlayRequest { mpv: "mpv.exe".into(), file: "".into(), url: Some("http://127.0.0.1:5/t/1/0/a.mkv".into()), start: None, title: "t".into(), extra_args: vec![], contain: false, wid: None, config_dir: None };
+        let req = PlayRequest {
+            mpv: "mpv.exe".into(),
+            file: "".into(),
+            url: Some("http://127.0.0.1:5/t/1/0/a.mkv".into()),
+            start: None,
+            title: "t".into(),
+            extra_args: vec![],
+            contain: false,
+            wid: None,
+            config_dir: None,
+        };
         assert_eq!(args(&req, "p").last().unwrap(), "http://127.0.0.1:5/t/1/0/a.mkv");
         let bad = PlayRequest { url: Some("http://evil.example:80/x".into()), ..req.clone() };
         assert!(spawn(&bad).is_err());
@@ -1411,7 +1437,17 @@ mod tests {
         let ass = tmp.path().join("k.ass");
         let cs = vec![crate::danmaku::Comment { time: 1.0, mode: crate::danmaku::Mode::Scroll, color: 0xffffff, text: "hello".into() }];
         std::fs::write(&ass, crate::danmaku::ass::render(&cs, &Default::default()).ass).unwrap();
-        let req = PlayRequest { mpv, file: video, url: None, start: None, title: "t".into(), extra_args: vec!["--vo=null".into(), "--ao=null".into(), "--pause".into()], contain: true, wid: None, config_dir: None };
+        let req = PlayRequest {
+            mpv,
+            file: video,
+            url: None,
+            start: None,
+            title: "t".into(),
+            extra_args: vec!["--vo=null".into(), "--ao=null".into(), "--pause".into()],
+            contain: true,
+            wid: None,
+            config_dir: None,
+        };
         struct Kill(Session);
         impl Drop for Kill {
             fn drop(&mut self) {
@@ -1485,39 +1521,50 @@ mod tests {
     /// playlist entry) never counts for the file the app started.
     #[test]
     fn other_media_in_the_same_window_is_not_the_started_file() {
-        let lines = |p: &mut Progress, ls: &[&str]| ls.iter().for_each(|l| {
-            p.apply_line(l);
-        });
+        let lines = |p: &mut Progress, ls: &[&str]| {
+            ls.iter().for_each(|l| {
+                p.apply_line(l);
+            })
+        };
         // a dropped file: the entry ends, another starts
         let mut p = Progress::for_file(r"D:\anime\02.mkv");
-        lines(&mut p, &[
-            r#"{"event":"start-file","playlist_entry_id":1}"#,
-            r#"{"event":"property-change","name":"path","data":"D:\\anime\\02.mkv"}"#,
-            r#"{"event":"property-change","name":"percent-pos","data":8.0}"#,
-            r#"{"event":"end-file","reason":"stop","playlist_entry_id":1}"#,
-            r#"{"event":"start-file","playlist_entry_id":2}"#,
-            r#"{"event":"property-change","name":"path","data":"D:\\other\\film.mkv"}"#,
-            r#"{"event":"property-change","name":"percent-pos","data":100.0}"#,
-            r#"{"event":"end-file","reason":"eof","playlist_entry_id":2}"#,
-        ]);
+        lines(
+            &mut p,
+            &[
+                r#"{"event":"start-file","playlist_entry_id":1}"#,
+                r#"{"event":"property-change","name":"path","data":"D:\\anime\\02.mkv"}"#,
+                r#"{"event":"property-change","name":"percent-pos","data":8.0}"#,
+                r#"{"event":"end-file","reason":"stop","playlist_entry_id":1}"#,
+                r#"{"event":"start-file","playlist_entry_id":2}"#,
+                r#"{"event":"property-change","name":"path","data":"D:\\other\\film.mkv"}"#,
+                r#"{"event":"property-change","name":"percent-pos","data":100.0}"#,
+                r#"{"event":"end-file","reason":"eof","playlist_entry_id":2}"#,
+            ],
+        );
         assert!(p.switched);
         assert_eq!(p.watched_percent(), Some(8.0), "only what the started file reached");
         // the IPC connected late: the first thing mpv reports is another path
         let mut late = Progress::for_file(r"D:\anime\02.mkv");
-        lines(&mut late, &[
-            r#"{"event":"property-change","name":"path","data":"D:\\other\\film.mkv"}"#,
-            r#"{"event":"property-change","name":"percent-pos","data":100.0}"#,
-            r#"{"event":"end-file","reason":"eof","playlist_entry_id":2}"#,
-        ]);
+        lines(
+            &mut late,
+            &[
+                r#"{"event":"property-change","name":"path","data":"D:\\other\\film.mkv"}"#,
+                r#"{"event":"property-change","name":"percent-pos","data":100.0}"#,
+                r#"{"event":"end-file","reason":"eof","playlist_entry_id":2}"#,
+            ],
+        );
         assert!(late.switched);
         assert_eq!(late.watched_percent(), None);
         // the started file to its end: counted, slashes and case aside
         let mut ok = Progress::for_file(r"D:\Anime\02.mkv");
-        lines(&mut ok, &[
-            r#"{"event":"property-change","name":"path","data":"d:/anime/02.mkv"}"#,
-            r#"{"event":"property-change","name":"percent-pos","data":99.0}"#,
-            r#"{"event":"end-file","reason":"eof","playlist_entry_id":1}"#,
-        ]);
+        lines(
+            &mut ok,
+            &[
+                r#"{"event":"property-change","name":"path","data":"d:/anime/02.mkv"}"#,
+                r#"{"event":"property-change","name":"percent-pos","data":99.0}"#,
+                r#"{"event":"end-file","reason":"eof","playlist_entry_id":1}"#,
+            ],
+        );
         assert!(!ok.switched);
         assert_eq!(ok.watched_percent(), Some(100.0));
     }
@@ -1602,7 +1649,17 @@ mod tests {
     /// Owner 2026-11-29: GPU decoding when safe, output timed to the display.
     #[test]
     fn smooth_playback_args() {
-        let req = PlayRequest { mpv: "mpv.exe".into(), file: "a.mkv".into(), url: None, start: None, title: "t".into(), extra_args: vec!["--hwdec=no".into()], contain: false, wid: None, config_dir: None };
+        let req = PlayRequest {
+            mpv: "mpv.exe".into(),
+            file: "a.mkv".into(),
+            url: None,
+            start: None,
+            title: "t".into(),
+            extra_args: vec!["--hwdec=no".into()],
+            contain: false,
+            wid: None,
+            config_dir: None,
+        };
         let a = args(&req, "p");
         let at = |s: &str| a.iter().position(|x| x == s);
         assert!(at("--hwdec=auto-safe").is_some() && at("--video-sync=display-resample").is_some());
@@ -1612,7 +1669,17 @@ mod tests {
 
     #[test]
     fn file_goes_after_double_dash() {
-        let req = PlayRequest { mpv: "mpv.exe".into(), file: "-evil.mkv".into(), url: None, start: Some(12.0), title: "a\nb".into(), extra_args: vec![], contain: false, wid: None, config_dir: None };
+        let req = PlayRequest {
+            mpv: "mpv.exe".into(),
+            file: "-evil.mkv".into(),
+            url: None,
+            start: Some(12.0),
+            title: "a\nb".into(),
+            extra_args: vec![],
+            contain: false,
+            wid: None,
+            config_dir: None,
+        };
         let a = args(&req, r"\\.\pipe\x");
         assert_eq!(a[a.len() - 2], "--");
         assert_eq!(a.last().unwrap(), "-evil.mkv");
@@ -1624,7 +1691,17 @@ mod tests {
     /// (`--wid`) and keeps its keyboard; without one, nothing of that.
     #[test]
     fn embedded_args() {
-        let req = PlayRequest { mpv: "mpv.exe".into(), file: "a.mkv".into(), url: None, start: None, title: "t".into(), extra_args: vec![], contain: true, wid: Some(0x1234), config_dir: None };
+        let req = PlayRequest {
+            mpv: "mpv.exe".into(),
+            file: "a.mkv".into(),
+            url: None,
+            start: None,
+            title: "t".into(),
+            extra_args: vec![],
+            contain: true,
+            wid: Some(0x1234),
+            config_dir: None,
+        };
         let a = args(&req, "p");
         assert!(a.contains(&"--wid=4660".to_string()));
         assert!(a.contains(&"--input-vo-keyboard=yes".to_string()));
@@ -1642,7 +1719,17 @@ mod tests {
     /// why the bar is the plain one.
     #[test]
     fn osc_args() {
-        let req = PlayRequest { mpv: "mpv.exe".into(), file: "a.mkv".into(), url: None, start: None, title: "t".into(), extra_args: vec![], contain: true, wid: Some(1), config_dir: Some(PathBuf::from(r"C:\app\mpv-config")) };
+        let req = PlayRequest {
+            mpv: "mpv.exe".into(),
+            file: "a.mkv".into(),
+            url: None,
+            start: None,
+            title: "t".into(),
+            extra_args: vec![],
+            contain: true,
+            wid: Some(1),
+            config_dir: Some(PathBuf::from(r"C:\app\mpv-config")),
+        };
         let a = args(&req, "p");
         assert!(a.contains(&r"--config-dir=C:\app\mpv-config".to_string()));
         assert!(a.contains(&"--osc=no".to_string()) && a.contains(&"--osd-bar=no".to_string()));
@@ -1780,8 +1867,17 @@ mod tests {
     #[test]
     fn watched_seconds_skip_a_landing_reported_before_seeking_ends() {
         let lines = [
-            "150.125", "150.167", "150.208", // playing: 0.083
-            SEEK, "155.208333", SEEKING, RESTART, "160.0", SETTLED, "160.041667", "160.083333",
+            "150.125",
+            "150.167",
+            "150.208", // playing: 0.083
+            SEEK,
+            "155.208333",
+            SEEKING,
+            RESTART,
+            "160.0",
+            SETTLED,
+            "160.041667",
+            "160.083333",
         ];
         let w = watched_of(&lines);
         assert!((w - (0.083 + 0.083333)).abs() < 1e-6, "{w}");
@@ -1796,9 +1892,9 @@ mod tests {
         let lines = [
             "63.042", "63.083", "63.125", // playing: 0.083
             SEEK, "120.0092", SEEKING, RESTART, SETTLED, "120.042", // a move: keyframe before the target
-            "120.083",                                                 // playing between moves: 0.041
+            "120.083", // playing between moves: 0.041
             SEEK, "124.5095", SEEKING, RESTART, SETTLED, "127.042", // a move landing 2.53 s past its target
-            SEEK, "133.510", SEEKING, RESTART, SETTLED, "133.583",  // the release: exact
+            SEEK, "133.510", SEEKING, RESTART, SETTLED, "133.583", // the release: exact
             "133.625", "133.667", // playing: 0.084
         ];
         let w = watched_of(&lines);
@@ -1814,9 +1910,9 @@ mod tests {
         let play = r#"{"event":"property-change","id":5,"name":"pause","data":false}"#;
         let lines = [
             "10.0", "10.25", "10.5", // 0.5
-            pause, "10.5", "10.5",   // standing
-            SEEK, "15.5", SEEKING,   // RIGHT while paused
-            play,                    // SPACE before it landed
+            pause, "10.5", "10.5", // standing
+            SEEK, "15.5", SEEKING, // RIGHT while paused
+            play,    // SPACE before it landed
             RESTART, SETTLED, "20.0", // landed 4.5 s past the target
             "20.25", "20.5", // 0.5
         ];
@@ -1840,9 +1936,15 @@ mod tests {
         assert!(p.close(Duration::ZERO), "closed whole (its job)");
         assert!(p.gone() && p.exited());
         let os = std::ffi::OsStr::new;
-        let line = job::command_line(os(r"C:\Program Files\mpv\mpv.exe"), [r"--title=a b", r"--input-ipc-server=\.\pipe\x", "--", r#"C:\v\he said "hi".mkv"#, "", r"ends\"].iter().map(|a| os(a)));
+        let line = job::command_line(
+            os(r"C:\Program Files\mpv\mpv.exe"),
+            [r"--title=a b", r"--input-ipc-server=\.\pipe\x", "--", r#"C:\v\he said "hi".mkv"#, "", r"ends\"].iter().map(|a| os(a)),
+        );
         assert_eq!(line.last(), Some(&0));
-        assert_eq!(String::from_utf16_lossy(&line[..line.len() - 1]), r#""C:\Program Files\mpv\mpv.exe" "--title=a b" --input-ipc-server=\.\pipe\x -- "C:\v\he said \"hi\".mkv" "" ends\"#);
+        assert_eq!(
+            String::from_utf16_lossy(&line[..line.len() - 1]),
+            r#""C:\Program Files\mpv\mpv.exe" "--title=a b" --input-ipc-server=\.\pipe\x -- "C:\v\he said \"hi\".mkv" "" ends\"#
+        );
         // a program that does not exist: an error, nothing in the job, nothing left
         let mut none = Command::new(r"C:\no\such\player.exe");
         assert!(Player::spawn_contained(&mut none).is_err());

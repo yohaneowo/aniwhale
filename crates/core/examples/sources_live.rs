@@ -22,11 +22,14 @@ fn main() {
         let this = l.candidates.iter().filter(|c| c.this_episode).count();
         let same = l.candidates.iter().filter(|c| c.same_work && !c.this_episode).count();
         let other = l.candidates.iter().filter(|c| !c.same_work).count();
-        println!("{}", serde_json::json!({
-            "auto": auto, "seconds": secs, "releases": l.candidates.len(), "this_episode": this, "same_work_other": same,
-            "other_names": other, "auto_pick": l.auto_pick.map(|i| &l.candidates[i].release.title),
-            "notes": l.notes.iter().map(|n| format!("{} {} → {} {}", n.site, n.query, n.found, n.error.clone().unwrap_or_default())).collect::<Vec<_>>(),
-            "top3": l.candidates.iter().take(3).map(|c| serde_json::json!({"group": c.group, "ep": c.episode, "res": c.resolution, "langs": c.langs, "score": c.score, "this": c.this_episode})).collect::<Vec<_>>(),
-        }));
+        println!(
+            "{}",
+            serde_json::json!({
+                "auto": auto, "seconds": secs, "releases": l.candidates.len(), "this_episode": this, "same_work_other": same,
+                "other_names": other, "auto_pick": l.auto_pick.map(|i| &l.candidates[i].release.title),
+                "notes": l.notes.iter().map(|n| format!("{} {} → {} {}", n.site, n.query, n.found, n.error.clone().unwrap_or_default())).collect::<Vec<_>>(),
+                "top3": l.candidates.iter().take(3).map(|c| serde_json::json!({"group": c.group, "ep": c.episode, "res": c.resolution, "langs": c.langs, "score": c.score, "this": c.this_episode})).collect::<Vec<_>>(),
+            })
+        );
     }
 }

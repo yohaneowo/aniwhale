@@ -4,7 +4,7 @@
 //! of made-up data. Nothing leaves the machine.
 
 use crate::state::AppState;
-use anime_core::player::{self, Player, PlayRequest, Session};
+use anime_core::player::{self, PlayRequest, Player, Session};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -268,7 +268,21 @@ pub fn spawn(req: &PlayRequest) -> anyhow::Result<Session> {
         }
     });
     let player = lingering(req.contain);
-    started().lock().unwrap().push(FakeMpv { pipe: pipe.clone(), file: file.clone(), player: player.clone(), events: tx, quits, loaded, commands, vf, wid: req.wid, contain: req.contain, config_dir: req.config_dir.clone(), extra_args: req.extra_args.clone(), start: req.start });
+    started().lock().unwrap().push(FakeMpv {
+        pipe: pipe.clone(),
+        file: file.clone(),
+        player: player.clone(),
+        events: tx,
+        quits,
+        loaded,
+        commands,
+        vf,
+        wid: req.wid,
+        contain: req.contain,
+        config_dir: req.config_dir.clone(),
+        extra_args: req.extra_args.clone(),
+        start: req.start,
+    });
     Ok(Session { player, pipe, file })
 }
 
@@ -338,7 +352,15 @@ pub fn stuck(path: &Path) -> StuckFile {
     let w: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: plain Win32 calls; the OVERLAPPED lives as long as the oplock (leaked with it)
     unsafe {
-        let h = CreateFileW(w.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, FILE_FLAG_OVERLAPPED, std::ptr::null_mut());
+        let h = CreateFileW(
+            w.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            std::ptr::null_mut(),
+        );
         assert!(h != INVALID_HANDLE_VALUE, "open {}", path.display());
         let ev = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
         let ov: &'static mut OVERLAPPED = Box::leak(Box::new(std::mem::zeroed()));

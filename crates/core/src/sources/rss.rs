@@ -102,18 +102,18 @@ pub fn parse_feed(feed: &Feed, key: Option<&str>, xml: &str) -> Result<Found> {
         };
         let text = |name: &str| child(item, name);
         let attr = |name: &str| -> Option<String> {
-            item.children().filter(|n| n.tag_name().name() == "attr").find(|n| n.attribute("name").is_some_and(|a| a.eq_ignore_ascii_case(name))).and_then(|n| n.attribute("value")).map(|v| v.trim().to_string())
+            item.children()
+                .filter(|n| n.tag_name().name() == "attr")
+                .find(|n| n.attribute("name").is_some_and(|a| a.eq_ignore_ascii_case(name)))
+                .and_then(|n| n.attribute("value"))
+                .map(|v| v.trim().to_string())
         };
         let Some(title) = text("title").filter(|t| t.chars().count() <= MAX_TITLE) else { continue };
         let enclosure = item.children().find(|n| n.has_tag_name("enclosure"));
         let link = text("link");
         // plain RSS: `link` is the release's page unless it says it is the torrent
         let link_is_torrent = |l: &str| l.starts_with("magnet:?") || feed.kind == Kind::Torznab || url::Url::parse(l).is_ok_and(|u| u.path().ends_with(".torrent"));
-        let offered = [
-            attr("magneturl"),
-            enclosure.and_then(|n| n.attribute("url")).map(String::from),
-            link.clone().filter(|l| link_is_torrent(l)),
-        ];
+        let offered = [attr("magneturl"), enclosure.and_then(|n| n.attribute("url")).map(String::from), link.clone().filter(|l| link_is_torrent(l))];
         let Some(torrent) = offered.iter().flatten().filter(|l| l.len() <= MAX_LINK).find_map(|l| accepted_link(feed, l)) else {
             out.skipped += 1;
             continue;
@@ -327,7 +327,14 @@ mod tests {
         let xml = |url: &str| format!(r#"<rss><channel><item><title>[G] A - 01</title><enclosure url="{url}"/></item></channel></rss>"#);
         let keep = |url: &str| parse_feed(&rss(), None, &xml(url)).unwrap().releases.len() == 1;
         assert!(keep("https://feed.example/x.torrent") && keep(&format!("magnet:?xt=urn:btih:{HASH}")));
-        for no in ["http://feed.example/x.torrent", "https://feed.example:8443/x.torrent", "https://evil.example/x.torrent", "file:///C:/x.torrent", "magnet:?dn=no-hash", "https://feed.example/x?k={apikey:0a0b0c0d}"] {
+        for no in [
+            "http://feed.example/x.torrent",
+            "https://feed.example:8443/x.torrent",
+            "https://evil.example/x.torrent",
+            "file:///C:/x.torrent",
+            "magnet:?dn=no-hash",
+            "https://feed.example/x?k={apikey:0a0b0c0d}",
+        ] {
             assert!(!keep(no), "{no}");
         }
         assert_eq!(parse_feed(&rss(), None, &xml("https://evil.example/x.torrent")).unwrap().skipped, 1);
@@ -342,7 +349,9 @@ mod tests {
 
     #[test]
     fn a_feed_that_repeats_the_key_or_never_ends() {
-        let item = |title: &str| format!(r#"<item><title>{title}</title><pubDate>{KEY}</pubDate><comments>https://t.example/{KEY}</comments><enclosure url="http://127.0.0.1:9117/dl?k={KEY}"/></item>"#);
+        let item = |title: &str| {
+            format!(r#"<item><title>{title}</title><pubDate>{KEY}</pubDate><comments>https://t.example/{KEY}</comments><enclosure url="http://127.0.0.1:9117/dl?k={KEY}"/></item>"#)
+        };
         let xml = |items: String| format!("<rss><channel>{items}</channel></rss>");
         let f = parse_feed(&torznab(), Some(KEY), &xml(item(&format!("[{KEY}] A - 01")))).unwrap();
         let stored = serde_json::to_string(&f.releases).unwrap();

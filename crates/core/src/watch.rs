@@ -56,6 +56,7 @@ fn insert(db: &Db, r: &WatchRow) -> Result<()> {
 /// Called by the end of the play, before the session row goes. Nothing for
 /// a play that watched nothing.
 pub fn record_file_play(db: &Db, token: &str, s: &Sample) -> Result<()> {
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // not a number counts as nothing watched
     if !(s.watched_sec > 0.0) {
         return Ok(());
     }
@@ -68,7 +69,21 @@ pub fn record_file_play(db: &Db, token: &str, s: &Sample) -> Result<()> {
         )
         .optional()?;
     let Some((file_id, work_uid, started_at, episode)) = row else { return Ok(()) };
-    insert(db, &WatchRow { kind: "file".into(), work_uid, episode, file_id: Some(file_id), item_id: None, started_at, ended_at: now(), watched_sec: s.watched_sec, position_sec: s.position, duration_sec: s.duration })
+    insert(
+        db,
+        &WatchRow {
+            kind: "file".into(),
+            work_uid,
+            episode,
+            file_id: Some(file_id),
+            item_id: None,
+            started_at,
+            ended_at: now(),
+            watched_sec: s.watched_sec,
+            position_sec: s.position,
+            duration_sec: s.duration,
+        },
+    )
 }
 
 /// A BT or cache play (its `bt_plays` row still there): the same, with
@@ -76,6 +91,7 @@ pub fn record_file_play(db: &Db, token: &str, s: &Sample) -> Result<()> {
 /// is taken only while the item still belongs to that work (an item moved
 /// to another work meanwhile leaves the row with no work).
 pub fn record_bt_play(db: &Db, token: &str, s: &Sample) -> Result<()> {
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // not a number counts as nothing watched
     if !(s.watched_sec > 0.0) {
         return Ok(());
     }
@@ -91,7 +107,21 @@ pub fn record_bt_play(db: &Db, token: &str, s: &Sample) -> Result<()> {
         )
         .optional()?;
     let Some((item_id, work_uid, episode, source, started_at)) = row else { return Ok(()) };
-    insert(db, &WatchRow { kind: source, work_uid, episode, file_id: None, item_id: Some(item_id), started_at, ended_at: now(), watched_sec: s.watched_sec, position_sec: s.position, duration_sec: s.duration })
+    insert(
+        db,
+        &WatchRow {
+            kind: source,
+            work_uid,
+            episode,
+            file_id: None,
+            item_id: Some(item_id),
+            started_at,
+            ended_at: now(),
+            watched_sec: s.watched_sec,
+            position_sec: s.position,
+            duration_sec: s.duration,
+        },
+    )
 }
 
 /// Every row, oldest first (tests, and the statistics to come).
@@ -184,7 +214,15 @@ mod tests {
         let it = media::upsert_bt_item(
             &db,
             &root,
-            &NewBtItem { work_id: Some(w), episode: Some(3), site: "feed".into(), title: "[G] テスト - 03".into(), parsed: serde_json::json!({}), source_url: "u".into(), info_hash: None },
+            &NewBtItem {
+                work_id: Some(w),
+                episode: Some(3),
+                site: "feed".into(),
+                title: "[G] テスト - 03".into(),
+                parsed: serde_json::json!({}),
+                source_url: "u".into(),
+                info_hash: None,
+            },
         )
         .unwrap();
         let token = media::bt_begin_play(&db, &it, PlaySource::Cache).unwrap();

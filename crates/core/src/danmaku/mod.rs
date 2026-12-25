@@ -118,9 +118,13 @@ pub struct Comment {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum SourceStatus {
-    Ready { name: String },
+    Ready {
+        name: String,
+    },
     /// e.g. a build without credentials: the UI says 「未設定」
-    NotConfigured { reason: String },
+    NotConfigured {
+        reason: String,
+    },
 }
 
 /// Where danmaku come from. Implementations must never send more than the
@@ -187,8 +191,7 @@ pub fn comments_cache_key(source: &str, episode_id: &str) -> String {
 pub fn comments_cached(db: &crate::db::Db, src: &dyn DanmakuSource, source: &str, episode_id: &str) -> Result<Vec<Comment>> {
     let key = comments_cache_key(source, episode_id);
     if let Some((v, at)) = db.cache_get(&key)? {
-        let fresh = chrono::DateTime::parse_from_rfc3339(&at)
-            .is_ok_and(|t| chrono::Utc::now().signed_duration_since(t).num_hours() < COMMENTS_TTL_HOURS);
+        let fresh = chrono::DateTime::parse_from_rfc3339(&at).is_ok_and(|t| chrono::Utc::now().signed_duration_since(t).num_hours() < COMMENTS_TTL_HOURS);
         if fresh {
             if let Ok(c) = serde_json::from_str(&v) {
                 return Ok(c);
@@ -303,13 +306,7 @@ pub enum Ask {
 /// fetch the comments (cached), render the ASS file for `out_dir` ([`write_ass`] writes it).
 /// Background work: a store write refused during a Trakt write session is
 /// skipped, the danmaku still load.
-pub fn prepare(
-    db: &crate::db::Db,
-    src: &dyn DanmakuSource,
-    q: &MatchQuery,
-    style: &ass::Style,
-    out_dir: &Path,
-) -> Result<Prepared> {
+pub fn prepare(db: &crate::db::Db, src: &dyn DanmakuSource, q: &MatchQuery, style: &ass::Style, out_dir: &Path) -> Result<Prepared> {
     prepare_with(db, src, q, style, out_dir, Ask::IfNeeded)
 }
 
@@ -331,14 +328,7 @@ pub fn still_known(r: &crate::media::DanmakuRow, last: Option<&Sent>, q: &MatchQ
 
 /// [`prepare`], or with [`Ask::Now`] 「重新比對」: the source is asked
 /// whatever is kept. A forced ask that fails leaves the kept row as it was.
-pub fn prepare_with(
-    db: &crate::db::Db,
-    src: &dyn DanmakuSource,
-    q: &MatchQuery,
-    style: &ass::Style,
-    out_dir: &Path,
-    ask: Ask,
-) -> Result<Prepared> {
+pub fn prepare_with(db: &crate::db::Db, src: &dyn DanmakuSource, q: &MatchQuery, style: &ass::Style, out_dir: &Path, ask: Ask) -> Result<Prepared> {
     use crate::media::{self, DanmakuState};
     let key = media::media_key(&q.file_hash, q.file_size);
     let mut row = media::danmaku(db, &key)?;
@@ -391,9 +381,7 @@ pub fn prepare_with(
             error,
             updated_at: crate::db::now(),
         }));
-        if let Err(e) = answer {
-            return Err(e);
-        }
+        answer?;
     }
     let r = row.expect("set above");
     let mut p = Prepared {
@@ -525,7 +513,6 @@ mod tests {
         assert_eq!(decide("x - 01", &fuzzy), Decision::Confirm, "not an exact match: the owner decides");
         assert_eq!(decide("x", &answer(false, vec![])), Decision::Nothing);
     }
-
 
     struct Counting(std::sync::atomic::AtomicUsize);
     impl DanmakuSource for Counting {

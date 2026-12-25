@@ -4,7 +4,7 @@
 //! The token lives in Windows Credential Manager ([`crate::secrets`]) and in
 //! memory. It is never written to SQLite, a file, a log, or sent to the web view.
 
-use super::{Trakt, AUTHORIZE, API, TOKEN_KEY};
+use super::{Trakt, API, AUTHORIZE, TOKEN_KEY};
 use crate::http::{Method, Request};
 use anyhow::{bail, Context, Result};
 use base64::Engine;
@@ -134,12 +134,7 @@ pub struct Token {
 
 impl fmt::Debug for Token {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Token")
-            .field("access_token", &"***")
-            .field("refresh_token", &"***")
-            .field("created_at", &self.created_at)
-            .field("expires_in", &self.expires_in)
-            .finish()
+        f.debug_struct("Token").field("access_token", &"***").field("refresh_token", &"***").field("created_at", &self.created_at).field("expires_in", &self.expires_in).finish()
     }
 }
 
@@ -221,12 +216,7 @@ fn parse_callback(request_line: &str, path: &str, state: &str) -> Option<Result<
 
 fn reply(mut s: TcpStream, msg: &str) {
     let body = format!("<!doctype html><meta charset=utf-8><title>anime-desktop</title><p>{msg}</p>");
-    let _ = write!(
-        s,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
-    );
+    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
 }
 
 /// Wait for the browser to come back to the loopback redirect, until the
@@ -517,7 +507,8 @@ mod tests {
     fn authorize_url_carries_pkce_and_state() {
         let u = authorize_url("cid", "http://localhost:8765/callback", "st", "ch");
         assert!(u.starts_with("https://trakt.tv/oauth/authorize?"));
-        for part in ["response_type=code", "client_id=cid", "state=st", "code_challenge=ch", "code_challenge_method=S256", "redirect_uri=http%3A%2F%2Flocalhost%3A8765%2Fcallback"] {
+        for part in ["response_type=code", "client_id=cid", "state=st", "code_challenge=ch", "code_challenge_method=S256", "redirect_uri=http%3A%2F%2Flocalhost%3A8765%2Fcallback"]
+        {
             assert!(u.contains(part), "{part} in {u}");
         }
     }

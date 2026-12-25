@@ -49,7 +49,16 @@ fn snapshot(history: Vec<HistoryItem>) -> Snapshot {
 }
 
 fn work(id: i64, title: &str, eps: Option<u32>, mapping: Mapped) -> ShelfWork {
-    ShelfWork { id, title: title.into(), shelf: Some(Shelf::Watching), eps, mapping_status: Some(MapStatus::Manual), mapping: Some(mapping), local_watched: BTreeSet::new(), last_local_at: None }
+    ShelfWork {
+        id,
+        title: title.into(),
+        shelf: Some(Shelf::Watching),
+        eps,
+        mapping_status: Some(MapStatus::Manual),
+        mapping: Some(mapping),
+        local_watched: BTreeSet::new(),
+        last_local_at: None,
+    }
 }
 
 fn build(range: Range, s: &Snapshot, works: &[ShelfWork]) -> Dashboard {
@@ -66,7 +75,19 @@ fn build(range: Range, s: &Snapshot, works: &[ShelfWork]) -> Dashboard {
 /// cut is the planner's, not "one short is fine".
 #[test]
 fn h5_a_work_the_cut_finishes_is_not_stalled() {
-    let cut = Mapping { status: MapStatus::Manual, kind: Kind::Show, trakt_id: 44, season: 1, episode_start: 1, unit_eps: Some(13), trakt_season_eps: Some(12), target_eps: None, trakt_aired: Some((1..=12).collect()), airing: false, air_unknown: false };
+    let cut = Mapping {
+        status: MapStatus::Manual,
+        kind: Kind::Show,
+        trakt_id: 44,
+        season: 1,
+        episode_start: 1,
+        unit_eps: Some(13),
+        trakt_season_eps: Some(12),
+        target_eps: None,
+        trakt_aired: Some((1..=12).collect()),
+        airing: false,
+        air_unknown: false,
+    };
     let no_cut = Mapping { trakt_id: 45, unit_eps: Some(13), trakt_season_eps: Some(13), trakt_aired: Some((1..=13).collect()), ..cut.clone() };
     let e = work(1, "E", Some(13), Mapped::of(&cut, None));
     let f = work(2, "F", Some(13), Mapped::of(&no_cut, None));
@@ -114,7 +135,10 @@ fn stand_in(hook: impl Fn(&str) + Send + std::marker::Sync + 'static) -> Arc<Rec
         }
         if path.starts_with("/sync/history/episodes") {
             let page2 = path.contains("page=2");
-            let mut resp = json_response(200, json!([{"id": if page2 { 2 } else { 1 }, "watched_at": "2026-10-05T12:00:00Z", "type": "episode", "episode": {"season": 1, "number": if page2 { 2 } else { 1 }}, "show": {"title": "S", "ids": {"trakt": 42}}}]));
+            let mut resp = json_response(
+                200,
+                json!([{"id": if page2 { 2 } else { 1 }, "watched_at": "2026-10-05T12:00:00Z", "type": "episode", "episode": {"season": 1, "number": if page2 { 2 } else { 1 }}, "show": {"title": "S", "ids": {"trakt": 42}}}]),
+            );
             resp.headers.push(("X-Pagination-Page-Count".into(), "2".into()));
             return resp;
         }
@@ -274,7 +298,11 @@ fn h1_a_session_opening_while_a_login_is_half_written_waits_and_opens_as_the_new
     thread::sleep(HOLD);
     assert_eq!((store::account_id(&db).unwrap().as_deref(), store::login_generation(&db).unwrap()), (Some("u2"), 2), "B is logged in");
     assert!(load_snapshot(&db, "u1").unwrap().is_none(), "B's data under A");
-    assert_eq!(r, Refresh::Updated { history: 2, ratings: 0 }, "the session waited for B's login and read as B (2088bba: it opened as A holding B's token, wrote A's check time once B's login had committed, and only then noticed)");
+    assert_eq!(
+        r,
+        Refresh::Updated { history: 2, ratings: 0 },
+        "the session waited for B's login and read as B (2088bba: it opened as A holding B's token, wrote A's check time once B's login had committed, and only then noticed)"
+    );
     let tokens: Vec<Option<String>> = http.requests().iter().map(bearer).collect();
     assert!(tokens.iter().all(|t| t.as_deref() == Some("B")), "a read kept under B was made with B's token: {tokens:?}");
     assert_eq!(load_snapshot(&db, "u2").unwrap().unwrap().history.len(), 2);
@@ -309,6 +337,10 @@ fn h1_a_logout_landing_as_the_check_time_is_written_records_no_check() {
     })
     .unwrap();
     let t2 = Trakt::new(http.clone(), secrets.clone(), "cid", "").unpaced();
-    assert_eq!(refresh(&db, &t2, now + Duration::seconds(1), false).unwrap(), Refresh::Updated { history: 2, ratings: 0 }, "A's check from the read the logout voided throttles her new login");
+    assert_eq!(
+        refresh(&db, &t2, now + Duration::seconds(1), false).unwrap(),
+        Refresh::Updated { history: 2, ratings: 0 },
+        "A's check from the read the logout voided throttles her new login"
+    );
     assert_eq!(load_snapshot(&db, "u1").unwrap().unwrap().account, "u1");
 }

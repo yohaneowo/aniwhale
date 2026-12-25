@@ -92,13 +92,8 @@ impl Server {
 
     /// The URL mpv plays (the name is only for display).
     pub fn url(&self, torrent: usize, file: usize, name: &str) -> String {
-        let safe: String = name
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c.to_string() } else { "_".into() })
-            .collect::<String>()
-            .chars()
-            .take(80)
-            .collect();
+        let safe: String =
+            name.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c.to_string() } else { "_".into() }).collect::<String>().chars().take(80).collect();
         format!("http://{}/{}/{torrent}/{file}/{safe}", self.addr, self.token)
     }
 
@@ -195,10 +190,7 @@ async fn serve(mut sock: TcpStream, addr: SocketAddr, token: &str, opener: Arc<d
         Range::Part { start, end } => ("206 Partial Content", start, end - start + 1),
         Range::Unsatisfiable => return reply(&mut sock, "416 Range Not Satisfiable", &[("Content-Range", format!("bytes */{}", o.len))]).await,
     };
-    let mut head = format!(
-        "HTTP/1.1 {status}\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Type: {}\r\nContent-Length: {len}\r\n",
-        content_type(&o.name)
-    );
+    let mut head = format!("HTTP/1.1 {status}\r\nConnection: close\r\nAccept-Ranges: bytes\r\nContent-Type: {}\r\nContent-Length: {len}\r\n", content_type(&o.name));
     if status.starts_with("206") {
         head.push_str(&format!("Content-Range: bytes {start}-{}/{}\r\n", start + len - 1, o.len));
     }
@@ -313,11 +305,13 @@ mod tests {
         drop(s);
         rt.block_on(async { tokio::time::sleep(Duration::from_millis(200)).await });
         let r = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500));
-        assert!(r.is_err() || {
-            let mut c = r.unwrap();
-            let _ = c.write_all(b"GET / HTTP/1.1\r\n\r\n");
-            let mut b = [0u8; 1];
-            matches!(c.read(&mut b), Ok(0) | Err(_))
-        });
+        assert!(
+            r.is_err() || {
+                let mut c = r.unwrap();
+                let _ = c.write_all(b"GET / HTTP/1.1\r\n\r\n");
+                let mut b = [0u8; 1];
+                matches!(c.read(&mut b), Ok(0) | Err(_))
+            }
+        );
     }
 }

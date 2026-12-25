@@ -82,7 +82,15 @@ fn h3_newest_first_history_finishes_by_the_earliest_play_and_stalls_by_the_lates
     // the same history oldest first gives the same answers
     let mut oldest_first = s.clone();
     oldest_first.history.reverse();
-    let d2 = build(Range::Season, &oldest_first, &[work(1, "A", Some(Shelf::Watched), Some(2), Some(mapped(42, 1, 1, None))), work(2, "B", Some(Shelf::Watching), Some(12), Some(mapped(43, 1, 1, None))), work(3, "C", Some(Shelf::Watching), Some(12), Some(mapped(44, 1, 1, None)))]);
+    let d2 = build(
+        Range::Season,
+        &oldest_first,
+        &[
+            work(1, "A", Some(Shelf::Watched), Some(2), Some(mapped(42, 1, 1, None))),
+            work(2, "B", Some(Shelf::Watching), Some(12), Some(mapped(43, 1, 1, None))),
+            work(3, "C", Some(Shelf::Watching), Some(12), Some(mapped(44, 1, 1, None))),
+        ],
+    );
     assert_eq!((d2.finished, d2.finished_previous, d2.stalled.len(), d2.progress[0].title.as_str()), (0, Some(1), 0, "B"));
 }
 
@@ -153,10 +161,34 @@ fn h5_the_unit_cut_is_the_planners() {
 /// for 待確認寫入. A local file numbered past the unit is nowhere.
 #[test]
 fn h5_specials_the_write_rules_skip_are_not_pending_and_do_not_block_finishing() {
-    let e2 = Mapping { status: MapStatus::Manual, kind: Kind::Show, trakt_id: 44, season: 1, episode_start: 1, unit_eps: Some(13), trakt_season_eps: Some(12), target_eps: None, trakt_aired: Some((1..=12).collect()), airing: false, air_unknown: false };
+    let e2 = Mapping {
+        status: MapStatus::Manual,
+        kind: Kind::Show,
+        trakt_id: 44,
+        season: 1,
+        episode_start: 1,
+        unit_eps: Some(13),
+        trakt_season_eps: Some(12),
+        target_eps: None,
+        trakt_aired: Some((1..=12).collect()),
+        airing: false,
+        air_unknown: false,
+    };
     let mut e = work(1, "E", Some(Shelf::Watching), Some(13), Some(Mapped::of(&e2, None)));
     e.local_watched = (1..=14).collect(); // 13 is the special, 14 a stray file
-    let airing = Mapping { status: MapStatus::Auto, kind: Kind::Show, trakt_id: 45, season: 1, episode_start: 1, unit_eps: Some(12), trakt_season_eps: Some(12), target_eps: None, trakt_aired: Some((1..=5).collect()), airing: true, air_unknown: false };
+    let airing = Mapping {
+        status: MapStatus::Auto,
+        kind: Kind::Show,
+        trakt_id: 45,
+        season: 1,
+        episode_start: 1,
+        unit_eps: Some(12),
+        trakt_season_eps: Some(12),
+        target_eps: None,
+        trakt_aired: Some((1..=5).collect()),
+        airing: true,
+        air_unknown: false,
+    };
     let mut f = work(2, "F", Some(Shelf::Watching), Some(12), Some(Mapped::of(&airing, None)));
     f.local_watched = (1..=6).collect();
     let mut history: Vec<HistoryItem> = (1..=12).map(|n| ep(n as u64, 44, 1, n, &format!("2026-10-{:02}T12:00:00Z", n))).collect();
@@ -204,7 +236,10 @@ fn small_trakt(on_request: impl Fn(&Request) + Send + std::marker::Sync + 'stati
         }
         if path.starts_with("/sync/history/episodes") {
             let page2 = path.contains("page=2");
-            let mut resp = json_response(200, json!([{"id": if page2 { 2 } else { 1 }, "watched_at": "2026-10-05T12:00:00Z", "type": "episode", "episode": {"season": 1, "number": 1}, "show": {"title": "S", "ids": {"trakt": 42}}}]));
+            let mut resp = json_response(
+                200,
+                json!([{"id": if page2 { 2 } else { 1 }, "watched_at": "2026-10-05T12:00:00Z", "type": "episode", "episode": {"season": 1, "number": 1}, "show": {"title": "S", "ids": {"trakt": 42}}}]),
+            );
             resp.headers.push(("X-Pagination-Page-Count".into(), "2".into()));
             return resp;
         }

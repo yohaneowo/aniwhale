@@ -41,6 +41,7 @@ pub fn secret_service() -> Result<String> {
 /// * a data folder override and no explicit name → a name derived from the
 ///   folder's normalized absolute path
 ///   ([`anime_core::secrets::service_for_folder`]), never the normal one.
+///
 /// So a test version started with its own data folder, or with an explicit
 /// name in whatever spelling, cannot read, replace or remove the owner's
 /// entries, whatever site it is set to.

@@ -274,7 +274,7 @@ impl UnitCut {
     /// Whether Bangumi episode `e` can ever be written (false: a special or
     /// beyond the target, or the whole unit is refused).
     pub fn writable(&self, e: u32) -> bool {
-        self.refused.is_none() && self.keep.map_or(true, |k| e <= k)
+        self.refused.is_none() && self.keep.is_none_or(|k| e <= k)
     }
 }
 
@@ -495,8 +495,7 @@ pub fn hold_back(p: &mut Plan, held: &BTreeSet<String>) {
     }
     let ratings_held = held.iter().any(|k| k.starts_with("rating:"));
     let atoms: Vec<Atom> = p.ops.iter().flat_map(|o| o.atoms()).collect();
-    let (keep, out): (Vec<Atom>, Vec<Atom>) =
-        atoms.into_iter().partition(|a| !(a.hold_key().is_some_and(|k| held.contains(&k)) || (ratings_held && a.is_show_rating())));
+    let (keep, out): (Vec<Atom>, Vec<Atom>) = atoms.into_iter().partition(|a| !(a.hold_key().is_some_and(|k| held.contains(&k)) || (ratings_held && a.is_show_rating())));
     for a in &out {
         p.notes.push(if a.is_show_rating() && !held.contains("rating:show") {
             format!("{}：有評分在待對帳，等對帳完成後再算", a.describe())
@@ -544,10 +543,9 @@ pub fn origin_after(origin: ShowOrigin, t: &TraktState, season: u32, ops: &[Writ
 impl WriteOp {
     pub fn atoms(&self) -> Vec<Atom> {
         match self {
-            WriteOp::AddHistory { season, episodes, watched_at } => episodes
-                .iter()
-                .map(|e| Atom::HistoryEpisode { season: *season, episode: *e, watched_at: watched_at.get(e).cloned() })
-                .collect(),
+            WriteOp::AddHistory { season, episodes, watched_at } => {
+                episodes.iter().map(|e| Atom::HistoryEpisode { season: *season, episode: *e, watched_at: watched_at.get(e).cloned() }).collect()
+            }
             WriteOp::AddMovieHistory { watched_at } => vec![Atom::MovieHistory { watched_at: watched_at.clone() }],
             WriteOp::AddWatchlist { season } => vec![Atom::Watchlist { season: *season }],
             WriteOp::AddMovieWatchlist => vec![Atom::MovieWatchlist],
@@ -666,9 +664,7 @@ pub fn plan(m: &Mapping, t: &TraktState, b: Option<&BgmState>, local: &[LocalEve
                 }
                 let s = ep_state.get(&ev.ep).copied().unwrap_or(EpisodeState::None);
                 let n = next_state(s, e);
-                if !matches!(s, EpisodeState::Watched | EpisodeState::Rated)
-                    && matches!(n, EpisodeState::Watched | EpisodeState::Rated)
-                {
+                if !matches!(s, EpisodeState::Watched | EpisodeState::Rated) && matches!(n, EpisodeState::Watched | EpisodeState::Rated) {
                     if let Some(at) = &ev.at {
                         ep_time.insert(ev.ep, at.clone());
                     }
@@ -679,11 +675,7 @@ pub fn plan(m: &Mapping, t: &TraktState, b: Option<&BgmState>, local: &[LocalEve
     }
 
     // R1: watched set = union(Bangumi, local), Bangumi numbering 1..=N.
-    let mut watched_bgm: BTreeSet<u32> = ep_state
-        .iter()
-        .filter(|(_, s)| matches!(s, EpisodeState::Watched | EpisodeState::Rated))
-        .map(|(e, _)| *e)
-        .collect();
+    let mut watched_bgm: BTreeSet<u32> = ep_state.iter().filter(|(_, s)| matches!(s, EpisodeState::Watched | EpisodeState::Rated)).map(|(e, _)| *e).collect();
     let mut bgm_want = false;
     if let Some(b) = b {
         match b.status {
@@ -960,19 +952,10 @@ mod tests {
 
     #[test]
     fn atoms_round_trip() {
-        let ops = vec![
-            WriteOp::AddHistory { season: 1, episodes: vec![3, 1, 2], watched_at: BTreeMap::from([(2, "t".into())]) },
-            WriteOp::SetShowRating { value: 8 },
-        ];
+        let ops = vec![WriteOp::AddHistory { season: 1, episodes: vec![3, 1, 2], watched_at: BTreeMap::from([(2, "t".into())]) }, WriteOp::SetShowRating { value: 8 }];
         let atoms: Vec<Atom> = ops.iter().flat_map(|o| o.atoms()).collect();
         assert_eq!(atoms.len(), 4);
         let back = ops_from_atoms(&atoms);
-        assert_eq!(
-            back,
-            vec![
-                WriteOp::AddHistory { season: 1, episodes: vec![1, 2, 3], watched_at: BTreeMap::from([(2, "t".into())]) },
-                WriteOp::SetShowRating { value: 8 },
-            ]
-        );
+        assert_eq!(back, vec![WriteOp::AddHistory { season: 1, episodes: vec![1, 2, 3], watched_at: BTreeMap::from([(2, "t".into())]) }, WriteOp::SetShowRating { value: 8 },]);
     }
 }

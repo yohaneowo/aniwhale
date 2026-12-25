@@ -174,11 +174,7 @@ impl Opener for RqbitOpener {
 }
 
 fn files_of(info: &librqbit::ValidatedTorrentMetaV1Info<librqbit::ByteBufOwned>) -> Vec<TorrentFile> {
-    info.iter_file_details()
-        .enumerate()
-        .filter(|(_, d)| !d.attrs().padding)
-        .map(|(index, d)| TorrentFile { index, path: d.filename.to_vec().join("/"), len: d.len })
-        .collect()
+    info.iter_file_details().enumerate().filter(|(_, d)| !d.attrs().padding).map(|(index, d)| TorrentFile { index, path: d.filename.to_vec().join("/"), len: d.len }).collect()
 }
 
 impl Engine {
@@ -193,12 +189,7 @@ impl Engine {
             disable_trackers: !cfg.trackers,
             fastresume: false,
             persistence: None,
-            listen: cfg.listen.map(|listen_addr| ListenerOptions {
-                mode: ListenerMode::TcpOnly,
-                listen_addr,
-                enable_upnp_port_forwarding: false,
-                ..Default::default()
-            }),
+            listen: cfg.listen.map(|listen_addr| ListenerOptions { mode: ListenerMode::TcpOnly, listen_addr, enable_upnp_port_forwarding: false, ..Default::default() }),
             ratelimits: upload_limits(cfg.upload_limit_bps),
             disable_local_service_discovery: true,
             ipv4_only: cfg.listen.is_some_and(|a| a.is_ipv4()),

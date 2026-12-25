@@ -140,12 +140,7 @@ impl Fake {
                             for e in se["episodes"].as_array().into_iter().flatten() {
                                 let lag = st.reads_lag;
                                 let target = if lag { &mut st.lagged } else { &mut st.history };
-                                target.push((
-                                    id,
-                                    se["number"].as_u64().unwrap() as u32,
-                                    e["number"].as_u64().unwrap() as u32,
-                                    e["watched_at"].as_str().map(String::from),
-                                ));
+                                target.push((id, se["number"].as_u64().unwrap() as u32, e["number"].as_u64().unwrap() as u32, e["watched_at"].as_str().map(String::from)));
                                 n_episodes += 1;
                             }
                         }
@@ -237,10 +232,8 @@ impl Fake {
                 for h in st.history.iter().filter(|h| h.0 == id && !st.hidden.contains(&(id, h.1))) {
                     seasons.entry(h.1).or_default().insert(h.2);
                 }
-                let v: Vec<Value> = seasons
-                    .iter()
-                    .map(|(n, eps)| json!({"number": n, "episodes": eps.iter().map(|e| json!({"number": e, "completed": true})).collect::<Vec<_>>()}))
-                    .collect();
+                let v: Vec<Value> =
+                    seasons.iter().map(|(n, eps)| json!({"number": n, "episodes": eps.iter().map(|e| json!({"number": e, "completed": true})).collect::<Vec<_>>()})).collect();
                 json_response(200, json!({"seasons": v}))
             }
             ["sync", "history", "shows", id] => {
@@ -254,11 +247,7 @@ impl Fake {
                 json_response(200, json!(v))
             }
             ["sync", "ratings", "seasons"] => {
-                let v: Vec<Value> = st
-                    .season_ratings
-                    .iter()
-                    .map(|((show, n), r)| json!({"rating": r, "show": {"ids": {"trakt": show}}, "season": {"number": n}}))
-                    .collect();
+                let v: Vec<Value> = st.season_ratings.iter().map(|((show, n), r)| json!({"rating": r, "show": {"ids": {"trakt": show}}, "season": {"number": n}})).collect();
                 json_response(200, json!(v))
             }
             ["sync", "ratings", "shows"] => {
@@ -326,7 +315,11 @@ pub fn world() -> World {
 
 impl World {
     pub fn work(&self, bgm: i64, eps: u32, air: &str) -> i64 {
-        store::upsert_work(&self.db, &NewWork { bgm_id: Some(bgm), name: format!("作品{bgm}"), eps: Some(eps), platform: "TV".into(), air_date: Some(air.into()), ..Default::default() }).unwrap()
+        store::upsert_work(
+            &self.db,
+            &NewWork { bgm_id: Some(bgm), name: format!("作品{bgm}"), eps: Some(eps), platform: "TV".into(), air_date: Some(air.into()), ..Default::default() },
+        )
+        .unwrap()
     }
     pub fn map(&self, work: i64, show: u64, season: u32, start: u32) {
         store::save_mapping(&self.db, work, &manual_row(show, season, start)).unwrap();
@@ -339,10 +332,7 @@ impl World {
     }
     /// POSTs that set or remove a show-level (not season) rating
     pub fn show_rating_posts(&self) -> usize {
-        self.posts()
-            .iter()
-            .filter(|r| r.url.contains("/sync/ratings") && r.body.as_ref().is_some_and(|b| b["shows"][0].get("seasons").is_none()))
-            .count()
+        self.posts().iter().filter(|r| r.url.contains("/sync/ratings") && r.body.as_ref().is_some_and(|b| b["shows"][0].get("seasons").is_none())).count()
     }
     /// another Tauri command: its own connection
     pub fn other(&self) -> Db {

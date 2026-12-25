@@ -243,7 +243,10 @@ fn h6_two_date_matches_go_to_a_person() {
 /// H6b: the table's candidate is a movie for a TV subject.
 #[test]
 fn h6_table_candidate_of_the_wrong_kind_is_not_auto() {
-    let unsure = DateVerdict::Uncertain { placement: Placement { kind: Kind::Show, id: 1, slug: String::new(), title: String::new(), season: Some(1), episode_start: Some(1) }, reason: "r".into() };
+    let unsure = DateVerdict::Uncertain {
+        placement: Placement { kind: Kind::Show, id: 1, slug: String::new(), title: String::new(), season: Some(1), episode_start: Some(1) },
+        reason: "r".into(),
+    };
     let hint = TableHint { kind: Kind::Movie, id: 63, season: None, source: "Fribb".into() };
     let checked = (Placement { kind: Kind::Movie, id: 63, slug: String::new(), title: String::new(), season: None, episode_start: None }, true, "上映年份一致".to_string());
     let r = mapping::resolve("TV", &unsure, Some(&hint), Some(&checked));
@@ -255,7 +258,11 @@ fn h6_table_candidate_of_the_wrong_kind_is_not_auto() {
 fn h6_untranslatable_table_candidate_goes_to_a_person() {
     let w = world();
     w.fake.add_show(64, vec![(1, weekly("2026-07-08", 12))]);
-    let work = store::upsert_work(&w.db, &NewWork { bgm_id: Some(9001), name: "テスト作品".into(), eps: Some(12), platform: "TV".into(), air_date: Some("2026-07-08".into()), ..Default::default() }).unwrap();
+    let work = store::upsert_work(
+        &w.db,
+        &NewWork { bgm_id: Some(9001), name: "テスト作品".into(), eps: Some(12), platform: "TV".into(), air_date: Some("2026-07-08".into()), ..Default::default() },
+    )
+    .unwrap();
     let tables = anime_core::tables::Tables::from_json(
         &json!({"items": [{"sites": [{"site": "bangumi", "id": "9001"}, {"site": "anidb", "id": "77"}]}]}),
         &json!([{"anidb_id": 77, "themoviedb_id": {"tv": 555}, "season": {"tmdb": 1}}]),

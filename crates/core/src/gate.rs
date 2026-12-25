@@ -10,6 +10,7 @@
 //!      `dry_run`). It makes no network request of any kind.
 //!    * [`confirm_live`] refuses unless live writing is on right now. Live
 //!      writing is off by default (`trakt_live_write`).
+//!
 //!    Both refuse any hash other than the stored one.
 //! 3. A live confirmation is one exclusive write session (owner, 2026-11-27).
 //!    From its start to its end every other change in the app — settings,
@@ -55,14 +56,30 @@ pub const LIVE_WRITE_SETTING: &str = "trakt_live_write";
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum Outcome {
     /// a dry run: nothing was sent; these are the bodies that would be
-    DryRun { plan_id: i64, bodies: Vec<Body> },
+    DryRun {
+        plan_id: i64,
+        bodies: Vec<Body>,
+    },
     /// Trakt already had everything
-    NothingToSend { plan_id: i64 },
-    Written { plan_id: i64, results: Vec<PostResult> },
+    NothingToSend {
+        plan_id: i64,
+    },
+    Written {
+        plan_id: i64,
+        results: Vec<PostResult>,
+    },
     /// something failed, got no answer, or was not found by Trakt
-    Partial { plan_id: i64, results: Vec<PostResult>, error: Option<String> },
+    Partial {
+        plan_id: i64,
+        results: Vec<PostResult>,
+        error: Option<String>,
+    },
     /// the owner pressed "中止送出"; `results` are the requests already sent
-    Cancelled { plan_id: i64, results: Vec<PostResult>, reason: String },
+    Cancelled {
+        plan_id: i64,
+        results: Vec<PostResult>,
+        reason: String,
+    },
 }
 
 pub fn live_write_enabled(db: &Db) -> Result<bool> {
@@ -344,20 +361,13 @@ fn start(db: &Db, plan: &StoredPlan, account: &str) -> Result<()> {
             bail!("目前登入的 Trakt 帳號不是產生這份差異的帳號，沒有寫入任何東西；請重新產生差異");
         }
         match store::mapping(db, plan.work_id)? {
-            Some(m)
-                if Some(m.version) == plan.mapping_version
-                    && m.status.can_write()
-                    && m.kind == Some(plan.target.kind)
-                    && m.trakt_id == Some(plan.target.trakt_id) => {}
+            Some(m) if Some(m.version) == plan.mapping_version && m.status.can_write() && m.kind == Some(plan.target.kind) && m.trakt_id == Some(plan.target.trakt_id) => {}
             _ => bail!("作品對照在產生差異後改了，沒有寫入任何東西；請重新產生差異"),
         }
         if !store::claim_plan(db, plan.id)? {
             bail!("這份差異已經被處理了");
         }
-        db.conn.execute(
-            "INSERT INTO write_session(id, plan_id, account_id, started_at) VALUES (1, ?1, ?2, ?3)",
-            params![plan.id, account, now()],
-        )?;
+        db.conn.execute("INSERT INTO write_session(id, plan_id, account_id, started_at) VALUES (1, ?1, ?2, ?3)", params![plan.id, account, now()])?;
         Ok(())
     })
 }

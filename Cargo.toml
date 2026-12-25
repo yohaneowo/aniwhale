@@ -11,6 +11,12 @@ version = "0.1.2"
 license = "AGPL-3.0-only"
 publish = false
 
+# shapes this code uses on purpose: rows read as tuples, one owner per enum value, plain parameter lists
+[workspace.lints.clippy]
+type_complexity = "allow"
+large_enum_variant = "allow"
+too_many_arguments = "allow"
+
 # phase 2A fix 1 (H03): librqbit 9.1.0 with one change, a limiter that never
 # lets a second's worth of upload out at once
 [patch.crates-io]

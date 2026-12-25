@@ -117,7 +117,11 @@ impl Fake {
             }
             if let Some(next) = {
                 let mut n = self.admin_next.lock().unwrap();
-                if n.is_empty() { None } else { Some(n.remove(0)) }
+                if n.is_empty() {
+                    None
+                } else {
+                    Some(n.remove(0))
+                }
             } {
                 return next;
             }
@@ -127,13 +131,19 @@ impl Fake {
                     None => refused(404, "Not Found"),
                 },
                 (Method::Post, "/watches") => envelope(json!({"recorded": true, "duplicate": false, "watch": {"id": "w1"}})),
-                (Method::Get, "/picks?kind=anime") => envelope(json!({"kind": "anime", "today": "2026-11-29", "quota": 5, "remainingToday": 4, "bonus": 13, "discordLinked": true, "todayPicks": [], "recent": []})),
-                (Method::Post, "/picks/anime") => envelope(json!({"pickId": "p-1", "title": "かぐや様", "remainingToday": 3, "bonusLeft": 13, "owoReward": 2, "mode": "sequel", "modeLabel": "续作", "reason": "因為"})),
+                (Method::Get, "/picks?kind=anime") => {
+                    envelope(json!({"kind": "anime", "today": "2026-11-29", "quota": 5, "remainingToday": 4, "bonus": 13, "discordLinked": true, "todayPicks": [], "recent": []}))
+                }
+                (Method::Post, "/picks/anime") => envelope(
+                    json!({"pickId": "p-1", "title": "かぐや様", "remainingToday": 3, "bonusLeft": 13, "owoReward": 2, "mode": "sequel", "modeLabel": "续作", "reason": "因為"}),
+                ),
                 (Method::Get, "/picks/anime/progress") => envelope(json!({"stage": null, "at": null})),
                 // 3c-M5: member B's own calendar is another show, so a window shown to the wrong member is seen
                 (Method::Get, p) if p.starts_with("/calendar?") => {
                     let title = if bearer(r).as_deref() == Some(TOKEN_B) { CAL_B } else { "转生贵族" };
-                    envelope(json!({"items": [{"airsAt": "2026-11-29T14:30:00Z", "isAnime": true, "source": "anilist", "showTitle": title, "season": 1, "episode": 9}], "updatedAt": "2026-11-29T10:00:00Z"}))
+                    envelope(
+                        json!({"items": [{"airsAt": "2026-11-29T14:30:00Z", "isAnime": true, "source": "anilist", "showTitle": title, "season": 1, "episode": 9}], "updatedAt": "2026-11-29T10:00:00Z"}),
+                    )
                 }
                 _ => refused(404, "Not Found"),
             };
@@ -186,12 +196,31 @@ struct World {
 /// dev site saved as the website (no member token yet).
 fn world() -> World {
     let tmp = tempfile::tempdir().unwrap();
-    let fake = Arc::new(Fake { watched: Mutex::new(BTreeSet::new()), admin_next: Mutex::new(vec![]), missing: Mutex::new(BTreeSet::new()), me: Mutex::new(Some(me_a())), hold: Mutex::new(None), delay: Mutex::new(None) });
+    let fake = Arc::new(Fake {
+        watched: Mutex::new(BTreeSet::new()),
+        admin_next: Mutex::new(vec![]),
+        missing: Mutex::new(BTreeSet::new()),
+        me: Mutex::new(Some(me_a())),
+        hold: Mutex::new(None),
+        delay: Mutex::new(None),
+    });
     let f2 = fake.clone();
     let http = Arc::new(Recorder::new(move |r| f2.answer(r)));
     let st = testkit::app_with_http(tmp.path(), http.clone());
     let db = st.db().unwrap();
-    let work = store::upsert_work(&db, &NewWork { bgm_id: Some(7), name: "テスト".into(), name_cn: "测试".into(), eps: Some(12), platform: "TV".into(), air_date: Some("2020-01-01".into()), ..Default::default() }).unwrap();
+    let work = store::upsert_work(
+        &db,
+        &NewWork {
+            bgm_id: Some(7),
+            name: "テスト".into(),
+            name_cn: "测试".into(),
+            eps: Some(12),
+            platform: "TV".into(),
+            air_date: Some("2020-01-01".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     store::save_mapping(
         &db,
         work,
@@ -316,7 +345,22 @@ fn login_keeps_the_token_for_the_site_and_asks_admin_who_it_is() {
     assert!(matches!(w.st.danmaku(&db).unwrap().status(), anime_core::danmaku::SourceStatus::Ready { .. }), "one token for danmaku and member mode");
     // logout
     let owner = member_cmds::current_owner(&w.st, &db).unwrap().unwrap();
-    w.st.member.queue().enqueue(vec![WatchEvent { event_id: "x".into(), kind: "movie".into(), trakt_id: Some(1), bangumi_id: None, season: None, episode: None, title: None, watched_at: "2026-11-29T00:00:00Z".into() }], &owner).unwrap();
+    w.st.member
+        .queue()
+        .enqueue(
+            vec![WatchEvent {
+                event_id: "x".into(),
+                kind: "movie".into(),
+                trakt_id: Some(1),
+                bangumi_id: None,
+                season: None,
+                episode: None,
+                title: None,
+                watched_at: "2026-11-29T00:00:00Z".into(),
+            }],
+            &owner,
+        )
+        .unwrap();
     let s = member_cmds::logout(&w.st, &db).unwrap();
     assert!(!s.logged_in && s.token_hint.is_none() && s.label.is_none() && s.display_name.is_none());
     assert_eq!(w.st.secrets.get(&site::token_key(DEV)).unwrap(), None);
@@ -371,7 +415,10 @@ fn a_live_write_tells_the_server_which_episode_trakt_took() {
     let ev = &q.items[0].event;
     assert_eq!((ev.kind.as_str(), ev.trakt_id, ev.bangumi_id, ev.season, ev.episode, ev.title.as_deref()), ("episode", Some(SHOW), Some(7), Some(1), Some(3), Some("Test (2020)")));
     let owner = q.items[0].owner.as_ref().expect("whose it is was decided when it was queued");
-    assert_eq!((owner.member_id.as_str(), owner.trakt_account.as_str(), owner.site_origin.as_str(), owner.admin_origin.as_str()), ("member-a", "uuid-owner", "https://dev.example.test:443", "https://admin-dev.example.test:443"));
+    assert_eq!(
+        (owner.member_id.as_str(), owner.trakt_account.as_str(), owner.site_origin.as_str(), owner.admin_origin.as_str()),
+        ("member-a", "uuid-owner", "https://dev.example.test:443", "https://admin-dev.example.test:443")
+    );
     let r = member_cmds::flush_now(&w.st).unwrap();
     assert_eq!((r.sent, r.retried, r.dropped, r.held), (1, 0, 0, 0));
     assert_eq!(w.st.member.queue().len(), 0);
@@ -381,7 +428,11 @@ fn a_live_write_tells_the_server_which_episode_trakt_took() {
     let body = sent[0].body.clone().unwrap();
     let mut keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort();
-    assert_eq!(keys, ["bangumiId", "episode", "eventId", "expectedMemberId", "kind", "season", "title", "traktId", "traktUuid", "watchedAt"], "nothing the server does not document (an unknown field is a 422); fix 2: whose it is");
+    assert_eq!(
+        keys,
+        ["bangumiId", "episode", "eventId", "expectedMemberId", "kind", "season", "title", "traktId", "traktUuid", "watchedAt"],
+        "nothing the server does not document (an unknown field is a 422); fix 2: whose it is"
+    );
     assert_eq!((body["expectedMemberId"].as_str(), body["traktUuid"].as_str()), (Some("member-a"), Some("uuid-owner")));
     assert_eq!(body["traktId"], SHOW);
     assert_eq!(body["bangumiId"], 7);
@@ -602,7 +653,7 @@ fn fix1_h1_a_custom_admin_never_gets_the_sites_token_unbound() {
     db.set_setting(site::S_SITE_BASE, other).unwrap();
     for bad in [format!("{admin_a}/api/v1/bot/desktop"), format!("{admin_a}/?x=1"), format!("{admin_a}#f"), "http://admin-a.example".into()] {
         let e = member_cmds::set_admin_base(&w.st, &db, &bad).unwrap_err();
-        assert!(e.contains("網址") , "{bad}: {e}");
+        assert!(e.contains("網址"), "{bad}: {e}");
     }
     let s = member_cmds::set_admin_base(&w.st, &db, admin_a).unwrap();
     assert!(s.admin_base_saved && !s.admin_fixed && !s.admin_rebind, "no token yet: nothing to rebind");
@@ -691,7 +742,8 @@ fn fix1_h3_a_notification_is_sent_only_as_the_member_it_was_made_for() {
     assert!(w.st.member.queue().is_empty());
 
     // the website's Trakt is not the app's: no notification is made, the page says so
-    *w.fake.me.lock().unwrap() = Some(json!({"memberId": "member-a", "displayName": "Yohane", "trakt": {"username": "someone-else", "slug": "someone-else", "uuid": "uuid-someone"}, "device": null}));
+    *w.fake.me.lock().unwrap() =
+        Some(json!({"memberId": "member-a", "displayName": "Yohane", "trakt": {"username": "someone-else", "slug": "someone-else", "uuid": "uuid-someone"}, "device": null}));
     let s = member_cmds::status_of(&w.st, &db, true).unwrap();
     assert_eq!(s.notify, Some(Notify::TraktMismatch));
     let note = s.notify_note.unwrap();
@@ -797,7 +849,7 @@ fn fix2_h1_race_a_request_in_flight_never_picks_up_a_token_saved_meanwhile() {
         client.calendar("2026-11-29", 7, "zh").unwrap();
     });
     gate.wait(); // the request has left with its token
-    // the swap: another token for the site (設定 → 彈幕), another admin, a login binding the new token there
+                 // the swap: another token for the site (設定 → 彈幕), another admin, a login binding the new token there
     media_cmds::save_site(&w.st, &db, other, TOKEN_B).unwrap();
     member_cmds::set_admin_base(&w.st, &db, "https://admin-b.example").unwrap();
     let s = member_cmds::login(&w.st, &db, other, TOKEN_B, "x").unwrap();
@@ -835,7 +887,7 @@ fn fix2_h3_race_a_token_swapped_mid_round_holds_the_rest_and_never_carries_them(
     let st = w.st.clone();
     let worker = std::thread::spawn(move || member_cmds::flush_now(&st).unwrap());
     gate.wait(); // the first event has left with A's token
-    // the swap, while the round runs: B's token takes the site's entry (設定 → 彈幕 touches no queue)
+                 // the swap, while the round runs: B's token takes the site's entry (設定 → 彈幕 touches no queue)
     media_cmds::save_site(&w.st, &db, DEV, TOKEN_B).unwrap();
     *w.fake.me.lock().unwrap() = Some(me_b());
     gate.wait(); // let the round go on
@@ -931,7 +983,8 @@ fn fix2_h3_the_trakt_account_is_matched_by_uuid_never_by_name() {
     assert!(member_cmds::current_owner(&w.st, &db).unwrap().is_none());
     assert!(w.st.member.queue().is_empty() && watches_sent(&w).is_empty());
     // the same uuid under another display name: the same account
-    *w.fake.me.lock().unwrap() = Some(json!({"memberId": "member-a", "displayName": "Yohane", "trakt": {"username": "Renamed On Trakt", "slug": "renamed-on-trakt", "uuid": "uuid-owner"}}));
+    *w.fake.me.lock().unwrap() =
+        Some(json!({"memberId": "member-a", "displayName": "Yohane", "trakt": {"username": "Renamed On Trakt", "slug": "renamed-on-trakt", "uuid": "uuid-owner"}}));
     let s = member_cmds::status_of(&w.st, &db, true).unwrap();
     assert_eq!(s.notify, Some(Notify::Ready));
     assert_eq!(s.member_trakt.as_deref(), Some("Renamed On Trakt"));
@@ -1064,7 +1117,12 @@ const STUCK_AFTER: Duration = Duration::from_secs(30);
 /// waits with a timeout, never `join`s a thread that may never end).
 fn on_a_thread<T: Send + 'static>(name: &str, f: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
     let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new().name(name.into()).spawn(move || { let _ = tx.send(f()); }).unwrap();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .unwrap();
     rx
 }
 
@@ -1152,7 +1210,16 @@ fn fix3_h1_stress_many_manual_and_background_rounds_at_once_send_every_event_onc
     let owner = member_cmds::current_owner(&w.st, &db).unwrap().expect("A is confirmed");
     const EVENTS: u32 = 30;
     let events: Vec<WatchEvent> = (1..=EVENTS)
-        .map(|i| WatchEvent { event_id: format!("stress-{i}"), kind: "episode".into(), trakt_id: Some(SHOW), bangumi_id: Some(7), season: Some(1), episode: Some(i), title: Some("テスト".into()), watched_at: "2026-11-29T10:00:00+08:00".into() })
+        .map(|i| WatchEvent {
+            event_id: format!("stress-{i}"),
+            kind: "episode".into(),
+            trakt_id: Some(SHOW),
+            bangumi_id: Some(7),
+            season: Some(1),
+            episode: Some(i),
+            title: Some("テスト".into()),
+            watched_at: "2026-11-29T10:00:00+08:00".into(),
+        })
         .collect();
     assert_eq!(w.st.member.queue().enqueue(events, &owner).unwrap(), EVENTS as usize);
     *w.fake.delay.lock().unwrap() = Some(Duration::from_millis(2));
@@ -1183,7 +1250,10 @@ fn fix3_h1_stress_many_manual_and_background_rounds_at_once_send_every_event_onc
     assert!(rounds.iter().all(|r| r.duplicates == 0 && r.retried == 0 && r.dropped == 0 && r.held == 0), "{rounds:?}");
     assert!(rounds.iter().all(|r| r.stopped_on.is_none() || r.stopped_on.as_deref() == Some(ROUND_RUNNING)), "{rounds:?}");
     assert!(told_running >= 1, "with six senders at once some must have found a round running: {rounds:?}");
-    assert!(rounds.iter().filter(|r| r.stopped_on.as_deref() == Some(ROUND_RUNNING)).all(|r| *r == Flush { stopped_on: r.stopped_on.clone(), ..Flush::default() }), "a round told to wait changes nothing");
+    assert!(
+        rounds.iter().filter(|r| r.stopped_on.as_deref() == Some(ROUND_RUNNING)).all(|r| *r == Flush { stopped_on: r.stopped_on.clone(), ..Flush::default() }),
+        "a round told to wait changes nothing"
+    );
     let posted = watches_sent(&w);
     let ids: BTreeSet<String> = posted.iter().map(|r| r.body.as_ref().unwrap()["eventId"].as_str().unwrap().to_string()).collect();
     assert_eq!((posted.len(), ids.len()), (EVENTS as usize, EVENTS as usize), "no event left twice");

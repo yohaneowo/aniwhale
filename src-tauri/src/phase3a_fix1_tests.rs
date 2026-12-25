@@ -88,7 +88,15 @@ fn h1_switching_to_another_episode_of_the_same_torrent_keeps_the_new_stream() {
         let it = media::upsert_bt_item(
             &db,
             &st.cache_root,
-            &NewBtItem { work_id: Some(w), episode: Some(ep), site: "feed".into(), title: format!("[G] テスト - {ep:02}"), parsed: serde_json::json!({}), source_url: format!("magnet:?xt=urn:btih:{hash}"), info_hash: Some(hash.clone()) },
+            &NewBtItem {
+                work_id: Some(w),
+                episode: Some(ep),
+                site: "feed".into(),
+                title: format!("[G] テスト - {ep:02}"),
+                parsed: serde_json::json!({}),
+                source_url: format!("magnet:?xt=urn:btih:{hash}"),
+                info_hash: Some(hash.clone()),
+            },
         )
         .unwrap();
         media::set_bt_file(&db, it.id, &hash, &dir, index, file, 200 * 1024).unwrap();
@@ -185,7 +193,12 @@ fn h3_a_late_end_of_the_old_play_names_it_and_never_delays_the_new_one() {
     wait("A's playback-ended", 40.0, || ended_at(&events).is_some());
     let ev = ended_at(&events).unwrap();
     let ended_after = t0.elapsed();
-    println!("{{\"b_started_after_s\":{:.2},\"a_ended_after_s\":{:.2},\"a_id\":{a_id},\"b_id\":{b_id},\"event_play_id\":{}}}", took.as_secs_f64(), ended_after.as_secs_f64(), ev["play_id"]);
+    println!(
+        "{{\"b_started_after_s\":{:.2},\"a_ended_after_s\":{:.2},\"a_id\":{a_id},\"b_id\":{b_id},\"event_play_id\":{}}}",
+        took.as_secs_f64(),
+        ended_after.as_secs_f64(),
+        ev["play_id"]
+    );
     assert!(took < Duration::from_secs(6), "B waited {took:?} for A's end (its Bangumi refresh and Trakt preview)");
     assert_eq!(ev["play_id"].as_u64(), Some(a_id), "the event names the play that ended: {ev}");
     assert_eq!(ev["watched"].as_bool(), Some(true));

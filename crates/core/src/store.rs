@@ -89,11 +89,7 @@ fn work_row(r: &Row) -> rusqlite::Result<Work> {
 pub fn upsert_work(db: &Db, w: &NewWork) -> Result<i64> {
     let t = now();
     if let Some(bgm) = w.bgm_id {
-        if let Some(id) = db
-            .conn
-            .query_row("SELECT id FROM works WHERE bgm_id = ?1", [bgm], |r| r.get::<_, i64>(0))
-            .optional()?
-        {
+        if let Some(id) = db.conn.query_row("SELECT id FROM works WHERE bgm_id = ?1", [bgm], |r| r.get::<_, i64>(0)).optional()? {
             db.conn.execute(
                 "UPDATE works SET name = ?2, name_cn = ?3, air_date = COALESCE(?4, air_date), platform = CASE WHEN ?5 = '' THEN platform ELSE ?5 END,
                  eps = COALESCE(?6, eps), image_url = CASE WHEN ?7 = '' THEN image_url ELSE ?7 END, updated_at = ?8 WHERE id = ?1",
@@ -146,10 +142,7 @@ fn touch(db: &Db, id: i64) -> Result<()> {
 /// Put a work on a shelf. Moving to "want" records an AddWant event (the
 /// planner turns it into a watchlist write only if nothing was watched, R2/R3).
 pub fn set_shelf(db: &Db, id: i64, shelf: Option<Shelf>) -> Result<()> {
-    db.conn.execute(
-        "UPDATE works SET shelf = ?2, updated_at = ?3 WHERE id = ?1",
-        params![id, shelf.map(|s| s.as_str()), now()],
-    )?;
+    db.conn.execute("UPDATE works SET shelf = ?2, updated_at = ?3 WHERE id = ?1", params![id, shelf.map(|s| s.as_str()), now()])?;
     if shelf == Some(Shelf::Want) {
         add_event(db, id, 1, EpisodeEvent::AddWant, None)?;
     }
@@ -163,22 +156,15 @@ pub fn event_to_str(e: &EpisodeEvent) -> String {
 }
 
 pub fn add_event(db: &Db, work_id: i64, ep: u32, e: EpisodeEvent, at: Option<String>) -> Result<()> {
-    db.conn.execute(
-        "INSERT INTO events(work_id, ep, event, at) VALUES (?1, ?2, ?3, ?4)",
-        params![work_id, ep, event_to_str(&e), at.unwrap_or_else(now)],
-    )?;
+    db.conn.execute("INSERT INTO events(work_id, ep, event, at) VALUES (?1, ?2, ?3, ?4)", params![work_id, ep, event_to_str(&e), at.unwrap_or_else(now)])?;
     touch(db, work_id)?;
     Ok(())
 }
 
 pub fn events(db: &Db, work_id: i64) -> Result<Vec<LocalEvent>> {
     let mut st = db.conn.prepare("SELECT ep, event, at FROM events WHERE work_id = ?1 ORDER BY id")?;
-    let rows = st
-        .query_map([work_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    rows.into_iter()
-        .map(|(ep, ev, at)| Ok(LocalEvent { ep: ep as u32, event: serde_json::from_str(&ev)?, at: Some(at) }))
-        .collect()
+    let rows = st.query_map([work_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter().map(|(ep, ev, at)| Ok(LocalEvent { ep: ep as u32, event: serde_json::from_str(&ev)?, at: Some(at) })).collect()
 }
 
 /// Episode numbers whose local state reached Watched.
@@ -293,7 +279,7 @@ pub fn save_mapping_checked(db: &Db, work_id: i64, m: &MappingRow, expected: Opt
         if expected.is_some_and(|e| e != cur) {
             return Ok(false);
         }
-        let changed = old.as_ref().map_or(true, |o| o.decision() != m.decision());
+        let changed = old.as_ref().is_none_or(|o| o.decision() != m.decision());
         let version = if changed { next_mapping_version(db, cur)? } else { cur };
         write_mapping(db, work_id, m, version)?;
         if changed {
@@ -510,11 +496,7 @@ pub use crate::origin::show_origin;
 
 /// See [`crate::model::Options::show_rating_owed`].
 pub fn show_rating_owed(db: &Db, account: &str, show_id: u64) -> Result<bool> {
-    Ok(db
-        .conn
-        .query_row("SELECT 1 FROM show_rating_owed WHERE account_id = ?1 AND show_id = ?2", params![account, show_id as i64], |_| Ok(()))
-        .optional()?
-        .is_some())
+    Ok(db.conn.query_row("SELECT 1 FROM show_rating_owed WHERE account_id = ?1 AND show_id = ?2", params![account, show_id as i64], |_| Ok(())).optional()?.is_some())
 }
 
 /// The debt's marks: one row per read-back that confirmed a season rating
@@ -530,10 +512,7 @@ fn show_rating_owed_marks(db: &Db, account: &str, show_id: u64) -> Result<Vec<St
 /// rating owes the mean (R5). Adds a debt row; returns its mark.
 fn owe_show_rating(db: &Db, account: &str, show_id: u64) -> Result<String> {
     let mark: String = db.conn.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
-    db.conn.execute(
-        "INSERT INTO show_rating_owed(account_id, show_id, since, mark) VALUES (?1, ?2, ?3, ?4)",
-        params![account, show_id as i64, now(), mark],
-    )?;
+    db.conn.execute("INSERT INTO show_rating_owed(account_id, show_id, since, mark) VALUES (?1, ?2, ?3, ?4)", params![account, show_id as i64, now(), mark])?;
     Ok(mark)
 }
 
@@ -600,10 +579,8 @@ pub struct Hold {
 #[allow(clippy::too_many_arguments)]
 pub fn add_hold(db: &Db, account: &str, target: &Target, atom: &Atom, state: &str, plan_id: i64, work_id: i64, request_id: &str) -> Result<()> {
     let Some(item) = atom.hold_key() else { return Ok(()) };
-    db.conn.execute(
-        "DELETE FROM holds WHERE account_id = ?1 AND kind = ?2 AND trakt_id = ?3 AND item = ?4",
-        params![account, target.kind.as_str(), target.trakt_id as i64, item],
-    )?;
+    db.conn
+        .execute("DELETE FROM holds WHERE account_id = ?1 AND kind = ?2 AND trakt_id = ?3 AND item = ?4", params![account, target.kind.as_str(), target.trakt_id as i64, item])?;
     db.conn.execute(
         "INSERT INTO holds(account_id, kind, trakt_id, item, atom_json, state, plan_id, work_id, created_at, request_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -678,11 +655,7 @@ pub fn resolve_holds(db: &Db, account: &str, m: &Mapping, t: &TraktState, before
         }
         if crate::model::confirmed(&h.atom, m.season, t) == Some(true) {
             let (ended, owed) = db.immediate(|| {
-                let same = db
-                    .conn
-                    .query_row("SELECT 1 FROM holds WHERE id = ?1 AND request_id = ?2", params![h.id, h.request_id], |_| Ok(()))
-                    .optional()?
-                    .is_some();
+                let same = db.conn.query_row("SELECT 1 FROM holds WHERE id = ?1 AND request_id = ?2", params![h.id, h.request_id], |_| Ok(())).optional()?.is_some();
                 if !same {
                     return Ok((0, None));
                 }
@@ -750,10 +723,7 @@ pub fn insert_plan(db: &Db, work_id: i64, target: &Target, plan: &Plan, for_vers
         if account_id(db)?.as_deref() != Some(account) {
             bail!("Trakt 登入在產生差異時換了，這份差異作廢；請重新產生");
         }
-        db.conn.execute(
-            "UPDATE write_plans SET status = 'superseded', decided_at = ?2 WHERE work_id = ?1 AND status = 'pending'",
-            params![work_id, now()],
-        )?;
+        db.conn.execute("UPDATE write_plans SET status = 'superseded', decided_at = ?2 WHERE work_id = ?1 AND status = 'pending'", params![work_id, now()])?;
         db.conn.execute(
             "INSERT INTO write_plans(work_id, created_at, status, target_json, ops_json, notes_json, book_json, hash, mapping_version, account_id, manual_json)
              VALUES (?1, ?2, 'pending', ?3, ?4, ?5, '{}', ?6, ?7, ?8, ?9)",
@@ -846,10 +816,9 @@ pub fn transition_plan(db: &Db, id: i64, from: &str, to: &str, result: Option<&s
 
 /// pending → sending (a live confirmation took it).
 pub fn claim_plan(db: &Db, id: i64) -> Result<bool> {
-    let n = db.conn.execute(
-        "UPDATE write_plans SET status = 'sending', confirm_json = '{\"mode\":\"live\"}', decided_at = ?2 WHERE id = ?1 AND status = 'pending'",
-        params![id, now()],
-    )?;
+    let n = db
+        .conn
+        .execute("UPDATE write_plans SET status = 'sending', confirm_json = '{\"mode\":\"live\"}', decided_at = ?2 WHERE id = ?1 AND status = 'pending'", params![id, now()])?;
     Ok(n == 1)
 }
 
@@ -889,23 +858,13 @@ pub fn unanswered_requests(db: &Db) -> Result<Vec<(i64, i64, String, Vec<Atom>)>
     db.conn.execute("UPDATE write_log SET request_id = lower(hex(randomblob(16))) WHERE outcome = 'sending' AND request_id IS NULL", [])?;
     let mut st = db.conn.prepare("SELECT id, plan_id, request_id, atoms_json, path, body_json FROM write_log WHERE outcome = 'sending'")?;
     let rows = st
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-            ))
-        })?
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows
         .into_iter()
         .map(|(id, plan, rid, a, path, body)| {
-            let atoms = a.and_then(|a| serde_json::from_str(&a).ok()).unwrap_or_else(|| {
-                crate::trakt::write::atoms_of_body(&path, &serde_json::from_str(&body).unwrap_or_default())
-            });
+            let atoms =
+                a.and_then(|a| serde_json::from_str(&a).ok()).unwrap_or_else(|| crate::trakt::write::atoms_of_body(&path, &serde_json::from_str(&body).unwrap_or_default()));
             (id, plan, rid, atoms)
         })
         .collect())
@@ -993,9 +952,7 @@ pub fn add_folder(db: &Db, path: &str, work_id: Option<i64>) -> Result<i64> {
 
 pub fn folders(db: &Db) -> Result<Vec<Folder>> {
     let mut st = db.conn.prepare("SELECT id, path, work_id FROM folders ORDER BY id")?;
-    let rows = st
-        .query_map([], |r| Ok(Folder { id: r.get(0)?, path: r.get(1)?, work_id: r.get(2)? }))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let rows = st.query_map([], |r| Ok(Folder { id: r.get(0)?, path: r.get(1)?, work_id: r.get(2)? }))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
 
@@ -1060,9 +1017,7 @@ const FILE_SELECT: &str = "SELECT f.id, f.folder_id, f.path, f.size, f.episode, 
                            FROM files f LEFT JOIN playback p ON p.file_id = f.id";
 
 pub fn files_of_work(db: &Db, work_id: i64) -> Result<Vec<FileRow>> {
-    let mut st = db.conn.prepare(&format!(
-        "{FILE_SELECT} JOIN folders d ON d.id = f.folder_id WHERE d.work_id = ?1 ORDER BY f.episode IS NULL, f.episode, f.path"
-    ))?;
+    let mut st = db.conn.prepare(&format!("{FILE_SELECT} JOIN folders d ON d.id = f.folder_id WHERE d.work_id = ?1 ORDER BY f.episode IS NULL, f.episode, f.path"))?;
     let rows = st.query_map([work_id], file_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
@@ -1079,11 +1034,7 @@ pub fn file(db: &Db, id: i64) -> Result<FileRow> {
 
 /// The work a file belongs to (through its folder).
 pub fn work_of_file(db: &Db, file_id: i64) -> Result<Option<i64>> {
-    Ok(db
-        .conn
-        .query_row("SELECT d.work_id FROM files f JOIN folders d ON d.id = f.folder_id WHERE f.id = ?1", [file_id], |r| r.get(0))
-        .optional()?
-        .flatten())
+    Ok(db.conn.query_row("SELECT d.work_id FROM files f JOIN folders d ON d.id = f.folder_id WHERE f.id = ?1", [file_id], |r| r.get(0)).optional()?.flatten())
 }
 
 // ------------------------------------------------------------ play sessions (review 2H10, 2H11)
@@ -1175,9 +1126,7 @@ pub fn end_play(db: &Db, token: &str, percent: Option<f64>) -> Result<PlayEnd> {
     db.immediate(|| {
         let row: Option<(i64, Option<i64>, String, i64, String)> = db
             .conn
-            .query_row("SELECT file_id, work_id, path, size, mtime FROM play_sessions WHERE token = ?1", [token], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })
+            .query_row("SELECT file_id, work_id, path, size, mtime FROM play_sessions WHERE token = ?1", [token], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
             .optional()?;
         let discard = |why: &str| Ok(PlayEnd::Discarded { reason: format!("{why}，這次播放不記錄") });
         let Some((file_id, work_id, path, size, mtime)) = row else {

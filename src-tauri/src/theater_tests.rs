@@ -167,7 +167,9 @@ impl Site {
                     let who = self.member_of(r).and_then(|v| v["memberId"].as_str().map(String::from)).unwrap_or_default();
                     envelope(json!({"items": [{"airsAt": "2026-12-12T12:00:00Z", "isAnime": true, "source": "tmdb", "showTitle": who}], "updatedAt": "2026-12-12T00:00:00Z"}))
                 }
-                (Method::Get, "/picks?kind=anime") => envelope(json!({"kind": "anime", "today": "2026-12-12", "quota": 5, "remainingToday": 4, "bonus": 13, "discordLinked": true, "todayPicks": [], "recent": []})),
+                (Method::Get, "/picks?kind=anime") => {
+                    envelope(json!({"kind": "anime", "today": "2026-12-12", "quota": 5, "remainingToday": 4, "bonus": 13, "discordLinked": true, "todayPicks": [], "recent": []}))
+                }
                 _ => json_response(404, json!({"code": 404, "msg": "Not Found", "success": false, "data": null})),
             };
         }
@@ -175,7 +177,10 @@ impl Site {
             // the danmaku proxy: a match when asked to (review 2 H2), else nothing there
             if *self.danmaku_matches.lock().unwrap() {
                 if r.url.ends_with("/api/danmaku/match") {
-                    return json_response(200, json!({"provider": "dandanplay", "isMatched": true, "matches": [{"episodeId": "123450003", "animeTitle": "某劇", "episodeTitle": "第 3 集", "shift": 0}]}));
+                    return json_response(
+                        200,
+                        json!({"provider": "dandanplay", "isMatched": true, "matches": [{"episodeId": "123450003", "animeTitle": "某劇", "episodeTitle": "第 3 集", "shift": 0}]}),
+                    );
                 }
                 if r.url.contains("/api/danmaku/comment/") {
                     return json_response(200, json!({"comments": [{"id": "1", "time": 1.0, "mode": "scroll", "color": 16777215, "text": "好"}]}));
@@ -185,7 +190,11 @@ impl Site {
         };
         let pop = |q: &Mutex<Vec<Response>>| {
             let mut q = q.lock().unwrap();
-            if q.is_empty() { None } else { Some(q.remove(0)) }
+            if q.is_empty() {
+                None
+            } else {
+                Some(q.remove(0))
+            }
         };
         match (r.method, path) {
             (Method::Get, "/status") => json_response(200, json!({"memberId": member_id, "gate": "ready", "jellyfin": "ok"})),
@@ -230,7 +239,8 @@ impl Site {
                     }
                     None => PLAN.to_string(),
                 };
-                pop(&self.plans_next).unwrap_or_else(|| json_response(200, plan_json(&self.link_expires_at.lock().unwrap(), &member_id, &grant_at(*self.grant_in.lock().unwrap()), &plan_id)))
+                pop(&self.plans_next)
+                    .unwrap_or_else(|| json_response(200, plan_json(&self.link_expires_at.lock().unwrap(), &member_id, &grant_at(*self.grant_in.lock().unwrap()), &plan_id)))
             }
             (_, p) if p.ends_with("/renew") => {
                 let delay = *self.renew_delay.lock().unwrap();
@@ -504,7 +514,12 @@ fn d4_a_play_goes_through_the_proxy_and_its_end_is_sent_and_never_journaled() {
 #[test]
 fn d4_renew_repeats_a_report_not_taken_and_counts_only_what_was_played() {
     let w = member_world();
-    w.st.theater.set_timing(Timing { renew: Some(Duration::from_millis(1500)), retry: Duration::from_millis(200), resume: Duration::from_secs(60), grant: Duration::from_secs(60) });
+    w.st.theater.set_timing(Timing {
+        renew: Some(Duration::from_millis(1500)),
+        retry: Duration::from_millis(200),
+        resume: Duration::from_secs(60),
+        grant: Duration::from_secs(60),
+    });
     w.site.renew_next.lock().unwrap().push(json_response(503, json!({"error": "busy"})));
     play_shown(&w.st, &args(&w.st, false)).unwrap();
     assert!(theater_requests(&w, "/plans")[0].body.as_ref().unwrap().get("ack").is_none(), "no ack unless confirmed");
@@ -518,7 +533,7 @@ fn d4_renew_repeats_a_report_not_taken_and_counts_only_what_was_played() {
     pos(101.0);
     mpv.say(r#"{"event":"property-change","name":"pause","data":false}"#);
     pos(101.5); // 1.5
-    // a seek as mpv reports it: the target, then where it landed
+                // a seek as mpv reports it: the target, then where it landed
     mpv.say(r#"{"event":"seek"}"#);
     pos(699.5); // a jump: nothing
     mpv.say(r#"{"event":"playback-restart"}"#);
@@ -547,7 +562,12 @@ fn d4_a_refused_renewal_stops_the_play_with_why() {
         (json_response(403, json!({"error": "linkTrakt"})), "要先在網站連 Trakt 才能在 app 看"),
     ] {
         let w = member_world();
-        w.st.theater.set_timing(Timing { renew: Some(Duration::from_millis(200)), retry: Duration::from_millis(100), resume: Duration::from_secs(60), grant: Duration::from_secs(60) });
+        w.st.theater.set_timing(Timing {
+            renew: Some(Duration::from_millis(200)),
+            retry: Duration::from_millis(100),
+            resume: Duration::from_secs(60),
+            grant: Duration::from_secs(60),
+        });
         w.site.renew_next.lock().unwrap().push(answer);
         play_shown(&w.st, &args(&w.st, true)).unwrap();
         let mpv = mpv_now(&w.st);
@@ -626,7 +646,11 @@ fn d4_no_play_starts_while_trakt_is_written_to() {
 #[test]
 fn d4_a_purchase_to_confirm_starts_nothing() {
     let w = member_world();
-    w.site.plans_next.lock().unwrap().push(json_response(409, json!({"error": "confirmRequired", "holderId": "h-2", "unlockedAt": "2026-12-02T00:00:00Z", "purchaseNo": 1, "class": "charge"})));
+    w.site
+        .plans_next
+        .lock()
+        .unwrap()
+        .push(json_response(409, json!({"error": "confirmRequired", "holderId": "h-2", "unlockedAt": "2026-12-02T00:00:00Z", "purchaseNo": 1, "class": "charge"})));
     let e = play_shown(&w.st, &args(&w.st, true)).unwrap_err();
     match theater_error_of(&e) {
         Some(TheaterError::ConfirmRequired(c)) => assert_eq!((c.holder_id.as_str(), c.purchase_no, c.class.as_str()), ("h-2", 1, "charge")),
@@ -925,7 +949,12 @@ fn d6_the_mapping_is_the_members_own_and_needs_member_mode() {
 #[test]
 fn d4_the_apps_folder_never_holds_the_link_the_cookie_the_token_or_the_key() {
     let w = member_world();
-    w.st.theater.set_timing(Timing { renew: Some(Duration::from_millis(200)), retry: Duration::from_millis(100), resume: Duration::from_millis(100), grant: Duration::from_secs(60) });
+    w.st.theater.set_timing(Timing {
+        renew: Some(Duration::from_millis(200)),
+        retry: Duration::from_millis(100),
+        resume: Duration::from_millis(100),
+        grant: Duration::from_secs(60),
+    });
     play_shown(&w.st, &args(&w.st, true)).unwrap();
     let mpv = mpv_now(&w.st);
     mpv.say(r#"{"event":"property-change","name":"duration","data":1400.0}"#);
@@ -946,7 +975,11 @@ fn d4_the_apps_folder_never_holds_the_link_the_cookie_the_token_or_the_key() {
     fn walk(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for e in std::fs::read_dir(d).unwrap_or_else(|e| panic!("{}: {e}", d.display())) {
             let p = e.unwrap_or_else(|e| panic!("{}: {e}", d.display())).path();
-            if p.is_dir() { walk(&p, out) } else { out.push(p) }
+            if p.is_dir() {
+                walk(&p, out)
+            } else {
+                out.push(p)
+            }
         }
     }
     walk(w._tmp.path(), &mut files);
@@ -1236,7 +1269,12 @@ fn pending(st: &AppState) -> usize {
 fn h3_a_last_position_refused_during_a_trakt_write_is_written_after_it() {
     for exit in [false, true] {
         let w = member_world();
-        w.st.theater.set_timing(Timing { renew: Some(Duration::from_secs(60)), retry: Duration::from_millis(200), resume: Duration::from_millis(100), grant: Duration::from_secs(60) });
+        w.st.theater.set_timing(Timing {
+            renew: Some(Duration::from_secs(60)),
+            retry: Duration::from_millis(200),
+            resume: Duration::from_millis(100),
+            grant: Duration::from_secs(60),
+        });
         play_shown(&w.st, &args(&w.st, true)).unwrap();
         let mpv = mpv_now(&w.st);
         mpv.say(r#"{"event":"property-change","name":"duration","data":1400.0}"#);
@@ -1315,8 +1353,10 @@ fn m2_a_lost_plans_answer_is_asked_again_with_the_same_operation_id() {
     assert!(theater_error_of(&e).is_some_and(|t| t.is_transient()), "{e:#}");
     let first = request_ids(&w)[0].clone();
     assert_eq!(theater::pending_request_id(&db).as_deref(), Some(first.as_str()), "kept on disk");
-    let kept = theater::pending_plans_raw(&db).join("
-");
+    let kept = theater::pending_plans_raw(&db).join(
+        "
+",
+    );
     assert!(!kept.is_empty());
     for secret in [TOKEN, KEY, "SECRET", "yo_media", "http"] {
         assert!(!kept.contains(secret), "{kept}");
@@ -1340,7 +1380,11 @@ fn m2_a_lost_plans_answer_is_asked_again_with_the_same_operation_id() {
     let mut other = args(&w.st, true);
     other.ack = Some(ack_of("h-2", "2026-12-05T00:00:00Z", 1));
     other.holding = other.ack.as_ref().map(held);
-    w.site.plans_next.lock().unwrap().push(json_response(409, json!({"error": "confirmRequired", "holderId": "h-3", "unlockedAt": "2026-12-06T00:00:00Z", "purchaseNo": 1, "class": "charge"})));
+    w.site
+        .plans_next
+        .lock()
+        .unwrap()
+        .push(json_response(409, json!({"error": "confirmRequired", "holderId": "h-3", "unlockedAt": "2026-12-06T00:00:00Z", "purchaseNo": 1, "class": "charge"})));
     play_shown(&w.st, &other).unwrap_err();
     let ids = request_ids(&w);
     assert_ne!(ids[4], lost, "another purchase, another operation");
@@ -2286,7 +2330,15 @@ fn n52_operations_kept_by_0_1_1_go_at_the_next_start_and_nothing_else_does() {
         x["purchaseNo"] = Value::Null;
         x["ack"] = Value::Null;
     });
-    for (k, val) in [(&old_key, &old_value), (&old_key2, &old_value2), (&old_key3, &old_value3), (&bad_key, &bad_value), (&bad_key2, &bad_value2), (&junk_key, &"not json".to_string()), (&empty_key, &empty_value)] {
+    for (k, val) in [
+        (&old_key, &old_value),
+        (&old_key2, &old_value2),
+        (&old_key3, &old_value3),
+        (&bad_key, &bad_value),
+        (&bad_key2, &bad_value2),
+        (&junk_key, &"not json".to_string()),
+        (&empty_key, &empty_value),
+    ] {
         db.set_setting(k, val).unwrap();
     }
     // settings that are not the app's kept operations
@@ -2474,50 +2526,120 @@ fn fix1_l1_a_direct_press_plays_only_what_the_page_could() {
     type Case = (&'static str, Value, bool, Box<dyn Fn(&mut PlayArgs)>);
     let refused: Vec<Case> = vec![
         ("a charge with no number (a site before #52), no reminder", site_item(lock_of("charge", None), Value::Null), true, Box::new(|_| {})),
-        ("a charge with no number, its old reminder sent back", site_item(lock_of("charge", None), json!({"holderId": "h-1", "unlockedAt": T1, "class": "charge"})), true, Box::new(|a| {
-            a.ack = None;
-        })),
-        ("a bad reminder (number 1.5), no ack", site_item(lock_of("charge", Some(1)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 1.5, "class": "charge"})), true, Box::new(|_| {})),
-        ("a bad reminder (number 1.5), an ack of number 1", site_item(lock_of("charge", Some(1)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 1.5, "class": "charge"})), true, Box::new(|a| {
-            a.ack = Some(ack_of("h-1", T1, 1));
-        })),
-        ("a reminder on a settled lock", site_item(lock_of("settled", Some(1)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 1, "class": "charge"})), true, Box::new(|_| {})),
-        ("a reminder of class settled", site_item(lock_of("charge", Some(1)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 1, "class": "settled"})), true, Box::new(|a| {
-            a.ack = Some(ack_of("h-1", T1, 1));
-        })),
-        ("a reminder of class ' charge'", site_item(lock_of("charge", Some(1)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 1, "class": " charge"})), true, Box::new(|a| {
-            a.ack = Some(ack_of("h-1", T1, 1));
-        })),
+        (
+            "a charge with no number, its old reminder sent back",
+            site_item(lock_of("charge", None), json!({"holderId": "h-1", "unlockedAt": T1, "class": "charge"})),
+            true,
+            Box::new(|a| {
+                a.ack = None;
+            }),
+        ),
+        (
+            "a bad reminder (number 1.5), no ack",
+            site_item(lock_of("charge", Some(1)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 1.5, "class": "charge"})),
+            true,
+            Box::new(|_| {}),
+        ),
+        (
+            "a bad reminder (number 1.5), an ack of number 1",
+            site_item(lock_of("charge", Some(1)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 1.5, "class": "charge"})),
+            true,
+            Box::new(|a| {
+                a.ack = Some(ack_of("h-1", T1, 1));
+            }),
+        ),
+        (
+            "a reminder on a settled lock",
+            site_item(lock_of("settled", Some(1)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 1, "class": "charge"})),
+            true,
+            Box::new(|_| {}),
+        ),
+        (
+            "a reminder of class settled",
+            site_item(lock_of("charge", Some(1)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 1, "class": "settled"})),
+            true,
+            Box::new(|a| {
+                a.ack = Some(ack_of("h-1", T1, 1));
+            }),
+        ),
+        (
+            "a reminder of class ' charge'",
+            site_item(lock_of("charge", Some(1)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 1, "class": " charge"})),
+            true,
+            Box::new(|a| {
+                a.ack = Some(ack_of("h-1", T1, 1));
+            }),
+        ),
         ("a class this app does not know", site_item(lock_of("brandNew", Some(1)), Value::Null), false, Box::new(|_| {})),
         // review of 9ef1222d, level 2 #1: the reading has a reminder, the press confirmed nothing
-        ("a reminder read, no ack", site_item(lock_of("charge", Some(2)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 2, "class": "charge"})), false, Box::new(|a| {
-            a.ack = None;
-        })),
+        (
+            "a reminder read, no ack",
+            site_item(lock_of("charge", Some(2)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 2, "class": "charge"})),
+            false,
+            Box::new(|a| {
+                a.ack = None;
+            }),
+        ),
         // review of 9ef1222d, item 7: what the page's blockState does not play
-        ("locked", site_item(json!({"locked": true, "class": "none", "status": "none", "price": 50, "refund": null, "holderId": null, "unlockedAt": null}), Value::Null), false, Box::new(|_| {})),
+        (
+            "locked",
+            site_item(json!({"locked": true, "class": "none", "status": "none", "price": 50, "refund": null, "holderId": null, "unlockedAt": null}), Value::Null),
+            false,
+            Box::new(|_| {}),
+        ),
         ("moved", site_item(lock_of("moved", Some(1)), Value::Null), false, Box::new(|_| {})),
         ("legacyActive", site_item(lock_of("legacyActive", Some(1)), Value::Null), false, Box::new(|_| {})),
-        ("no source", {
-            let mut v = site_item(lock_of("settled", Some(1)), Value::Null);
-            v["sources"] = json!([]);
-            v
-        }, false, Box::new(|_| {})),
-        ("another purchase than the one read (number 2 for 1)", site_item(lock_of("charge", Some(1)), Value::Null), false, Box::new(|a| {
-            a.holding = Some(holding_of("h-1", T1, Some(2)));
-        })),
-        ("no number where the reading had one", site_item(lock_of("charge", Some(1)), Value::Null), false, Box::new(|a| {
-            a.holding = Some(holding_of("h-1", T1, None));
-        })),
-        ("an ack the reading did not ask for", site_item(lock_of("charge", Some(1)), Value::Null), false, Box::new(|a| {
-            a.ack = Some(ack_of("h-1", T1, 1));
-        })),
-        ("an ack of another number than the reminder", site_item(lock_of("charge", Some(2)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 2, "class": "charge"})), false, Box::new(|a| {
-            a.holding = Some(holding_of("h-1", T1, Some(1)));
-            a.ack = Some(ack_of("h-1", T1, 1));
-        })),
-        ("a source the item does not list", site_item(lock_of("settled", None), Value::Null), false, Box::new(|a| {
-            a.media_source_id = "abababababababababababababababab".into();
-        })),
+        (
+            "no source",
+            {
+                let mut v = site_item(lock_of("settled", Some(1)), Value::Null);
+                v["sources"] = json!([]);
+                v
+            },
+            false,
+            Box::new(|_| {}),
+        ),
+        (
+            "another purchase than the one read (number 2 for 1)",
+            site_item(lock_of("charge", Some(1)), Value::Null),
+            false,
+            Box::new(|a| {
+                a.holding = Some(holding_of("h-1", T1, Some(2)));
+            }),
+        ),
+        (
+            "no number where the reading had one",
+            site_item(lock_of("charge", Some(1)), Value::Null),
+            false,
+            Box::new(|a| {
+                a.holding = Some(holding_of("h-1", T1, None));
+            }),
+        ),
+        (
+            "an ack the reading did not ask for",
+            site_item(lock_of("charge", Some(1)), Value::Null),
+            false,
+            Box::new(|a| {
+                a.ack = Some(ack_of("h-1", T1, 1));
+            }),
+        ),
+        (
+            "an ack of another number than the reminder",
+            site_item(lock_of("charge", Some(2)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 2, "class": "charge"})),
+            false,
+            Box::new(|a| {
+                a.holding = Some(holding_of("h-1", T1, Some(1)));
+                a.ack = Some(ack_of("h-1", T1, 1));
+            }),
+        ),
+        (
+            "a source the item does not list",
+            site_item(lock_of("settled", None), Value::Null),
+            false,
+            Box::new(|a| {
+                a.media_source_id = "abababababababababababababababab".into();
+            }),
+        ),
     ];
     for (what, v, blocked, change) in refused {
         let item = read_item(&w, v);
@@ -2539,9 +2661,17 @@ fn fix1_l1_a_direct_press_plays_only_what_the_page_could() {
     // what plays: settled and special of a site before #52, a registered charge with its number, a confirmed reminder
     let plays: Vec<(&str, Value, Option<Value>)> = vec![
         ("settled, no number (a site before #52)", site_item(lock_of("settled", None), Value::Null), None),
-        ("special, nothing held", site_item(json!({"locked": false, "class": "special", "status": "none", "price": null, "refund": null, "holderId": null, "unlockedAt": null}), Value::Null), None),
+        (
+            "special, nothing held",
+            site_item(json!({"locked": false, "class": "special", "status": "none", "price": null, "refund": null, "holderId": null, "unlockedAt": null}), Value::Null),
+            None,
+        ),
         ("a registered charge, number 1", site_item(lock_of("charge", Some(1)), Value::Null), None),
-        ("a charge, its reminder confirmed", site_item(lock_of("charge", Some(2)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 2, "class": "charge"})), Some(json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 2}))),
+        (
+            "a charge, its reminder confirmed",
+            site_item(lock_of("charge", Some(2)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 2, "class": "charge"})),
+            Some(json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 2})),
+        ),
     ];
     for (i, (what, v, ack)) in plays.into_iter().enumerate() {
         let item = read_item(&w, v);

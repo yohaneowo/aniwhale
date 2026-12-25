@@ -161,7 +161,7 @@ pub fn locate_episode(seasons: &[Season], target: NaiveDate) -> Option<(u32, u32
         for ep in &s.episodes {
             let Some(d) = ep.first_aired.as_deref().and_then(aired_date) else { continue };
             let key = ((d - target).num_days().abs(), s.number == 0, s.number, ep.number);
-            if best.map_or(true, |b| key < b) {
+            if best.is_none_or(|b| key < b) {
                 best = Some(key);
             }
         }
@@ -179,7 +179,7 @@ pub fn season_span(s: &Season) -> Option<(NaiveDate, NaiveDate)> {
 pub fn locate_season(seasons: &[Season], target: NaiveDate, eps: Option<u32>, slack: u32) -> Option<(u32, i64)> {
     let mut best: Option<(u32, i64)> = None;
     for (n, delta) in seasons_fitting(seasons, target, eps, slack) {
-        if best.map_or(true, |b| delta < b.1) {
+        if best.is_none_or(|b| delta < b.1) {
             best = Some((n, delta));
         }
     }
@@ -276,23 +276,11 @@ enum Sure {
 
 /// bangumi2trakt `_check`: Ok(None) = implausible candidate. The bool is
 /// "confident"; a work with several fitting seasons is not.
-pub fn check<C: Catalog + ?Sized>(
-    catalog: &C,
-    c: &Candidate,
-    sdate: Option<NaiveDate>,
-    eps: Option<u32>,
-    tv: bool,
-) -> Result<Option<(Placement, bool, String)>> {
+pub fn check<C: Catalog + ?Sized>(catalog: &C, c: &Candidate, sdate: Option<NaiveDate>, eps: Option<u32>, tv: bool) -> Result<Option<(Placement, bool, String)>> {
     Ok(check_one(catalog, c, sdate, eps, tv)?.map(|(p, sure, why)| (p, sure == Sure::Yes, why)))
 }
 
-fn check_one<C: Catalog + ?Sized>(
-    catalog: &C,
-    c: &Candidate,
-    sdate: Option<NaiveDate>,
-    eps: Option<u32>,
-    tv: bool,
-) -> Result<Option<(Placement, Sure, String)>> {
+fn check_one<C: Catalog + ?Sized>(catalog: &C, c: &Candidate, sdate: Option<NaiveDate>, eps: Option<u32>, tv: bool) -> Result<Option<(Placement, Sure, String)>> {
     let mut p = Placement::from_candidate(c);
     if c.kind == Kind::Movie {
         let (Some(d), Some(y)) = (sdate, c.year) else {
@@ -369,15 +357,27 @@ fn check_one<C: Catalog + ?Sized>(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum DateVerdict {
-    Auto { placement: Placement, reason: String },
-    Uncertain { placement: Placement, reason: String },
+    Auto {
+        placement: Placement,
+        reason: String,
+    },
+    Uncertain {
+        placement: Placement,
+        reason: String,
+    },
     /// more than one work or season passes the date check: only a person
     /// picks, a table cannot (2H7)
-    Ambiguous { placement: Placement, reason: String },
+    Ambiguous {
+        placement: Placement,
+        reason: String,
+    },
     /// the search found exactly one movie of the release year: that is
     /// evidence, but only a year — a table may confirm this movie, never
     /// replace it with another one (review 3H5)
-    MovieYear { placement: Placement, reason: String },
+    MovieYear {
+        placement: Placement,
+        reason: String,
+    },
     NotFound,
 }
 
@@ -467,7 +467,7 @@ pub fn date_match<C: Catalog + ?Sized>(catalog: &C, s: &Subject, log: &mut Match
             continue;
         };
         log.checked.push((c.clone(), reason.clone()));
-        if sure != Sure::No && want.map_or(true, |w| w == c.kind) {
+        if sure != Sure::No && want.is_none_or(|w| w == c.kind) {
             let same = |q: &Placement| q.kind == p.kind && q.id == p.id && q.season == p.season && q.episode_start == p.episode_start;
             if !confident_hits.iter().any(|(q, _)| same(q)) {
                 confident_hits.push((p.clone(), reason.clone()));
@@ -511,7 +511,9 @@ fn verdict_of(mut confident_hits: Vec<(Placement, String)>, several: bool, fallb
         n => {
             let list: Vec<String> = confident_hits
                 .iter()
-                .map(|(p, _)| format!("{} {}{}", p.kind.as_str(), if p.title.is_empty() { p.id.to_string() } else { p.title.clone() }, p.season.map(|s| format!(" S{s}")).unwrap_or_default()))
+                .map(|(p, _)| {
+                    format!("{} {}{}", p.kind.as_str(), if p.title.is_empty() { p.id.to_string() } else { p.title.clone() }, p.season.map(|s| format!(" S{s}")).unwrap_or_default())
+                })
                 .collect();
             let (placement, _) = confident_hits.remove(0);
             DateVerdict::Ambiguous { placement, reason: format!("有 {n} 個候選都符合播出日期（{}），要你選", list.join("、")) }
@@ -567,12 +569,7 @@ pub enum TableInput {
 
 /// The approved pipeline. `table_checked` is the date check run on the table's
 /// candidate (only needed when the date matcher alone was not sure).
-pub fn resolve(
-    platform: &str,
-    date: &DateVerdict,
-    table: Option<&TableHint>,
-    table_checked: Option<&(Placement, bool, String)>,
-) -> Resolution {
+pub fn resolve(platform: &str, date: &DateVerdict, table: Option<&TableHint>, table_checked: Option<&(Placement, bool, String)>) -> Resolution {
     let t = match table {
         Some(t) => TableInput::Hint(t.clone()),
         None => TableInput::None,
@@ -618,13 +615,7 @@ pub fn resolve_table(platform: &str, date: &DateVerdict, table: &TableInput, tab
                 let same_work = t.kind == placement.kind && t.id == placement.id;
                 let same_season = t.season.is_none() || placement.kind == Kind::Movie || t.season == placement.season;
                 if !(same_work && same_season) {
-                    reasons.push(format!(
-                        "{} 對照表給的是 {} {}{}，和日期配對不一致",
-                        t.source,
-                        t.kind.as_str(),
-                        t.id,
-                        t.season.map(|s| format!(" S{s}")).unwrap_or_default()
-                    ));
+                    reasons.push(format!("{} 對照表給的是 {} {}{}，和日期配對不一致", t.source, t.kind.as_str(), t.id, t.season.map(|s| format!(" S{s}")).unwrap_or_default()));
                     return Resolution { status: MapStatus::Uncertain, placement: Some(placement.clone()), source: "date".into(), reasons };
                 }
                 reasons.push(format!("{} 對照表一致", t.source));
@@ -652,12 +643,12 @@ pub fn resolve_table(platform: &str, date: &DateVerdict, table: &TableInput, tab
                 }
             };
             if let (Some(t), Some((p, true, why))) = (table, table_checked) {
-                let kind_ok = want.map_or(true, |k| k == p.kind);
+                let kind_ok = want.is_none_or(|k| k == p.kind);
                 if !kind_ok {
                     reasons.push(format!("{} 對照表的候選是 {}，但 Bangumi 標的是 {platform}，類型不符", t.source, p.kind.as_str()));
                 }
                 // the table may confirm the one movie the search found, not swap it (3H5)
-                let same_movie = year_movie.map_or(true, |a| a.kind == p.kind && a.id == p.id);
+                let same_movie = year_movie.is_none_or(|a| a.kind == p.kind && a.id == p.id);
                 if let (Some(a), false) = (year_movie, same_movie) {
                     reasons.push(format!(
                         "搜尋只找到一部同年電影 {}（{}），{} 對照表卻指向另一部 {}（{}），要你選",
@@ -697,10 +688,7 @@ mod tests {
 
     fn weekly(season: u32, first: &str, count: u32) -> Season {
         let d0 = NaiveDate::parse_from_str(first, "%Y-%m-%d").unwrap();
-        Season {
-            number: season,
-            episodes: (0..count).map(|i| ep(i + 1, &(d0 + chrono::Duration::days(7 * i as i64)).to_string())).collect(),
-        }
+        Season { number: season, episodes: (0..count).map(|i| ep(i + 1, &(d0 + chrono::Duration::days(7 * i as i64)).to_string())).collect() }
     }
 
     struct Fake {
@@ -745,11 +733,7 @@ mod tests {
     fn strike_the_blood() -> (Subject, Fake) {
         // the read test's case: the Japanese name answers 500, the Chinese one works
         let s = Subject {
-            name: "ストライク・ザ・ブラッド II".into(),
-            name_cn: "噬血狂袭 II".into(),
-            date: Some("2026-07-08".into()),
-            platform: "TV".into(),
-            eps: Some(12),
+            name: "ストライク・ザ・ブラッド II".into(), name_cn: "噬血狂袭 II".into(), date: Some("2026-07-08".into()), platform: "TV".into(), eps: Some(12)
         };
         let fake = Fake {
             search: HashMap::from([("噬血狂袭 II".to_string(), vec![show(3, "Strike the Blood", 2026)])]),

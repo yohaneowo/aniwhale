@@ -267,7 +267,10 @@ pub enum Request {
     Next,
     PlayEpisode(u32),
     DanmakuToggle,
-    DanmakuStyle { key: String, value: String },
+    DanmakuStyle {
+        key: String,
+        value: String,
+    },
     Upscale(String),
     Mini,
     /// a request of a known kind whose argument is wrong: answered on the
@@ -519,7 +522,12 @@ impl Bar {
                 let _ = h.join();
             }
         } else {
-            eprintln!("控制列的工作執行緒在播放 {} 結束後 {:?} 內還沒退出（手上的請求還在跑；做完就會退出。這個 app 現在有 {} 條）", self.inner.id, wait, self.inner.st.bar_workers.live());
+            eprintln!(
+                "控制列的工作執行緒在播放 {} 結束後 {:?} 內還沒退出（手上的請求還在跑；做完就會退出。這個 app 現在有 {} 條）",
+                self.inner.id,
+                wait,
+                self.inner.st.bar_workers.live()
+            );
         }
         gone
     }
@@ -626,7 +634,12 @@ pub fn play_episode(st: &AppState, id: u64, ep: u32) -> Result<()> {
         media_cmds::play_local(st, &db, f.id)?;
     } else {
         let items: Vec<media::BtItem> = media::bt_items_of_work(&db, work_id)?.into_iter().filter(|i| i.episode == Some(ep)).collect();
-        let item = items.iter().find(|i| finished_file(&st.cache_root, i).is_some()).or_else(|| items.iter().rev().find(|i| i.info_hash.is_some())).or(items.first()).with_context(|| format!("第 {ep} 集沒有來源"))?;
+        let item = items
+            .iter()
+            .find(|i| finished_file(&st.cache_root, i).is_some())
+            .or_else(|| items.iter().rev().find(|i| i.info_hash.is_some()))
+            .or(items.first())
+            .with_context(|| format!("第 {ep} 集沒有來源"))?;
         media_cmds::play_cache_item(st, &db, item.id)?;
     }
     // the page follows what plays now
@@ -648,7 +661,16 @@ mod tests {
         assert_eq!(player::OSC_SCRIPT, "aniwhale");
         // the shaders the script applies are all shipped, and all required
         let lua = std::fs::read_to_string(dir.join("scripts/aniwhale.lua")).unwrap();
-        for name in ["Anime4K_Clamp_Highlights", "Anime4K_Restore_CNN_M", "Anime4K_Restore_CNN_VL", "Anime4K_Upscale_CNN_x2_M", "Anime4K_Upscale_CNN_x2_VL", "Anime4K_Upscale_CNN_x2_S", "Anime4K_AutoDownscalePre_x2", "Anime4K_AutoDownscalePre_x4"] {
+        for name in [
+            "Anime4K_Clamp_Highlights",
+            "Anime4K_Restore_CNN_M",
+            "Anime4K_Restore_CNN_VL",
+            "Anime4K_Upscale_CNN_x2_M",
+            "Anime4K_Upscale_CNN_x2_VL",
+            "Anime4K_Upscale_CNN_x2_S",
+            "Anime4K_AutoDownscalePre_x2",
+            "Anime4K_AutoDownscalePre_x4",
+        ] {
             assert!(lua.contains(name), "{name} in the script");
             assert!(dir.join("shaders/anime4k").join(format!("{name}.glsl")).is_file(), "{name} shipped");
             assert!(REQUIRED.contains(&format!("shaders/anime4k/{name}.glsl").as_str()), "{name} required");
@@ -656,7 +678,15 @@ mod tests {
         assert!(missing_in(&dir).is_empty());
         // the keys the owner asked for
         let input = std::fs::read_to_string(dir.join("input.conf")).unwrap();
-        for line in ["SPACE          cycle pause", "LEFT           seek -5", "RIGHT          seek 5", "UP             add volume 5", "DOWN           add volume -5", "f              cycle fullscreen", "d              script-message aniwhale-danmaku-toggle"] {
+        for line in [
+            "SPACE          cycle pause",
+            "LEFT           seek -5",
+            "RIGHT          seek 5",
+            "UP             add volume 5",
+            "DOWN           add volume -5",
+            "f              cycle fullscreen",
+            "d              script-message aniwhale-danmaku-toggle",
+        ] {
             assert!(input.contains(line), "{line}");
         }
         let conf = std::fs::read_to_string(dir.join("mpv.conf")).unwrap();

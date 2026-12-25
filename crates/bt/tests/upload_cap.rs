@@ -16,9 +16,9 @@ mod common;
 use anime_bt::{paced_rate, Engine, APP_UPLOAD_LIMIT, PACE_BURST};
 use common::*;
 use librqbit::upload_pace::{write_all_paced, PaceClock, Paced, UploadPace, MAX_QUEUED_PER_PEER, MAX_QUEUED_PER_SESSION};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -259,7 +259,12 @@ fn r3_03_with_a_controlled_clock_paused_writers_never_exceed_the_cap() {
     let total: u64 = took.iter().map(|(_, b)| b).sum();
     let (at, worst) = worst_window(&took, 1.0);
     let bound = PACE_BURST as u64 + paced_rate(APP_UPLOAD_LIMIT) as u64;
-    println!("{{\"writers\":8,\"clock_s\":{:.1},\"writes\":{},\"worst_second\":{worst},\"at_s\":{at:.2},\"bound\":{bound},\"cap\":{CAP},\"avg_Bps\":{:.0}}}", clock.secs(), took.len(), total as f64 / clock.secs());
+    println!(
+        "{{\"writers\":8,\"clock_s\":{:.1},\"writes\":{},\"worst_second\":{worst},\"at_s\":{at:.2},\"bound\":{bound},\"cap\":{CAP},\"avg_Bps\":{:.0}}}",
+        clock.secs(),
+        took.len(),
+        total as f64 / clock.secs()
+    );
     assert!(worst <= bound, "the second from {at:.2} s: {worst} B > {bound} B");
     assert!(worst <= CAP);
     assert_eq!(pace.sent() as u64, total, "the pace counted exactly what the sockets took");

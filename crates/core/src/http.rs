@@ -38,18 +38,9 @@ pub fn is_secret_header(name: &str) -> bool {
 
 impl fmt::Debug for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let headers: Vec<(String, String)> = self
-            .headers
-            .iter()
-            .map(|(k, v)| (k.clone(), if is_secret_header(k) { "***".into() } else { v.clone() }))
-            .collect();
+        let headers: Vec<(String, String)> = self.headers.iter().map(|(k, v)| (k.clone(), if is_secret_header(k) { "***".into() } else { v.clone() })).collect();
         let body = self.body.as_ref().map(|b| redact_json(b.clone()));
-        f.debug_struct("Request")
-            .field("method", &self.method)
-            .field("url", &site_only(&self.url))
-            .field("headers", &headers)
-            .field("body", &body)
-            .finish()
+        f.debug_struct("Request").field("method", &self.method).field("url", &site_only(&self.url)).field("headers", &headers).field("body", &body).finish()
     }
 }
 
@@ -116,11 +107,7 @@ pub struct UreqHttp {
 
 impl Default for UreqHttp {
     fn default() -> Self {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(15))
-            .timeout(Duration::from_secs(60))
-            .redirects(0)
-            .build();
+        let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout(Duration::from_secs(60)).redirects(0).build();
         UreqHttp { agent }
     }
 }
@@ -141,11 +128,7 @@ impl Http for UreqHttp {
             Err(e) => return Err(anyhow::anyhow!("{} {}: {}", req.method.as_str(), strip_query(&req.url), e)),
         };
         let status = resp.status();
-        let headers = resp
-            .headers_names()
-            .into_iter()
-            .filter_map(|n| resp.header(&n).map(|v| (n.clone(), v.to_string())))
-            .collect();
+        let headers = resp.headers_names().into_iter().filter_map(|n| resp.header(&n).map(|v| (n.clone(), v.to_string()))).collect();
         let body = resp.into_string()?;
         Ok(Response { status, headers, body })
     }

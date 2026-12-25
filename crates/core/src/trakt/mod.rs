@@ -107,12 +107,7 @@ impl Default for Pacer {
 
 impl Pacer {
     pub fn new(base_get: Duration, base_post: Duration) -> Self {
-        Pacer {
-            base_get,
-            base_post,
-            state: Mutex::new(PaceState { get_gap: base_get, ..PaceState::default() }),
-            sleep: Box::new(std::thread::sleep),
-        }
+        Pacer { base_get, base_post, state: Mutex::new(PaceState { get_gap: base_get, ..PaceState::default() }), sleep: Box::new(std::thread::sleep) }
     }
 
     /// No pacing at all (tests).
@@ -405,7 +400,10 @@ pub enum Pages {
     Complete(Vec<Value>),
     /// more pages than the cap: nothing kept; Trakt's page count and, if it
     /// said, its item count
-    TooMany { pages: u32, items: Option<u64> },
+    TooMany {
+        pages: u32,
+        items: Option<u64>,
+    },
 }
 
 /// Phase 1 read test L2: a 429 is waited out as Trakt asks, and the app's

@@ -197,7 +197,17 @@ pub fn upsert_bt_item(db: &Db, cache_root: &Path, n: &NewBtItem) -> Result<BtIte
                 db.conn.execute(
                     "INSERT INTO bt_items(work_id, episode, site, title, parsed_json, source_url, info_hash, dir, state, added_at, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'new', ?9, ?9)",
-                    params![n.work_id, n.episode, n.site, n.title, n.parsed.to_string(), n.source_url, n.info_hash.as_ref().map(|h| h.to_ascii_lowercase()), dir.to_string_lossy(), t],
+                    params![
+                        n.work_id,
+                        n.episode,
+                        n.site,
+                        n.title,
+                        n.parsed.to_string(),
+                        n.source_url,
+                        n.info_hash.as_ref().map(|h| h.to_ascii_lowercase()),
+                        dir.to_string_lossy(),
+                        t
+                    ],
                 )?;
                 db.conn.last_insert_rowid()
             }
@@ -277,10 +287,7 @@ pub fn set_bt_state(db: &Db, id: i64, state: BtState, error: Option<&str>) -> Re
 
 /// Download progress from the engine (best effort; skipped while sending).
 pub fn set_bt_progress(db: &Db, id: i64, have: u64, uploaded: u64) -> Result<()> {
-    db.conn.execute(
-        "UPDATE bt_items SET have_bytes = ?2, uploaded_bytes = MAX(uploaded_bytes, ?3) WHERE id = ?1",
-        params![id, have as i64, uploaded as i64],
-    )?;
+    db.conn.execute("UPDATE bt_items SET have_bytes = ?2, uploaded_bytes = MAX(uploaded_bytes, ?3) WHERE id = ?1", params![id, have as i64, uploaded as i64])?;
     Ok(())
 }
 
@@ -359,11 +366,7 @@ pub struct CacheDeletion {
 /// Something plays (or downloads) from this folder now: a live play session
 /// of any item in it.
 fn leased(db: &Db, dir: &str) -> Result<bool> {
-    Ok(db
-        .conn
-        .query_row("SELECT 1 FROM bt_plays p JOIN bt_items i ON i.id = p.item_id WHERE i.dir = ?1 LIMIT 1", [dir], |_| Ok(()))
-        .optional()?
-        .is_some())
+    Ok(db.conn.query_row("SELECT 1 FROM bt_plays p JOIN bt_items i ON i.id = p.item_id WHERE i.dir = ?1 LIMIT 1", [dir], |_| Ok(())).optional()?.is_some())
 }
 
 /// Forget a cached item. The files on disk belong to a torrent (its folder,
@@ -533,10 +536,8 @@ pub fn bt_end_play_with(db: &Db, token: &str, s: &crate::store::Sample) -> Resul
 /// session: a second end of the same session records nothing.
 pub fn bt_end_play(db: &Db, token: &str, percent: Option<f64>) -> Result<PlayEnd> {
     db.immediate(|| {
-        let row: Option<(i64, Option<i64>, Option<i64>)> = db
-            .conn
-            .query_row("SELECT item_id, work_id, episode FROM bt_plays WHERE token = ?1", [token], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .optional()?;
+        let row: Option<(i64, Option<i64>, Option<i64>)> =
+            db.conn.query_row("SELECT item_id, work_id, episode FROM bt_plays WHERE token = ?1", [token], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
         let discard = |why: &str| Ok(PlayEnd::Discarded { reason: format!("{why}，這次播放不記錄") });
         let Some((item_id, work_id, episode)) = row else { return discard("這次播放已經結束了") };
         db.conn.execute("DELETE FROM bt_plays WHERE token = ?1", [token])?;
@@ -570,10 +571,7 @@ pub fn bt_cancel_play(db: &Db, token: &str) -> Result<()> {
 /// and the size. Cached per path while size and modification time agree.
 pub fn cached_media_key(db: &Db, path: &str) -> Result<Option<String>> {
     let Some((size, mtime)) = fingerprint(path) else { return Ok(None) };
-    Ok(db
-        .conn
-        .query_row("SELECT media_key FROM media_keys WHERE path = ?1 AND size = ?2 AND mtime = ?3", params![path, size, mtime], |r| r.get(0))
-        .optional()?)
+    Ok(db.conn.query_row("SELECT media_key FROM media_keys WHERE path = ?1 AND size = ?2 AND mtime = ?3", params![path, size, mtime], |r| r.get(0)).optional()?)
 }
 
 pub fn save_media_key(db: &Db, path: &str, key: &str) -> Result<()> {
@@ -826,7 +824,8 @@ mod tests {
         let read = bt_item(&db, a.id).unwrap();
         // the row goes; another release takes its id
         db.conn.execute("DELETE FROM bt_items WHERE id = ?1", [a.id]).unwrap();
-        let b = upsert_bt_item(&db, root, &release(Some(w), 4, "magnet:?xt=urn:btih:1111111111111111111111111111111111111111", Some("1111111111111111111111111111111111111111"))).unwrap();
+        let b = upsert_bt_item(&db, root, &release(Some(w), 4, "magnet:?xt=urn:btih:1111111111111111111111111111111111111111", Some("1111111111111111111111111111111111111111")))
+            .unwrap();
         assert_eq!(b.id, a.id, "SQLite gave the id again");
         let e = bt_begin_play(&db, &read, PlaySource::Cache).unwrap_err();
         assert!(e.to_string().contains("被改了或刪了"), "{e:#}");

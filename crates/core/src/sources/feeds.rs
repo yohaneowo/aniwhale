@@ -107,7 +107,11 @@ fn random_look(s: &str) -> bool {
     }
     let piece = |p: &str| {
         let digits = p.chars().filter(char::is_ascii_digit).count();
-        if (digits > 0 && digits < p.len()) || digits >= 16 { (p.len(), digits) } else { (0, 0) }
+        if (digits > 0 && digits < p.len()) || digits >= 16 {
+            (p.len(), digits)
+        } else {
+            (0, 0)
+        }
     };
     if !s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.~=+/".contains(c)) {
         return false;
@@ -401,15 +405,16 @@ mod tests {
 
     #[test]
     fn addresses_a_feed_may_have() {
-        for ok in ["https://feed.example/rss?q={query}", "https://feed.example/s/{query}/rss", "http://127.0.0.1:8080/rss?q={query}", "http://192.168.1.5/rss?q={query}&k={apikey}"] {
+        for ok in ["https://feed.example/rss?q={query}", "https://feed.example/s/{query}/rss", "http://127.0.0.1:8080/rss?q={query}", "http://192.168.1.5/rss?q={query}&k={apikey}"]
+        {
             rss(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
         }
         for bad in [
-            "https://feed.example/rss",                    // nowhere to put the words
+            "https://feed.example/rss",                     // nowhere to put the words
             "https://feed.example/rss?q={query}&r={query}", // twice
-            "http://feed.example/rss?q={query}",           // plain http to the internet
-            "http://nas.local/rss?q={query}",              // a name could be anywhere
-            "https://{query}.example/rss",                 // the words would choose the host
+            "http://feed.example/rss?q={query}",            // plain http to the internet
+            "http://nas.local/rss?q={query}",               // a name could be anywhere
+            "https://{query}.example/rss",                  // the words would choose the host
             "https://{apikey}.example/rss?q={query}",
             "https://me:pw@feed.example/rss?q={query}",
             "https://feed.example/rss?q={query}#x",
@@ -551,7 +556,13 @@ mod tests {
         assert_eq!(feeds.fetch_url(&format!("https://feed.example/x?k={}", a.stand_in())), None, "nor to another feed's site");
         // no key in the link: any saved feed's own site, nothing else
         assert!(feeds.fetch_url("https://feed.example/1.torrent").is_some());
-        for no in ["http://feed.example/1.torrent", "https://other.example/1.torrent", "file:///C:/x.torrent", "https://feed.example.evil.example/1.torrent", "https://feed.example@evil.example/1.torrent"] {
+        for no in [
+            "http://feed.example/1.torrent",
+            "https://other.example/1.torrent",
+            "file:///C:/x.torrent",
+            "https://feed.example.evil.example/1.torrent",
+            "https://feed.example@evil.example/1.torrent",
+        ] {
             assert_eq!(feeds.fetch_url(no), None, "{no}");
         }
 

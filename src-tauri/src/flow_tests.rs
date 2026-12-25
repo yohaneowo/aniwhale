@@ -32,15 +32,7 @@ fn release_of(cache: &Path, bytes: &[u8], title: &str) -> rss::Release {
         t.info_hash.as_string()
     };
     media::save_torrent(cache, &hash, bytes).unwrap();
-    rss::Release {
-        site: "feed".into(),
-        title: title.into(),
-        torrent: format!("magnet:?xt=urn:btih:{hash}"),
-        info_hash: Some(hash),
-        size: None,
-        published: None,
-        page: None,
-    }
+    rss::Release { site: "feed".into(), title: title.into(), torrent: format!("magnet:?xt=urn:btih:{hash}"), info_hash: Some(hash), size: None, published: None, page: None }
 }
 
 /// H02 (fix 2): another connection holds SQLite's write lock while the
@@ -107,7 +99,20 @@ fn h07_closing_the_app_closes_a_cache_player_before_its_lease_goes() {
     let db = st.db().unwrap();
     let w = work(&db);
     let hash = "02767050e0be2fd4db9a2ad6c12416ac806ed6ed";
-    let it = media::upsert_bt_item(&db, &st.cache_root, &NewBtItem { work_id: Some(w), episode: Some(5), site: "feed".into(), title: "[G] テスト - 05".into(), parsed: serde_json::json!({}), source_url: format!("magnet:?xt=urn:btih:{hash}"), info_hash: Some(hash.into()) }).unwrap();
+    let it = media::upsert_bt_item(
+        &db,
+        &st.cache_root,
+        &NewBtItem {
+            work_id: Some(w),
+            episode: Some(5),
+            site: "feed".into(),
+            title: "[G] テスト - 05".into(),
+            parsed: serde_json::json!({}),
+            source_url: format!("magnet:?xt=urn:btih:{hash}"),
+            info_hash: Some(hash.into()),
+        },
+    )
+    .unwrap();
     let dir = PathBuf::from(&it.dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("ep05.mkv"), vec![1u8; 4096]).unwrap();
@@ -150,7 +155,20 @@ fn h11_a_failed_pick_rebinds_nothing() {
     let rel = release_of(&st.cache_root, &bytes, "[G] Show [01-12][1080p]");
     // episode 7, finished in the cache (as a play would have left it)
     let hash = rel.info_hash.clone().unwrap();
-    let it = media::upsert_bt_item(&db, &st.cache_root, &NewBtItem { work_id: Some(w), episode: Some(7), site: "feed".into(), title: rel.title.clone(), parsed: serde_json::json!({}), source_url: rel.torrent.clone(), info_hash: Some(hash.clone()) }).unwrap();
+    let it = media::upsert_bt_item(
+        &db,
+        &st.cache_root,
+        &NewBtItem {
+            work_id: Some(w),
+            episode: Some(7),
+            site: "feed".into(),
+            title: rel.title.clone(),
+            parsed: serde_json::json!({}),
+            source_url: rel.torrent.clone(),
+            info_hash: Some(hash.clone()),
+        },
+    )
+    .unwrap();
     let dir = PathBuf::from(&it.dir);
     let meta_file = {
         let e = st.bt.admit(|| Ok(true)).unwrap();

@@ -48,9 +48,7 @@ fn h3_1_a_reply_whose_hold_was_not_saved_is_still_held() {
     live_on(&w.db);
     w.fake.st.lock().unwrap().reads_lag = true;
     let p = prepare(&w.db, &w.trakt, work);
-    w.db.conn
-        .execute_batch("CREATE TEMP TRIGGER inject_hold_failure BEFORE INSERT ON main.holds BEGIN SELECT RAISE(FAIL, 'injected'); END;")
-        .unwrap();
+    w.db.conn.execute_batch("CREATE TEMP TRIGGER inject_hold_failure BEFORE INSERT ON main.holds BEGIN SELECT RAISE(FAIL, 'injected'); END;").unwrap();
     assert!(confirm_live(&w.db, &w.trakt, &p).is_err());
     assert_eq!(w.fake.plays(701, 1, 1).len(), 1, "Trakt stored the play");
     w.db.conn.execute_batch("DROP TRIGGER inject_hold_failure;").unwrap();
@@ -272,10 +270,7 @@ fn h3_4_a_work_with_two_fitting_seasons_keeps_another_work_from_auto() {
     let s = Subject { name: "X".into(), date: Some("2026-07-08".into()), platform: "TV".into(), eps: Some(12), ..Default::default() };
     let cat = Cat {
         search: HashMap::from([("X".into(), vec![show(61, "Two seasons"), show(62, "Other")])]),
-        seasons: HashMap::from([
-            (61, vec![season_of(1, weekly("2026-07-08", 12)), season_of(2, weekly("2026-07-08", 12))]),
-            (62, vec![season_of(1, weekly("2026-07-08", 12))]),
-        ]),
+        seasons: HashMap::from([(61, vec![season_of(1, weekly("2026-07-08", 12)), season_of(2, weekly("2026-07-08", 12))]), (62, vec![season_of(1, weekly("2026-07-08", 12))])]),
     };
     let date = mapping::date_match(&cat, &s, &mut MatchLog::default()).unwrap();
     assert!(!matches!(date, DateVerdict::Auto { .. }), "{date:?}");

@@ -299,7 +299,8 @@ fn h1_saying_on_the_video_does_not_hold_the_now_lock() {
 /// mpv's own OSC, and the video says why the bar is the plain one.
 #[test]
 fn h2_without_the_folder_mpv_reads_nothing_of_the_users() {
-    let req = PlayRequest { mpv: "mpv.exe".into(), file: "a.mkv".into(), url: None, start: None, title: "t".into(), extra_args: vec![], contain: true, wid: Some(1), config_dir: None };
+    let req =
+        PlayRequest { mpv: "mpv.exe".into(), file: "a.mkv".into(), url: None, start: None, title: "t".into(), extra_args: vec![], contain: true, wid: Some(1), config_dir: None };
     let a = player::args(&req, "p");
     let dd = a.iter().position(|x| x == "--").expect("the file after --");
     for opt in ["--no-config", "--load-scripts=no", "--osc=yes", "--osd-playing-msg-duration=6000"] {

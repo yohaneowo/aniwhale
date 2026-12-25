@@ -396,8 +396,14 @@ pub struct Season {
 #[serde(tag = "shape", rename_all = "camelCase")]
 pub enum Detail {
     #[serde(rename_all = "camelCase")]
-    Series { series_id: String, series_name: String, seasons: Vec<Season> },
-    Item { item: Item },
+    Series {
+        series_id: String,
+        series_name: String,
+        seasons: Vec<Season>,
+    },
+    Item {
+        item: Item,
+    },
 }
 
 /// A plan (`POST /plans`), checked (§7.3.1). The signed URL and the media
@@ -561,7 +567,14 @@ fn confirm_and_blocked(v: &Value, lock: &Lock, lock_bad: bool) -> (Option<Confir
         None
     } else {
         match confirm_of(v) {
-            Some(c) if charge && lock.holder_id.as_deref() == Some(c.holder_id.as_str()) && lock.unlocked_at.as_deref() == Some(c.unlocked_at.as_str()) && lock.purchase_no == Some(c.purchase_no) => Some(c),
+            Some(c)
+                if charge
+                    && lock.holder_id.as_deref() == Some(c.holder_id.as_str())
+                    && lock.unlocked_at.as_deref() == Some(c.unlocked_at.as_str())
+                    && lock.purchase_no == Some(c.purchase_no) =>
+            {
+                Some(c)
+            }
             _ => {
                 blocked = true;
                 None
@@ -608,11 +621,7 @@ pub fn parse_detail(v: &Value) -> Result<Detail> {
     Ok(Detail::Series {
         series_id: id_of(&v["series"]["id"]).unwrap_or_default(),
         series_name: text(&v["series"]["name"], 300).unwrap_or_default(),
-        seasons: seasons
-            .iter()
-            .take(100)
-            .filter_map(|s| Some(Season { id: id_of(&s["id"])?, number: u32_of(&s["number"]), episodes: items_of(&s["episodes"], 500) }))
-            .collect(),
+        seasons: seasons.iter().take(100).filter_map(|s| Some(Season { id: id_of(&s["id"])?, number: u32_of(&s["number"]), episodes: items_of(&s["episodes"], 500) })).collect(),
     })
 }
 
@@ -620,10 +629,8 @@ pub fn parse_detail(v: &Value) -> Result<Detail> {
 /// plan may hand the app.
 fn file_route(path: &str) -> bool {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        regex::Regex::new(r"(?i)^/videos/(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/stream(?:\.[0-9a-z]{1,8})?$").unwrap()
-    })
-    .is_match(path)
+    RE.get_or_init(|| regex::Regex::new(r"(?i)^/videos/(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/stream(?:\.[0-9a-z]{1,8})?$").unwrap())
+        .is_match(path)
 }
 
 /// The media URL check of §7.3.1: https to the built-in edge, port 443, no
@@ -1206,7 +1213,12 @@ mod tests {
         let p = client_for(http, LOCAL, TEST).plan("r", ITEM, SOURCE, None).unwrap();
         assert!(p.url().starts_with("http://127.0.0.1:47802/"));
 
-        for url in [URL, "http://localhost:47802/Videos/0123456789abcdef0123456789abcdef/stream", "http://[::1]:47802/Videos/0123456789abcdef0123456789abcdef/stream", "http://192.168.1.2:47802/Videos/0123456789abcdef0123456789abcdef/stream"] {
+        for url in [
+            URL,
+            "http://localhost:47802/Videos/0123456789abcdef0123456789abcdef/stream",
+            "http://[::1]:47802/Videos/0123456789abcdef0123456789abcdef/stream",
+            "http://192.168.1.2:47802/Videos/0123456789abcdef0123456789abcdef/stream",
+        ] {
             let mut b = local.clone();
             b["url"] = json!(url);
             let http = Arc::new(Recorder::new(move |_| json_response(200, b.clone())));
@@ -1267,7 +1279,11 @@ mod tests {
             // issue #52: … or without its number, or a number out of range, or not a charge
             (409, json!({"error": "confirmRequired", "holderId": "h-2", "unlockedAt": "2026-12-10T00:00:00Z", "class": "charge"}), TheaterError::BadAnswer),
             (409, json!({"error": "confirmRequired", "holderId": "h-2", "unlockedAt": "2026-12-10T00:00:00Z", "purchaseNo": 0, "class": "charge"}), TheaterError::BadAnswer),
-            (409, json!({"error": "confirmRequired", "holderId": "h-2", "unlockedAt": "2026-12-10T00:00:00Z", "purchaseNo": 2147483648u64, "class": "charge"}), TheaterError::BadAnswer),
+            (
+                409,
+                json!({"error": "confirmRequired", "holderId": "h-2", "unlockedAt": "2026-12-10T00:00:00Z", "purchaseNo": 2147483648u64, "class": "charge"}),
+                TheaterError::BadAnswer,
+            ),
             (409, json!({"error": "confirmRequired", "holderId": "h-2", "unlockedAt": "2026-12-10T00:00:00Z", "purchaseNo": 1.5, "class": "charge"}), TheaterError::BadAnswer),
             (409, json!({"error": "confirmRequired", "holderId": "h-2", "unlockedAt": "2026-12-10T00:00:00Z", "purchaseNo": "2", "class": "charge"}), TheaterError::BadAnswer),
             (409, json!({"error": "confirmRequired", "holderId": "h-2", "unlockedAt": "2026-12-10T00:00:00Z", "purchaseNo": 2}), TheaterError::BadAnswer),
@@ -1442,45 +1458,72 @@ mod tests {
             ("confirm on a settled lock", set(&["lock", "class"], json!("settled"))),
             ("confirm on a special lock", set(&["lock", "class"], json!("special"))),
             // a site before #52: the lock has no number (reminder or not: the same second's old registration may give none)
-            ("charge lock without purchaseNo, no reminder", item_with(|v| {
-                v["lock"].as_object_mut().unwrap().remove("purchaseNo");
-                v["confirm"] = Value::Null;
-            })),
-            ("charge lock without purchaseNo, an old reminder", item_with(|v| {
-                v["lock"].as_object_mut().unwrap().remove("purchaseNo");
-                v["confirm"].as_object_mut().unwrap().remove("purchaseNo");
-            })),
-            ("charge lock purchaseNo null, no reminder", item_with(|v| {
-                v["lock"]["purchaseNo"] = Value::Null;
-                v["confirm"] = Value::Null;
-            })),
-            ("charge lock purchaseNo 0, no reminder", item_with(|v| {
-                v["lock"]["purchaseNo"] = json!(0);
-                v["confirm"] = Value::Null;
-            })),
-            ("charge lock without holderId, no reminder", item_with(|v| {
-                v["lock"].as_object_mut().unwrap().remove("holderId");
-                v["confirm"] = Value::Null;
-            })),
-            ("charge lock without unlockedAt, no reminder", item_with(|v| {
-                v["lock"]["unlockedAt"] = Value::Null;
-                v["confirm"] = Value::Null;
-            })),
-            ("charge lock purchaseNo 2147483648, matching reminder", item_with(|v| {
-                v["lock"]["purchaseNo"] = json!(2147483648u64);
-                v["confirm"]["purchaseNo"] = json!(2147483648u64);
-            })),
+            (
+                "charge lock without purchaseNo, no reminder",
+                item_with(|v| {
+                    v["lock"].as_object_mut().unwrap().remove("purchaseNo");
+                    v["confirm"] = Value::Null;
+                }),
+            ),
+            (
+                "charge lock without purchaseNo, an old reminder",
+                item_with(|v| {
+                    v["lock"].as_object_mut().unwrap().remove("purchaseNo");
+                    v["confirm"].as_object_mut().unwrap().remove("purchaseNo");
+                }),
+            ),
+            (
+                "charge lock purchaseNo null, no reminder",
+                item_with(|v| {
+                    v["lock"]["purchaseNo"] = Value::Null;
+                    v["confirm"] = Value::Null;
+                }),
+            ),
+            (
+                "charge lock purchaseNo 0, no reminder",
+                item_with(|v| {
+                    v["lock"]["purchaseNo"] = json!(0);
+                    v["confirm"] = Value::Null;
+                }),
+            ),
+            (
+                "charge lock without holderId, no reminder",
+                item_with(|v| {
+                    v["lock"].as_object_mut().unwrap().remove("holderId");
+                    v["confirm"] = Value::Null;
+                }),
+            ),
+            (
+                "charge lock without unlockedAt, no reminder",
+                item_with(|v| {
+                    v["lock"]["unlockedAt"] = Value::Null;
+                    v["confirm"] = Value::Null;
+                }),
+            ),
+            (
+                "charge lock purchaseNo 2147483648, matching reminder",
+                item_with(|v| {
+                    v["lock"]["purchaseNo"] = json!(2147483648u64);
+                    v["confirm"]["purchaseNo"] = json!(2147483648u64);
+                }),
+            ),
             // a settled lock plays without a reminder, but a number that is there must read
-            ("settled lock purchaseNo a string", item_with(|v| {
-                v["lock"]["class"] = json!("settled");
-                v["lock"]["purchaseNo"] = json!("x");
-                v["confirm"] = Value::Null;
-            })),
-            ("settled lock holderId a number", item_with(|v| {
-                v["lock"]["class"] = json!("settled");
-                v["lock"]["holderId"] = json!(5);
-                v["confirm"] = Value::Null;
-            })),
+            (
+                "settled lock purchaseNo a string",
+                item_with(|v| {
+                    v["lock"]["class"] = json!("settled");
+                    v["lock"]["purchaseNo"] = json!("x");
+                    v["confirm"] = Value::Null;
+                }),
+            ),
+            (
+                "settled lock holderId a number",
+                item_with(|v| {
+                    v["lock"]["class"] = json!("settled");
+                    v["lock"]["holderId"] = json!(5);
+                    v["confirm"] = Value::Null;
+                }),
+            ),
         ]
     }
 
@@ -1489,31 +1532,56 @@ mod tests {
         vec![
             ("charge with its reminder", item_json(ITEM), true),
             ("charge already registered", item_with(|v| v["confirm"] = Value::Null), false),
-            ("charge already registered, confirm absent", item_with(|v| {
-                v.as_object_mut().unwrap().remove("confirm");
-            }), false),
-            ("charge at purchase 2147483647", item_with(|v| {
-                v["lock"]["purchaseNo"] = json!(2147483647u64);
-                v["confirm"]["purchaseNo"] = json!(2147483647u64);
-            }), true),
-            ("settled from a site before #52", item_with(|v| {
-                v["lock"]["class"] = json!("settled");
-                v["lock"].as_object_mut().unwrap().remove("purchaseNo");
-                v["confirm"] = Value::Null;
-            }), false),
-            ("settled with no number", item_with(|v| {
-                v["lock"]["class"] = json!("settled");
-                v["lock"]["purchaseNo"] = Value::Null;
-                v["confirm"] = Value::Null;
-            }), false),
-            ("special with no holding", item_with(|v| {
-                v["lock"] = json!({"locked": false, "class": "special", "status": "none", "price": null, "refund": null, "holderId": null, "unlockedAt": null, "purchaseNo": null});
-                v["confirm"] = Value::Null;
-            }), false),
-            ("locked, nothing held", item_with(|v| {
-                v["lock"] = json!({"locked": true, "class": "none", "status": "none", "price": 50, "refund": null, "holderId": null, "unlockedAt": null, "purchaseNo": null});
-                v["confirm"] = Value::Null;
-            }), false),
+            (
+                "charge already registered, confirm absent",
+                item_with(|v| {
+                    v.as_object_mut().unwrap().remove("confirm");
+                }),
+                false,
+            ),
+            (
+                "charge at purchase 2147483647",
+                item_with(|v| {
+                    v["lock"]["purchaseNo"] = json!(2147483647u64);
+                    v["confirm"]["purchaseNo"] = json!(2147483647u64);
+                }),
+                true,
+            ),
+            (
+                "settled from a site before #52",
+                item_with(|v| {
+                    v["lock"]["class"] = json!("settled");
+                    v["lock"].as_object_mut().unwrap().remove("purchaseNo");
+                    v["confirm"] = Value::Null;
+                }),
+                false,
+            ),
+            (
+                "settled with no number",
+                item_with(|v| {
+                    v["lock"]["class"] = json!("settled");
+                    v["lock"]["purchaseNo"] = Value::Null;
+                    v["confirm"] = Value::Null;
+                }),
+                false,
+            ),
+            (
+                "special with no holding",
+                item_with(|v| {
+                    v["lock"] =
+                        json!({"locked": false, "class": "special", "status": "none", "price": null, "refund": null, "holderId": null, "unlockedAt": null, "purchaseNo": null});
+                    v["confirm"] = Value::Null;
+                }),
+                false,
+            ),
+            (
+                "locked, nothing held",
+                item_with(|v| {
+                    v["lock"] = json!({"locked": true, "class": "none", "status": "none", "price": 50, "refund": null, "holderId": null, "unlockedAt": null, "purchaseNo": null});
+                    v["confirm"] = Value::Null;
+                }),
+                false,
+            ),
         ]
     }
 
@@ -1629,7 +1697,10 @@ mod tests {
         assert_eq!(got, vec![(true, false), (true, false), (false, false), (false, false)]);
         // no ack (settled): plays; a three-field ack reaching it: 400
         assert!(c.plan("r1", ids[2], SOURCE, None).is_ok());
-        assert_eq!(err_of(c.plan("r2", ids[0], SOURCE, Some(&Ack { holder_id: "h-1".into(), unlocked_at: "2026-12-14T08:56:18".into(), purchase_no: 1 }))), TheaterError::BadRequest);
+        assert_eq!(
+            err_of(c.plan("r2", ids[0], SOURCE, Some(&Ack { holder_id: "h-1".into(), unlocked_at: "2026-12-14T08:56:18".into(), purchase_no: 1 }))),
+            TheaterError::BadRequest
+        );
         // the new site
         let new = json!({"matches": [
             item(ids[0], lock("charge", Some(2)), new_confirm.clone()),
@@ -1652,12 +1723,15 @@ mod tests {
     #[test]
     fn d2_search_hits_are_series_or_movies() {
         let http = Arc::new(Recorder::new(|_| {
-            json_response(200, json!({"items": [
-                {"id": ITEM, "type": "Series", "name": "某劇", "year": 2024, "tmdbId": 1234},
-                {"id": SOURCE, "type": "Movie", "name": "某片", "year": null, "tmdbId": null},
-                {"id": "bad", "type": "Series", "name": "x"},
-                {"id": PLAN, "type": "Episode", "name": "y"}
-            ]}))
+            json_response(
+                200,
+                json!({"items": [
+                    {"id": ITEM, "type": "Series", "name": "某劇", "year": 2024, "tmdbId": 1234},
+                    {"id": SOURCE, "type": "Movie", "name": "某片", "year": null, "tmdbId": null},
+                    {"id": "bad", "type": "Series", "name": "x"},
+                    {"id": PLAN, "type": "Episode", "name": "y"}
+                ]}),
+            )
         }));
         let hits = client(http).search("某").unwrap();
         assert_eq!(hits.len(), 2);

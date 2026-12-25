@@ -204,12 +204,12 @@ pub fn accepted_episodes(trakt_id: u64, body: &Value, response: Option<&Value>, 
             None => whole_show = true,
             Some(seasons) => {
                 for s in seasons {
-                    let Some(season) = s["number"].as_u64().map(|n| n as u32) else { return None };
+                    let season = s["number"].as_u64().map(|n| n as u32)?;
                     match s["episodes"].as_array() {
                         None => excluded.extend(sent.iter().filter(|(se, _, _)| *se == season).map(|(se, ep, _)| (*se, *ep))),
                         Some(eps) => {
                             for e in eps {
-                                let Some(ep) = e["number"].as_u64().map(|n| n as u32) else { return None };
+                                let ep = e["number"].as_u64().map(|n| n as u32)?;
                                 excluded.insert((season, ep));
                             }
                         }
@@ -272,7 +272,11 @@ pub fn events_for_plan(db: &Db, plan_id: i64) -> Result<Vec<WatchEvent>> {
     let title = {
         let t = plan.target.title.trim();
         let t = if t.is_empty() { work.as_ref().map(|w| if w.name_cn.is_empty() { w.name.clone() } else { w.name_cn.clone() }).unwrap_or_default() } else { t.to_string() };
-        if t.is_empty() { None } else { Some(t) }
+        if t.is_empty() {
+            None
+        } else {
+            Some(t)
+        }
     };
     let trakt_id = plan.target.trakt_id;
     let mut out = vec![];
@@ -376,9 +380,12 @@ fn fate_of(e: &anyhow::Error, attempts: u32) -> Fate {
         Some(MemberError::RateLimited) => Fate::Stop(Duration::minutes(2)),
         Some(MemberError::Unauthorized) => Fate::Stop(Duration::hours(1)),
         Some(MemberError::Busy) => Fate::Stop(Duration::seconds(30)),
-        Some(MemberError::Network) | Some(MemberError::Unavailable) | Some(MemberError::Blocked) | Some(MemberError::Upstream) | Some(MemberError::NotFound) | Some(MemberError::Http) => {
-            Fate::Stop(backoff(attempts))
-        }
+        Some(MemberError::Network)
+        | Some(MemberError::Unavailable)
+        | Some(MemberError::Blocked)
+        | Some(MemberError::Upstream)
+        | Some(MemberError::NotFound)
+        | Some(MemberError::Http) => Fate::Stop(backoff(attempts)),
         _ => Fate::Later(backoff(attempts)),
     }
 }
@@ -658,7 +665,7 @@ impl Queue {
                     }
                     let wait = match fate {
                         Fate::Drop => None,
-                        Fate::Later(w) | Fate::Stop(w) => Some(w).filter(|_| attempts < MAX_ATTEMPTS),
+                        Fate::Later(w) | Fate::Stop(w) => (attempts < MAX_ATTEMPTS).then_some(w),
                     };
                     match wait {
                         None => {
@@ -713,12 +720,26 @@ mod tests {
     const DEV: &str = "https://dev.example.test";
 
     fn ev(id: &str) -> WatchEvent {
-        WatchEvent { event_id: id.into(), kind: "episode".into(), trakt_id: Some(4242), bangumi_id: Some(7), season: Some(1), episode: Some(3), title: Some("テスト".into()), watched_at: "2026-11-29T10:00:00Z".into() }
+        WatchEvent {
+            event_id: id.into(),
+            kind: "episode".into(),
+            trakt_id: Some(4242),
+            bangumi_id: Some(7),
+            season: Some(1),
+            episode: Some(3),
+            title: Some("テスト".into()),
+            watched_at: "2026-11-29T10:00:00Z".into(),
+        }
     }
 
     /// The identity of these tests: member m-1 writing with the Trakt account uuid-owner to dev's admin.
     fn owner() -> Owner {
-        Owner { member_id: "m-1".into(), trakt_account: "uuid-owner".into(), site_origin: "https://dev.example.test:443".into(), admin_origin: "https://admin-dev.example.test:443".into() }
+        Owner {
+            member_id: "m-1".into(),
+            trakt_account: "uuid-owner".into(),
+            site_origin: "https://dev.example.test:443".into(),
+            admin_origin: "https://admin-dev.example.test:443".into(),
+        }
     }
 
     fn client(http: Arc<Recorder>) -> MemberClient {
@@ -742,12 +763,18 @@ mod tests {
     #[test]
     fn the_body_is_exactly_what_the_server_documents() {
         let b = ev("abcdefgh").body();
-        assert_eq!(b, json!({"eventId": "abcdefgh", "kind": "episode", "traktId": 4242, "bangumiId": 7, "season": 1, "episode": 3, "title": "テスト", "watchedAt": "2026-11-29T10:00:00Z"}));
+        assert_eq!(
+            b,
+            json!({"eventId": "abcdefgh", "kind": "episode", "traktId": 4242, "bangumiId": 7, "season": 1, "episode": 3, "title": "テスト", "watchedAt": "2026-11-29T10:00:00Z"})
+        );
         let m = WatchEvent { kind: "movie".into(), season: None, episode: None, bangumi_id: None, title: None, ..ev("x") }.body();
         assert_eq!(m, json!({"eventId": "x", "kind": "movie", "traktId": 4242, "watchedAt": "2026-11-29T10:00:00Z"}), "a movie has no season, no episode; nothing empty is sent");
         // fix 2, H3: what is sent names whose it is — the member and the Trakt account's fixed id
         let sent = ev("abcdefgh").body_for(&owner());
-        assert_eq!(sent, json!({"eventId": "abcdefgh", "kind": "episode", "traktId": 4242, "bangumiId": 7, "season": 1, "episode": 3, "title": "テスト", "watchedAt": "2026-11-29T10:00:00Z", "expectedMemberId": "m-1", "traktUuid": "uuid-owner"}));
+        assert_eq!(
+            sent,
+            json!({"eventId": "abcdefgh", "kind": "episode", "traktId": 4242, "bangumiId": 7, "season": 1, "episode": 3, "title": "テスト", "watchedAt": "2026-11-29T10:00:00Z", "expectedMemberId": "m-1", "traktUuid": "uuid-owner"})
+        );
         let id = event_id("acct", 3, 4242, Some(1), Some(3), "2026-11-29T10:00:00Z");
         assert_eq!(id.len(), 32);
         assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
@@ -785,8 +812,21 @@ mod tests {
         assert_eq!(accepted_episodes(4242, &body, Some(&json!({"added": {}})), "t"), None, "no count");
         assert_eq!(accepted_episodes(4242, &body, Some(&json!({"added": {"movies": 1}})), "t"), None, "a count of something else");
         assert_eq!(accepted_episodes(4242, &body, Some(&json!({"added": {"episodes": 2}})), "t"), None, "two added of three, nothing says which");
-        assert_eq!(accepted_episodes(4242, &body, Some(&json!({"added": {"episodes": 3}, "not_found": {"shows": [{"ids": {"trakt": 4242}, "seasons": [{"number": 1, "episodes": [{"number": 2}]}]}]}})), "t"), None, "one not found but all three counted: does not add up");
-        assert_eq!(accepted_episodes(4242, &body, Some(&json!({"added": {"episodes": 2}, "not_found": {"episodes": [{"ids": {"trakt": 1}}]}})), "t"), None, "an entry that is not one of ours");
+        assert_eq!(
+            accepted_episodes(
+                4242,
+                &body,
+                Some(&json!({"added": {"episodes": 3}, "not_found": {"shows": [{"ids": {"trakt": 4242}, "seasons": [{"number": 1, "episodes": [{"number": 2}]}]}]}})),
+                "t"
+            ),
+            None,
+            "one not found but all three counted: does not add up"
+        );
+        assert_eq!(
+            accepted_episodes(4242, &body, Some(&json!({"added": {"episodes": 2}, "not_found": {"episodes": [{"ids": {"trakt": 1}}]}})), "t"),
+            None,
+            "an entry that is not one of ours"
+        );
         assert_eq!(accepted_episodes(4242, &body, Some(&json!({"added": {"episodes": 2}, "not_found": {"shows": [{"ids": {"trakt": 9}}]}})), "t"), None, "another show");
         assert_eq!(accepted_episodes(4242, &body, Some(&json!({"added": {"episodes": 3}, "not_found": "weird"})), "t"), None);
         // a movie: the one film counted, not listed under not_found
@@ -807,7 +847,29 @@ mod tests {
     fn events_come_from_the_history_requests_trakt_took() {
         let db = Db::open_in_memory().unwrap();
         let work = store::upsert_work(&db, &NewWork { bgm_id: Some(7), name: "テスト".into(), name_cn: "测试".into(), eps: Some(12), ..Default::default() }).unwrap();
-        store::save_mapping(&db, work, &MappingRow { status: MapStatus::Auto, kind: Some(Kind::Show), trakt_id: Some(4242), trakt_slug: "t".into(), trakt_title: "Test".into(), season: 1, episode_start: 1, trakt_season_eps: None, trakt_aired: None, airing: false, source: "date".into(), reasons: vec![], candidates: json!({}), updated_at: String::new(), version: 0, air_status: String::new() }).unwrap();
+        store::save_mapping(
+            &db,
+            work,
+            &MappingRow {
+                status: MapStatus::Auto,
+                kind: Some(Kind::Show),
+                trakt_id: Some(4242),
+                trakt_slug: "t".into(),
+                trakt_title: "Test".into(),
+                season: 1,
+                episode_start: 1,
+                trakt_season_eps: None,
+                trakt_aired: None,
+                airing: false,
+                source: "date".into(),
+                reasons: vec![],
+                candidates: json!({}),
+                updated_at: String::new(),
+                version: 0,
+                air_status: String::new(),
+            },
+        )
+        .unwrap();
         store::set_account(&db, Some(("uuid-owner", "owner"))).unwrap();
         let version = store::mapping(&db, work).unwrap().unwrap().version;
         let target = Target { kind: Kind::Show, trakt_id: 4242, title: "Test (2020)".into() };
@@ -823,7 +885,14 @@ mod tests {
         // the live session: history sent (three episodes counted), watchlist sent, another history rejected, one unanswered
         for (b, items) in parts(&target, &ops) {
             let id = store::journal_begin(&db, plan_id, &b.path, &b.body, &items).unwrap();
-            store::journal_end(&db, id, "sent", Some(201), Some(&json!({"added": {"episodes": 3, "movies": 0}, "not_found": {"shows": [], "seasons": [], "episodes": [], "movies": []}}))).unwrap();
+            store::journal_end(
+                &db,
+                id,
+                "sent",
+                Some(201),
+                Some(&json!({"added": {"episodes": 3, "movies": 0}, "not_found": {"shows": [], "seasons": [], "episodes": [], "movies": []}})),
+            )
+            .unwrap();
         }
         let rejected = store::journal_begin(&db, plan_id, "/sync/history", &show_body(&[7]), &[]).unwrap();
         store::journal_end(&db, rejected, "rejected", Some(422), None).unwrap();
@@ -841,7 +910,15 @@ mod tests {
         assert_eq!(events_for_plan(&db, plan_id).unwrap(), events, "read twice: the same events");
         // fix 1, H4: a 2xx whose answer lists episode 5 under not_found gives episode 4 only; one whose
         // answer has no count gives nothing; one with no answer kept gives nothing
-        let plan2 = store::insert_plan(&db, work, &target, &crate::model::Plan { ops: vec![WriteOp::AddHistory { season: 1, episodes: vec![4, 5], watched_at: BTreeMap::new() }], ..Default::default() }, version, "uuid-owner").unwrap();
+        let plan2 = store::insert_plan(
+            &db,
+            work,
+            &target,
+            &crate::model::Plan { ops: vec![WriteOp::AddHistory { season: 1, episodes: vec![4, 5], watched_at: BTreeMap::new() }], ..Default::default() },
+            version,
+            "uuid-owner",
+        )
+        .unwrap();
         let id = store::journal_begin(&db, plan2, "/sync/history", &show_body(&[4, 5]), &[]).unwrap();
         store::journal_end(&db, id, "sent", Some(201), Some(&json!({"added": {"episodes": 1}, "not_found": {"shows": [{"ids": {"trakt": 4242}, "seasons": [{"number": 1, "episodes": [{"number": 5}]}]}], "seasons": [], "episodes": [], "movies": []}}))).unwrap();
         let id = store::journal_begin(&db, plan2, "/sync/history", &show_body(&[6]), &[]).unwrap();
@@ -852,14 +929,43 @@ mod tests {
         assert_eq!(partial.iter().map(|e| e.episode.unwrap()).collect::<Vec<_>>(), vec![4], "episode 5 was not found, 6 and 10 were not confirmed");
         // a movie: counted and confirmed
         let film = store::upsert_work(&db, &NewWork { bgm_id: None, name: "Film".into(), eps: Some(1), ..Default::default() }).unwrap();
-        store::save_mapping(&db, film, &MappingRow { status: MapStatus::Auto, kind: Some(Kind::Movie), trakt_id: Some(99), trakt_slug: "f".into(), trakt_title: "Film".into(), season: 1, episode_start: 1, trakt_season_eps: None, trakt_aired: None, airing: false, source: "date".into(), reasons: vec![], candidates: json!({}), updated_at: String::new(), version: 0, air_status: String::new() }).unwrap();
+        store::save_mapping(
+            &db,
+            film,
+            &MappingRow {
+                status: MapStatus::Auto,
+                kind: Some(Kind::Movie),
+                trakt_id: Some(99),
+                trakt_slug: "f".into(),
+                trakt_title: "Film".into(),
+                season: 1,
+                episode_start: 1,
+                trakt_season_eps: None,
+                trakt_aired: None,
+                airing: false,
+                source: "date".into(),
+                reasons: vec![],
+                candidates: json!({}),
+                updated_at: String::new(),
+                version: 0,
+                air_status: String::new(),
+            },
+        )
+        .unwrap();
         let fversion = store::mapping(&db, film).unwrap().unwrap().version;
         let ft = Target { kind: Kind::Movie, trakt_id: 99, title: String::new() };
         let fops = vec![WriteOp::AddMovieHistory { watched_at: Some("2026-11-27T00:00:00Z".into()) }];
         let fid = store::insert_plan(&db, film, &ft, &crate::model::Plan { ops: fops.clone(), ..Default::default() }, fversion, "uuid-owner").unwrap();
         for (b, items) in parts(&ft, &fops) {
             let id = store::journal_begin(&db, fid, &b.path, &b.body, &items).unwrap();
-            store::journal_end(&db, id, "sent", Some(201), Some(&json!({"added": {"movies": 1, "episodes": 0}, "not_found": {"movies": [], "shows": [], "seasons": [], "episodes": []}}))).unwrap();
+            store::journal_end(
+                &db,
+                id,
+                "sent",
+                Some(201),
+                Some(&json!({"added": {"movies": 1, "episodes": 0}, "not_found": {"movies": [], "shows": [], "seasons": [], "episodes": []}})),
+            )
+            .unwrap();
         }
         let f = events_for_plan(&db, fid).unwrap();
         assert_eq!(f.len(), 1);
@@ -868,7 +974,14 @@ mod tests {
         let fid2 = store::insert_plan(&db, film, &ft, &crate::model::Plan { ops: fops.clone(), ..Default::default() }, fversion, "uuid-owner").unwrap();
         for (b, items) in parts(&ft, &fops) {
             let id = store::journal_begin(&db, fid2, &b.path, &b.body, &items).unwrap();
-            store::journal_end(&db, id, "sent", Some(201), Some(&json!({"added": {"movies": 0}, "not_found": {"movies": [{"ids": {"trakt": 99}}], "shows": [], "seasons": [], "episodes": []}}))).unwrap();
+            store::journal_end(
+                &db,
+                id,
+                "sent",
+                Some(201),
+                Some(&json!({"added": {"movies": 0}, "not_found": {"movies": [{"ids": {"trakt": 99}}], "shows": [], "seasons": [], "episodes": []}})),
+            )
+            .unwrap();
         }
         assert!(events_for_plan(&db, fid2).unwrap().is_empty());
     }
@@ -892,7 +1005,11 @@ mod tests {
         let a2 = answers.clone();
         let http = Arc::new(Recorder::new(move |_| {
             let mut a = a2.lock().unwrap();
-            if a.is_empty() { ok(true) } else { a.remove(0) }
+            if a.is_empty() {
+                ok(true)
+            } else {
+                a.remove(0)
+            }
         }));
         let c = client(http.clone());
         // the network is down: the first is tried and fails; the round stops; all three wait a minute
@@ -1038,7 +1155,10 @@ mod tests {
         assert!(text.contains("\"member_id\": \"m-1\"") && text.contains("uuid-owner") && !text.contains("ydt_"));
         // an event left by a version before fix 1 (no owner): held for good
         let mut saved: Value = serde_json::from_str(&text).unwrap();
-        saved["items"].as_array_mut().unwrap().push(json!({"event": ev("old").body_as_saved(), "attempts": 0, "next_at": "2026-11-29T10:00:00Z", "created_at": "2026-11-29T10:00:00Z", "last_error": null}));
+        saved["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"event": ev("old").body_as_saved(), "attempts": 0, "next_at": "2026-11-29T10:00:00Z", "created_at": "2026-11-29T10:00:00Z", "last_error": null}));
         std::fs::write(&path, saved.to_string()).unwrap();
         let q = Queue::open(&path);
         assert_eq!(q.len(), 3);

@@ -60,7 +60,7 @@ fn the_official_torrent_without_any_network() {
     assert!(e.running().is_empty());
     assert!(e.stats(id).is_none());
     e.stop(id).unwrap(); // twice is fine
-    // closing stops everything; the engine cannot be used after
+                         // closing stops everything; the engine cannot be used after
     e.close_all();
     assert!(e.is_closed());
     assert!(e.inspect(&Source::Torrent(torrent_bytes()), &[], Duration::from_secs(1)).is_err());
@@ -257,7 +257,13 @@ fn h04_torrent_file_names_windows_would_open_elsewhere_are_refused() {
         assert!(check_torrent_bytes(&t).is_err(), "{name:?}");
         let inspected = e.inspect(&Source::Torrent(t.clone()), &[], Duration::from_secs(10));
         // even with a file list that hides the bad name
-        let meta = Meta { info_hash: "ab".repeat(20), name: "forged".into(), files: vec![TorrentFile { index: 1, path: "ok.mkv".into(), len: 16384 }], torrent_bytes: t, seen_peers: vec![] };
+        let meta = Meta {
+            info_hash: "ab".repeat(20),
+            name: "forged".into(),
+            files: vec![TorrentFile { index: 1, path: "ok.mkv".into(), len: 16384 }],
+            torrent_bytes: t,
+            seen_peers: vec![],
+        };
         let added = e.add(&meta, &root.join("ab".repeat(20)), 1, &[]);
         refused.push((name.clone(), inspected.is_err(), added.is_err()));
     }

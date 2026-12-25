@@ -115,25 +115,15 @@ pub struct UreqUpstream {
 
 impl Default for UreqUpstream {
     fn default() -> Self {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(15))
-            .timeout_read(Duration::from_secs(30))
-            .timeout_write(Duration::from_secs(30))
-            .redirects(0)
-            .build();
+        let agent =
+            ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout_read(Duration::from_secs(30)).timeout_write(Duration::from_secs(30)).redirects(0).build();
         UreqUpstream { agent }
     }
 }
 
 impl Upstream for UreqUpstream {
     fn get(&self, url: &str, cookie: &str, start: u64, end: u64) -> Result<UpstreamAnswer, UpstreamDown> {
-        let req = self
-            .agent
-            .get(url)
-            .set("Cookie", cookie)
-            .set("Range", &format!("bytes={start}-{end}"))
-            .set("User-Agent", USER_AGENT)
-            .set("Accept-Encoding", "identity");
+        let req = self.agent.get(url).set("Cookie", cookie).set("Range", &format!("bytes={start}-{end}")).set("User-Agent", USER_AGENT).set("Accept-Encoding", "identity");
         let resp = match req.call() {
             Ok(r) => r,
             Err(ureq::Error::Status(_, r)) => r,
@@ -793,7 +783,16 @@ mod tests {
     impl Fake {
         fn new(size: usize, step: usize) -> Arc<Fake> {
             let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
-            Arc::new(Fake { data: Arc::new(data), mode: Mutex::new(Mode::Good), bad_from: Mutex::new(0), asked: Mutex::new(vec![]), read: Arc::default(), dropped: Arc::default(), step, gate: Arc::default() })
+            Arc::new(Fake {
+                data: Arc::new(data),
+                mode: Mutex::new(Mode::Good),
+                bad_from: Mutex::new(0),
+                asked: Mutex::new(vec![]),
+                read: Arc::default(),
+                dropped: Arc::default(),
+                step,
+                gate: Arc::default(),
+            })
         }
         fn set(&self, m: Mode) {
             *self.mode.lock().unwrap() = m;
@@ -835,7 +834,16 @@ mod tests {
                 status,
                 content_range: (status == 206).then_some(range),
                 content_length: length,
-                body: Box::new(Body { data: self.data.clone(), pos: start as usize, end: body_end as usize, step: self.step, read: self.read.clone(), dropped: self.dropped.clone(), hold, start: start as usize }),
+                body: Box::new(Body {
+                    data: self.data.clone(),
+                    pos: start as usize,
+                    end: body_end as usize,
+                    step: self.step,
+                    read: self.read.clone(),
+                    dropped: self.dropped.clone(),
+                    hold,
+                    start: start as usize,
+                }),
             })
         }
     }
@@ -948,7 +956,8 @@ mod tests {
         }
         let mut wrong = token.to_string();
         wrong.replace_range(0..2, if &token[0..2] == "00" { "11" } else { "00" });
-        for bad in [format!("/theater/{wrong}"), format!("/theater/{}", &token[..63]), format!("/theater/{token}0"), "/".into(), format!("/{token}"), format!("/theater/{token}/x")] {
+        for bad in [format!("/theater/{wrong}"), format!("/theater/{}", &token[..63]), format!("/theater/{token}0"), "/".into(), format!("/{token}"), format!("/theater/{token}/x")]
+        {
             assert_eq!(status(format!("GET {bad} HTTP/1.1\r\nHost: {host}\r\n\r\n")), "HTTP/1.1 404 Not Found", "{bad}");
         }
         assert_eq!(fake.ranges().len(), 1, "only the one good request reached the edge");

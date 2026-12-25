@@ -163,10 +163,7 @@ mod tests {
         let t = Tables::from_json(&bd, &fr);
         assert_eq!(
             t.hints(100),
-            vec![
-                TmdbHint { kind: Kind::Show, tmdb_id: 77, season: Some(2), source: "Fribb" },
-                TmdbHint { kind: Kind::Show, tmdb_id: 77, season: Some(2), source: "bangumi-data" },
-            ]
+            vec![TmdbHint { kind: Kind::Show, tmdb_id: 77, season: Some(2), source: "Fribb" }, TmdbHint { kind: Kind::Show, tmdb_id: 77, season: Some(2), source: "bangumi-data" },]
         );
         assert_eq!(t.hints(200), vec![TmdbHint { kind: Kind::Movie, tmdb_id: 9, season: None, source: "bangumi-data" }]);
         assert!(t.hints(300).is_empty());

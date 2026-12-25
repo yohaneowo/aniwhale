@@ -250,8 +250,32 @@ pub(crate) mod tests {
     #[test]
     fn names_windows_would_open_elsewhere_are_refused() {
         for bad in [
-            "", ".", "..", "C:", "C:evil.mkv", "a:stream", "a/b", r"a\b", "CON", "con.txt", "Com1.mkv", "LPT9", "NUL .mkv", "aux", "COM¹", "x.", "x ",
-            "a\u{0}b", "a\nb", "a*b", "a?b", "a|b", "a\"b", "a<b", "a>b", "CONIN$",
+            "",
+            ".",
+            "..",
+            "C:",
+            "C:evil.mkv",
+            "a:stream",
+            "a/b",
+            r"a\b",
+            "CON",
+            "con.txt",
+            "Com1.mkv",
+            "LPT9",
+            "NUL .mkv",
+            "aux",
+            "COM¹",
+            "x.",
+            "x ",
+            "a\u{0}b",
+            "a\nb",
+            "a*b",
+            "a?b",
+            "a|b",
+            "a\"b",
+            "a<b",
+            "a>b",
+            "CONIN$",
         ] {
             assert!(check_component(bad).is_err(), "{bad:?} must be refused");
         }
@@ -275,13 +299,7 @@ pub(crate) mod tests {
     /// A junction (no admin rights needed) from `link` to `to`.
     pub(crate) fn junction(link: &Path, to: &Path) -> bool {
         #[cfg(windows)]
-        return std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(link)
-            .arg(to)
-            .stdout(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
+        return std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(to).stdout(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
         #[cfg(not(windows))]
         return std::os::unix::fs::symlink(to, link).is_ok();
     }

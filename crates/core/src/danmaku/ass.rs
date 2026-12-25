@@ -161,13 +161,7 @@ pub fn render(comments: &[Comment], style: &Style) -> Rendered {
                 };
                 slots[i] = t + st.fixed_secs;
                 let (an, y) = if c.mode == Mode::Top { (8, (i as f64 * line_h).round()) } else { (2, (PLAY_RES_Y - i as f64 * line_h).round()) };
-                let _ = writeln!(
-                    ass,
-                    "Dialogue: 1,{},{},Danmaku,,0,0,0,,{{\\an{an}\\pos({},{y}){colour}}}{text}",
-                    ts(t),
-                    ts(t + st.fixed_secs),
-                    (PLAY_RES_X / 2.0) as i64
-                );
+                let _ = writeln!(ass, "Dialogue: 1,{},{},Danmaku,,0,0,0,,{{\\an{an}\\pos({},{y}){colour}}}{text}", ts(t), ts(t + st.fixed_secs), (PLAY_RES_X / 2.0) as i64);
             }
         }
         out.shown += 1;
@@ -208,12 +202,7 @@ mod tests {
         let st = Style::default();
         let r = render(&cs, &st);
         assert_eq!(r.shown + r.dropped, 40);
-        let ys: Vec<i64> = r
-            .ass
-            .lines()
-            .filter(|l| l.contains("\\move("))
-            .map(|l| l.split("\\move(").nth(1).unwrap().split(',').nth(1).unwrap().parse().unwrap())
-            .collect();
+        let ys: Vec<i64> = r.ass.lines().filter(|l| l.contains("\\move(")).map(|l| l.split("\\move(").nth(1).unwrap().split(',').nth(1).unwrap().parse().unwrap()).collect();
         let mut uniq = ys.clone();
         uniq.sort();
         uniq.dedup();

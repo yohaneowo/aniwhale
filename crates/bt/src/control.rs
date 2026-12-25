@@ -272,10 +272,14 @@ mod tests {
         bt.step(&again, |e| e.add(2)).unwrap();
         // the owner switches BT off: everything stops at once
         let saved = AtomicBool::new(false);
-        bt.switch(false, || {
-            saved.store(true, Ordering::SeqCst);
-            Ok(())
-        }, || {})
+        bt.switch(
+            false,
+            || {
+                saved.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || {},
+        )
         .unwrap();
         assert!(saved.load(Ordering::SeqCst));
         assert_eq!(p.engine().closes.load(Ordering::SeqCst), 1);
@@ -312,10 +316,14 @@ mod tests {
         reading_rx.recv().unwrap();
         let (b, s) = (bt.clone(), stored.clone());
         let off = std::thread::spawn(move || {
-            b.switch(false, || {
-                s.store(false, Ordering::SeqCst);
-                Ok(())
-            }, || {})
+            b.switch(
+                false,
+                || {
+                    s.store(false, Ordering::SeqCst);
+                    Ok(())
+                },
+                || {},
+            )
         });
         std::thread::sleep(Duration::from_millis(100));
         assert!(!off.is_finished(), "the switch-off waits for the start in progress");
@@ -338,20 +346,28 @@ mod tests {
         let (bt, made) = counted();
         let stored = AtomicBool::new(true);
         let p = bt.admit(|| Ok(stored.load(Ordering::SeqCst))).unwrap();
-        bt.switch(false, || {
-            stored.store(false, Ordering::SeqCst);
-            Ok(())
-        }, || {})
+        bt.switch(
+            false,
+            || {
+                stored.store(false, Ordering::SeqCst);
+                Ok(())
+            },
+            || {},
+        )
         .unwrap();
         assert!(bt.admit(|| Ok(stored.load(Ordering::SeqCst))).is_err());
         assert!(bt.step(&p, |e| e.add(1)).is_err());
         assert!(bt.running().is_none());
         assert_eq!(made.load(Ordering::SeqCst), 1);
         // switching on again and playing again works
-        bt.switch(true, || {
-            stored.store(true, Ordering::SeqCst);
-            Ok(())
-        }, || {})
+        bt.switch(
+            true,
+            || {
+                stored.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || {},
+        )
         .unwrap();
         let p = bt.admit(|| Ok(stored.load(Ordering::SeqCst))).unwrap();
         bt.step(&p, |e| e.add(2)).unwrap();

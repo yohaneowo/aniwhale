@@ -40,10 +40,23 @@ fn bundle_is_agpl_nsis() {
 #[test]
 fn every_changing_command_is_refused_while_sending() {
     const READ_ONLY: &[&str] = &[
-        "app_info", "settings_get", "trakt_status", "calendar", "bangumi_subject", "shelf", "work_detail", "pick_folder", "folders",
-        "trakt_search", "plans", "write_log", "holds", "abort_send",
+        "app_info",
+        "settings_get",
+        "trakt_status",
+        "calendar",
+        "bangumi_subject",
+        "shelf",
+        "work_detail",
+        "pick_folder",
+        "folders",
+        "trakt_search",
+        "plans",
+        "write_log",
+        "holds",
+        "abort_send",
         // only stop a Trakt login / reopen its page in the browser
-        "trakt_login_cancel", "trakt_login_reopen",
+        "trakt_login_cancel",
+        "trakt_login_reopen",
     ];
     let src = include_str!("commands.rs");
     let mut seen = 0;
@@ -60,13 +73,20 @@ fn every_changing_command_is_refused_while_sending() {
     assert!(seen >= 40, "found {seen} commands");
     // phase 2A commands (media_cmds.rs), same rule
     const MEDIA_READ_ONLY: &[&str] = &[
-        "media_settings", "cache_list", "now_playing", "danmaku_status", "work_media", "shelf_media",
+        "media_settings",
+        "cache_list",
+        "now_playing",
+        "danmaku_status",
+        "work_media",
+        "shelf_media",
         // reads the public feeds; only the (unguarded) cache table is written
         "find_sources",
         // phase 3a: the player's window only (where it is, full screen), nothing in the database;
         // 停止播放 asks mpv to quit, which the owner could always do from mpv's own window: the
         // play's end then waits in the journal while Trakt is written to, as it always did
-        "player_view", "player_fullscreen", "player_stop",
+        "player_view",
+        "player_fullscreen",
+        "player_stop",
     ];
     let src = include_str!("media_cmds.rs");
     let mut seen = 0;
@@ -93,9 +113,14 @@ fn every_changing_command_is_refused_while_sending() {
     let mut seen = 0;
     for part in src.split("#[tauri::command").skip(1) {
         let name = part.split("pub fn ").nth(1).and_then(|r| r.split('(').next()).unwrap().trim();
-        let body = part.split("
+        let body = part
+            .split(
+                "
 }
-").next().unwrap();
+",
+            )
+            .next()
+            .unwrap();
         seen += 1;
         assert!(STATS_READ_ONLY.contains(&name), "{name} is not listed as read-only");
         assert!(!body.contains("idle!("), "{name} is listed as read-only");
@@ -116,7 +141,11 @@ fn every_media_side_effect_holds_the_admission() {
     // review 3 M5: a command that only hands over to its `<cmd>_of` (which tests call) is checked there
     let body = |src: &str, cmd: &str| {
         let b = one(src, cmd);
-        if b.contains(&format!("{cmd}_of(")) { one(src, &format!("{cmd}_of")) } else { b }
+        if b.contains(&format!("{cmd}_of(")) {
+            one(src, &format!("{cmd}_of"))
+        } else {
+            b
+        }
     };
     for cmd in ["set_media_flag", "bt_play", "cache_play", "cache_delete", "danmaku_set_offset", "danmaku_set_enabled", "danmaku_pick", "danmaku_recheck"] {
         let b = body(&media, cmd);

@@ -216,7 +216,15 @@ pub const AUTO_MARGIN: i32 = 1;
 pub fn build(w: &Work, episode: Option<u32>, releases: Vec<Release>, table: &ScoringTable, auto_enabled: bool, notes: Vec<SearchNote>) -> SourceList {
     let subject = work_subject(w);
     let mut candidates: Vec<SourceCandidate> = releases.into_iter().map(|r| candidate(r, &subject, episode, table)).collect();
-    let rank = |c: &SourceCandidate| if c.this_episode { 0 } else if c.same_work { 1 } else { 2 };
+    let rank = |c: &SourceCandidate| {
+        if c.this_episode {
+            0
+        } else if c.same_work {
+            1
+        } else {
+            2
+        }
+    };
     candidates.sort_by(|a, b| rank(a).cmp(&rank(b)).then(b.score.cmp(&a.score)).then(a.release.title.cmp(&b.release.title)));
     let auto_pick = if auto_enabled { auto_choice(&candidates) } else { None };
     SourceList { episode, candidates, auto_pick, auto_enabled, notes }
@@ -226,7 +234,7 @@ pub fn build(w: &Work, episode: Option<u32>, releases: Vec<Release>, table: &Sco
 /// when it scores at least [`AUTO_MARGIN`] above the next `auto_ok` one.
 pub fn auto_choice(c: &[SourceCandidate]) -> Option<usize> {
     let mut ok: Vec<(usize, i32)> = c.iter().enumerate().filter(|(_, x)| x.auto_ok).map(|(i, x)| (i, x.score)).collect();
-    ok.sort_by(|a, b| b.1.cmp(&a.1));
+    ok.sort_by_key(|x| std::cmp::Reverse(x.1));
     match ok.as_slice() {
         [] => None,
         [(i, _)] => Some(*i),
@@ -310,7 +318,19 @@ mod tests {
         assert_eq!(first.group.as_deref(), Some("LoliHouse"));
         assert_eq!(first.resolution, Some(1080));
         // every this-episode one comes before the rest of the work, which comes before other names
-        let ranks: Vec<u8> = l.candidates.iter().map(|c| if c.this_episode { 0 } else if c.same_work { 1 } else { 2 }).collect();
+        let ranks: Vec<u8> = l
+            .candidates
+            .iter()
+            .map(|c| {
+                if c.this_episode {
+                    0
+                } else if c.same_work {
+                    1
+                } else {
+                    2
+                }
+            })
+            .collect();
         assert!(ranks.windows(2).all(|w| w[0] <= w[1]), "{ranks:?} {titles:#?}");
         // the season-1 title and the spin-off are not this work
         for c in &l.candidates {
@@ -331,10 +351,7 @@ mod tests {
         assert!(c.auto_ok && c.this_episode && !c.is_batch);
         assert!(c.release.title.contains("LoliHouse") && c.release.title.contains("- 05"));
         // two equally good releases: nobody is chosen
-        let tie = vec![
-            rel("[LoliHouse] 葬送的芙莉莲 第二季 - 05 [1080p][简繁内封字幕]", 1),
-            rel("[喵萌奶茶屋] 葬送的芙莉莲 第二季 - 05 [1080p][简繁内封字幕]", 2),
-        ];
+        let tie = vec![rel("[LoliHouse] 葬送的芙莉莲 第二季 - 05 [1080p][简繁内封字幕]", 1), rel("[喵萌奶茶屋] 葬送的芙莉莲 第二季 - 05 [1080p][简繁内封字幕]", 2)];
         let l = build(&frieren_s2(), Some(5), tie, &ScoringTable::default(), true, vec![]);
         assert_eq!(l.auto_pick, None, "{:#?}", l.candidates.iter().map(|c| (c.score, &c.release.title)).collect::<Vec<_>>());
         // only other names or other episodes: nothing
@@ -382,7 +399,8 @@ mod tests {
                 crate::http::Response {
                     status: 200,
                     headers: vec![],
-                    body: r#"<rss><channel><item><title>[G] A - 01</title><enclosure url="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"/></item></channel></rss>"#.into(),
+                    body: r#"<rss><channel><item><title>[G] A - 01</title><enclosure url="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"/></item></channel></rss>"#
+                        .into(),
                 }
             }
         });

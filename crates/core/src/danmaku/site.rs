@@ -191,17 +191,15 @@ impl SiteProxy {
         }
         match self.secrets.get(&token_key(&self.base))? {
             Some(t) if fits(&self.base, &t) => Ok(t),
-            _ if is_local_test(&self.base) => Err(Disabled("沒有本機測試用的 token：到 設定 → 彈幕 貼上 ydtest_ 開頭的測試用 token（網站發的 ydt_ token 不會用 http 送出）").into()),
+            _ if is_local_test(&self.base) => {
+                Err(Disabled("沒有本機測試用的 token：到 設定 → 彈幕 貼上 ydtest_ 開頭的測試用 token（網站發的 ydt_ token 不會用 http 送出）").into())
+            }
             _ => Err(Disabled("沒有這個網站的裝置 token：到 設定 → 彈幕 貼上網站發的裝置 token").into()),
         }
     }
 
     fn headers(&self) -> Result<Vec<(String, String)>> {
-        Ok(vec![
-            ("Authorization".into(), format!("Bearer {}", self.token()?)),
-            ("User-Agent".into(), USER_AGENT.into()),
-            ("Accept".into(), "application/json".into()),
-        ])
+        Ok(vec![("Authorization".into(), format!("Bearer {}", self.token()?)), ("User-Agent".into(), USER_AGENT.into()), ("Accept".into(), "application/json".into())])
     }
 
     fn send(&self, req: &Request) -> Result<Value> {
@@ -342,9 +340,7 @@ pub fn parse_comments(v: &Value) -> Vec<Comment> {
 
 /// An episode id in a URL path (the proxy's ids are short; anything else is escaped).
 fn path_segment(s: &str) -> String {
-    s.bytes()
-        .map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { (b as char).to_string() } else { format!("%{b:02X}") })
-        .collect()
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 impl DanmakuSource for SiteProxy {
@@ -534,7 +530,12 @@ mod tests {
         let secrets = Arc::new(MemoryStore::default());
         let p = SiteProxy::new(http.clone(), secrets, "http://127.0.0.1:3000");
         let n = http.requests().len();
-        for (url, bearer) in [("http://127.0.0.1:3000/api/danmaku/match", Some(TOKEN)), ("http://127.0.0.1:3000/x", Some("anything")), ("http://evil.example/api", Some(TEST)), ("http://192.168.1.2/api", None)] {
+        for (url, bearer) in [
+            ("http://127.0.0.1:3000/api/danmaku/match", Some(TOKEN)),
+            ("http://127.0.0.1:3000/x", Some("anything")),
+            ("http://evil.example/api", Some(TEST)),
+            ("http://192.168.1.2/api", None),
+        ] {
             let headers = bearer.map(|b| vec![("Authorization".to_string(), format!("Bearer {b}"))]).unwrap_or_default();
             let e = p.send(&Request { method: Method::Get, url: url.into(), headers, body: None }).unwrap_err();
             assert!(is_disabled(&e), "{url}: {e:#}");
@@ -562,13 +563,19 @@ mod tests {
     fn match_and_comments_through_the_proxy() {
         let http = Arc::new(Recorder::new(|r| {
             if r.url.ends_with("/api/danmaku/match") {
-                json_response(200, json!({"provider": "dandanplay", "isMatched": true, "matches": [{"episodeId": "123450001", "animeTitle": "A", "episodeTitle": "第1话", "shift": -1.5}], "cached": false}))
+                json_response(
+                    200,
+                    json!({"provider": "dandanplay", "isMatched": true, "matches": [{"episodeId": "123450001", "animeTitle": "A", "episodeTitle": "第1话", "shift": -1.5}], "cached": false}),
+                )
             } else {
-                json_response(200, json!({"provider": "dandanplay", "count": 3, "comments": [
+                json_response(
+                    200,
+                    json!({"provider": "dandanplay", "count": 3, "comments": [
                     {"id": "1", "time": 12.5, "mode": "scroll", "color": 16711680, "text": "red"},
                     {"id": "2", "time": 3.0, "mode": "top", "color": 16777215, "text": "top"},
                     {"id": "3", "time": 4.0, "mode": "bottom", "color": 255, "text": " "}
-                ], "cached": true}))
+                ], "cached": true}),
+                )
             }
         }));
         let p = proxy(http.clone(), Some(TOKEN));
@@ -635,11 +642,15 @@ mod tests {
                 anyhow::bail!("POST https://dev.example.test/api/danmaku/match: Connection refused (10.0.0.7:443) hunter2")
             }
         }
-        let s = SiteProxy::new(Arc::new(Down), {
-            let m = Arc::new(MemoryStore::default());
-            store_token(m.as_ref(), BASE, TOKEN).unwrap();
-            m
-        }, BASE)
+        let s = SiteProxy::new(
+            Arc::new(Down),
+            {
+                let m = Arc::new(MemoryStore::default());
+                store_token(m.as_ref(), BASE, TOKEN).unwrap();
+                m
+            },
+            BASE,
+        )
         .match_file(&q())
         .map(|_| ())
         .unwrap_err();

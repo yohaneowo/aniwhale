@@ -65,7 +65,11 @@ struct World {
 
 fn world(status: MapStatus, logged_in: bool) -> World {
     let db = Db::open_in_memory().unwrap();
-    let work = store::upsert_work(&db, &NewWork { bgm_id: Some(1), name: "テスト".into(), eps: Some(12), platform: "TV".into(), air_date: Some("2020-01-01".into()), ..Default::default() }).unwrap();
+    let work = store::upsert_work(
+        &db,
+        &NewWork { bgm_id: Some(1), name: "テスト".into(), eps: Some(12), platform: "TV".into(), air_date: Some("2020-01-01".into()), ..Default::default() },
+    )
+    .unwrap();
     store::save_mapping(
         &db,
         work,
@@ -229,7 +233,10 @@ fn items_trakt_already_has_are_not_sent_again() {
     confirm(&w, p.id, &p.hash).unwrap();
     let sent: Vec<Request> = w.http.requests().into_iter().filter(|r| r.method == Method::Post).collect();
     assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].body.as_ref().unwrap()["shows"][0]["seasons"][0]["episodes"], json!([{"number": 2, "watched_at": sent[0].body.as_ref().unwrap()["shows"][0]["seasons"][0]["episodes"][0]["watched_at"]}]));
+    assert_eq!(
+        sent[0].body.as_ref().unwrap()["shows"][0]["seasons"][0]["episodes"],
+        json!([{"number": 2, "watched_at": sent[0].body.as_ref().unwrap()["shows"][0]["seasons"][0]["episodes"][0]["watched_at"]}])
+    );
 }
 
 #[test]
@@ -301,15 +308,10 @@ fn no_other_write_paths() {
         let rel = f.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
         let text = std::fs::read_to_string(f).unwrap();
         // strip the test module (test doubles) and comment lines
-        let code: String = text
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap()
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("
-");
+        let code: String = text.split("#[cfg(test)]").next().unwrap().lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join(
+            "
+",
+        );
         let code = code.as_str();
         for (needle, allowed) in [
             ("post_sync(", &["crates/core/src/gate.rs", "crates/core/src/trakt/write.rs"][..]),
@@ -318,7 +320,17 @@ fn no_other_write_paths() {
             // the danmaku match is a POST to the website's proxy (it never names a Trakt host: see below)
             // phase 3c: member/mod.rs POSTs to admin's desktop API (抽一張, 觀看通知), never to a Trakt host
             // phase 3d: member/theater.rs POSTs only at its three call sites of the website's theater API (checked below)
-            ("Method::Post", &["crates/core/src/trakt/write.rs", "crates/core/src/trakt/auth.rs", "crates/core/src/http.rs", "crates/core/src/danmaku/site.rs", "crates/core/src/member/mod.rs", "src-tauri/src/member_tests.rs"][..]),
+            (
+                "Method::Post",
+                &[
+                    "crates/core/src/trakt/write.rs",
+                    "crates/core/src/trakt/auth.rs",
+                    "crates/core/src/http.rs",
+                    "crates/core/src/danmaku/site.rs",
+                    "crates/core/src/member/mod.rs",
+                    "src-tauri/src/member_tests.rs",
+                ][..],
+            ),
             ("\"/sync/history\"", &["crates/core/src/trakt/write.rs"][..]),
             ("\"/sync/ratings\"", &["crates/core/src/trakt/write.rs"][..]),
             ("\"/sync/ratings/remove\"", &["crates/core/src/trakt/write.rs"][..]),
@@ -357,7 +369,8 @@ fn no_other_write_paths() {
             if posts.len() != SITES.len() {
                 problems.push(format!("{rel}: {} POST lines, expected {}", posts.len(), SITES.len()));
             }
-            if !code.contains("let url = format!(\"{}{API_PREFIX}{path_and_query}\", self.site_base);") || !code.contains("pub const API_PREFIX: &str = \"/api/desktop/theater\";") {
+            if !code.contains("let url = format!(\"{}{API_PREFIX}{path_and_query}\", self.site_base);") || !code.contains("pub const API_PREFIX: &str = \"/api/desktop/theater\";")
+            {
                 problems.push(format!("{rel}: send() no longer builds the website's theater prefix"));
             }
         }
@@ -366,7 +379,12 @@ fn no_other_write_paths() {
             for line in code.lines().filter(|l| l.contains("\"/sync/") || l.contains("(\"/sync/")) {
                 // 3b fix 1: get_guarded / get_pages are the same GETs with a login guard and a page cap
                 let ok = rel == "crates/core/src/trakt/read.rs"
-                    && (line.contains("self.get(") || line.contains("self.get_all(") || line.contains("self.list(") || line.contains(".list(\"/sync/") || line.contains("self.get_guarded(") || line.contains("self.get_pages("));
+                    && (line.contains("self.get(")
+                        || line.contains("self.get_all(")
+                        || line.contains("self.list(")
+                        || line.contains(".list(\"/sync/")
+                        || line.contains("self.get_guarded(")
+                        || line.contains("self.get_pages("));
                 if !ok {
                     problems.push(format!("{rel}: {}", line.trim()));
                 }
@@ -404,8 +422,14 @@ fn m1_release_builds_have_no_local_test_theater() {
     assert!(code[..cookie].trim_end().ends_with("#[cfg(debug_assertions)]"), "yo_media_l is for debug builds only");
     assert_eq!(code.matches("yo_media_l").count(), 1, "the local cookie is named in one place");
     // the media origin: the local check exists in debug builds; release has the one that says no
-    let debug_fn = code.find("#[cfg(debug_assertions)]\nfn local_test_media_ok(").or_else(|| code.find("#[cfg(debug_assertions)]\r\nfn local_test_media_ok(")).expect("the debug-only local media check");
-    let release_fn = code.find("#[cfg(not(debug_assertions))]\nfn local_test_media_ok(").or_else(|| code.find("#[cfg(not(debug_assertions))]\r\nfn local_test_media_ok(")).expect("the release answer");
+    let debug_fn = code
+        .find("#[cfg(debug_assertions)]\nfn local_test_media_ok(")
+        .or_else(|| code.find("#[cfg(debug_assertions)]\r\nfn local_test_media_ok("))
+        .expect("the debug-only local media check");
+    let release_fn = code
+        .find("#[cfg(not(debug_assertions))]\nfn local_test_media_ok(")
+        .or_else(|| code.find("#[cfg(not(debug_assertions))]\r\nfn local_test_media_ok("))
+        .expect("the release answer");
     assert!(code[release_fn..].contains("    false\n") || code[release_fn..].contains("    false\r\n"));
     assert_eq!(code.matches("fn local_test_media_ok(").count(), 2);
     assert!(debug_fn != release_fn);

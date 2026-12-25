@@ -9,6 +9,9 @@ publish.workspace = true
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[lints]
+workspace = true
+
 [dependencies]
 anime-core = { path = "../crates/core" }
 anime-bt = { path = "../crates/bt" }

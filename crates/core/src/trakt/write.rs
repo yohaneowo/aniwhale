@@ -83,10 +83,7 @@ pub fn parts(t: &Target, ops: &[WriteOp]) -> Vec<(Body, Vec<Atom>)> {
     }
     if !seasons.is_empty() {
         let s: Vec<Value> = seasons.into_iter().map(|(n, eps)| json!({"number": n, "episodes": eps})).collect();
-        out.push((
-            Body { path: SYNC_HISTORY.into(), body: json!({"shows": [{"ids": ids(t), "seasons": s}]}) },
-            atoms_of(|o| matches!(o, WriteOp::AddHistory { .. })),
-        ));
+        out.push((Body { path: SYNC_HISTORY.into(), body: json!({"shows": [{"ids": ids(t), "seasons": s}]}) }, atoms_of(|o| matches!(o, WriteOp::AddHistory { .. }))));
     }
     if let Some(m) = movie_history {
         out.push((Body { path: SYNC_HISTORY.into(), body: json!({"movies": [m]}) }, atoms_of(|o| matches!(o, WriteOp::AddMovieHistory { .. }))));
@@ -95,17 +92,12 @@ pub fn parts(t: &Target, ops: &[WriteOp]) -> Vec<(Body, Vec<Atom>)> {
     // watchlist, then ratings: season/movie first, the show rating last (ADR §3 order)
     let one = |op: &WriteOp| -> Option<Body> {
         Some(match op {
-            WriteOp::AddWatchlist { season } => {
-                Body { path: SYNC_WATCHLIST.into(), body: json!({"shows": [{"ids": ids(t), "seasons": [{"number": season}]}]}) }
-            }
+            WriteOp::AddWatchlist { season } => Body { path: SYNC_WATCHLIST.into(), body: json!({"shows": [{"ids": ids(t), "seasons": [{"number": season}]}]}) },
             WriteOp::AddMovieWatchlist => Body { path: SYNC_WATCHLIST.into(), body: json!({"movies": [{"ids": ids(t)}]}) },
-            WriteOp::SetSeasonRating { season, value } => Body {
-                path: SYNC_RATINGS.into(),
-                body: json!({"shows": [{"ids": ids(t), "seasons": [{"number": season, "rating": value}]}]}),
-            },
-            WriteOp::RemoveSeasonRating { season } => {
-                Body { path: SYNC_RATINGS_REMOVE.into(), body: json!({"shows": [{"ids": ids(t), "seasons": [{"number": season}]}]}) }
+            WriteOp::SetSeasonRating { season, value } => {
+                Body { path: SYNC_RATINGS.into(), body: json!({"shows": [{"ids": ids(t), "seasons": [{"number": season, "rating": value}]}]}) }
             }
+            WriteOp::RemoveSeasonRating { season } => Body { path: SYNC_RATINGS_REMOVE.into(), body: json!({"shows": [{"ids": ids(t), "seasons": [{"number": season}]}]}) },
             WriteOp::SetMovieRating { value } => Body { path: SYNC_RATINGS.into(), body: json!({key: [{"ids": ids(t), "rating": value}]}) },
             WriteOp::RemoveMovieRating => Body { path: SYNC_RATINGS_REMOVE.into(), body: json!({key: [{"ids": ids(t)}]}) },
             WriteOp::SetShowRating { value } => Body { path: SYNC_RATINGS.into(), body: json!({"shows": [{"ids": ids(t), "rating": value}]}) },
@@ -184,10 +176,7 @@ pub struct PostResult {
 impl PostResult {
     /// Trakt lists items it could not find under `not_found`.
     pub fn not_found_count(&self) -> usize {
-        self.response["not_found"]
-            .as_object()
-            .map(|m| m.values().filter_map(|v| v.as_array()).map(|a| a.len()).sum())
-            .unwrap_or(0)
+        self.response["not_found"].as_object().map(|m| m.values().filter_map(|v| v.as_array()).map(|a| a.len()).sum()).unwrap_or(0)
     }
 }
 

@@ -31,7 +31,20 @@ fn r3_04_the_cache_is_never_used_through_a_link_above_it() {
     junction(&data, &real);
     let root = data.join("bt-cache");
     let db = Db::open_in_memory().unwrap();
-    let it = media::upsert_bt_item(&db, &root, &NewBtItem { work_id: None, episode: Some(5), site: "feed".into(), title: "[G] x - 05".into(), parsed: serde_json::json!({}), source_url: "u".into(), info_hash: Some(hash.into()) }).unwrap();
+    let it = media::upsert_bt_item(
+        &db,
+        &root,
+        &NewBtItem {
+            work_id: None,
+            episode: Some(5),
+            site: "feed".into(),
+            title: "[G] x - 05".into(),
+            parsed: serde_json::json!({}),
+            source_url: "u".into(),
+            info_hash: Some(hash.into()),
+        },
+    )
+    .unwrap();
     media::set_bt_file(&db, it.id, hash, &root.join(hash), 0, "ep05.mkv", 16).unwrap();
     let it = media::bt_item(&db, it.id).unwrap();
     let saved = media::save_torrent(&root, hash, b"d8:announce0:e");

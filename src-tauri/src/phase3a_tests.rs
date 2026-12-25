@@ -212,7 +212,7 @@ fn watched_seconds_reach_the_plays_journal_entry() {
     pos(101.0);
     mpv.say(r#"{"event":"property-change","name":"pause","data":false}"#);
     pos(101.5); // 1.5
-    // a seek as mpv reports it: the target, then where it landed
+                // a seek as mpv reports it: the target, then where it landed
     mpv.say(r#"{"event":"seek"}"#);
     pos(699.5); // a jump: nothing
     mpv.say(r#"{"event":"playback-restart"}"#);

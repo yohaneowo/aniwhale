@@ -903,7 +903,7 @@ impl std::fmt::Debug for Job {
 fn key_of(item_id: &str, source_id: &str) -> u64 {
     // FNV-1a: a stable number, nothing secret
     let mut h: u64 = 0xcbf29ce484222325;
-    for b in item_id.bytes().chain([b'/']).chain(source_id.bytes()) {
+    for b in item_id.bytes().chain(*b"/").chain(source_id.bytes()) {
         h ^= b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
@@ -915,6 +915,7 @@ impl Job {
         Key::Theater(self.key)
     }
 
+    #[cfg(test)]
     pub fn plan_id(&self) -> &str {
         &self.plan.plan_id
     }
@@ -923,6 +924,7 @@ impl Job {
         self.note.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    #[cfg(test)]
     pub fn renewals(&self) -> u64 {
         self.renewals.load(Ordering::SeqCst)
     }
@@ -1637,7 +1639,8 @@ fn start(st: &AppState, db: &Db, job: &Arc<Job>, args: &PlayArgs, key: Key, mpv:
     if rows::pending_count(db)? > 0 {
         flush_pending_later(st);
     }
-    let kept = rows::take_resume_row(db, &job.snap.member_key, &job.item_id, &job.source_id, &job.uid, args.work_id, args.episode, &args.title).context("放映廳的續看位置讀不到，這次不播放")?;
+    let kept = rows::take_resume_row(db, &job.snap.member_key, &job.item_id, &job.source_id, &job.uid, args.work_id, args.episode, &args.title)
+        .context("放映廳的續看位置讀不到，這次不播放")?;
     let resume_from = player::resume_position(kept.0, kept.1, None);
     // the proxy: the identity checked before every upstream request; a stop
     // of its own stops the play
@@ -1998,4 +2001,3 @@ pub fn finish(st: &AppState, job: &Arc<Job>, exiting: bool) -> Option<String> {
         (n, k) => n.or(k),
     }
 }
-

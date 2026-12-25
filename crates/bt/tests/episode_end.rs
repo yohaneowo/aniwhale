@@ -43,12 +43,7 @@ const URL: &str = "http://127.0.0.1:50123/token/1/0/ep05.mkv";
 /// A process that stays alive (the mpv window left open). Killed by its own
 /// PID at the end of the test.
 fn lingering_player() -> std::process::Child {
-    std::process::Command::new("cmd")
-        .args(["/C", "ping", "-n", "60", "127.0.0.1"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap()
+    std::process::Command::new("cmd").args(["/C", "ping", "-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap()
 }
 
 fn kill(pid: u32) {

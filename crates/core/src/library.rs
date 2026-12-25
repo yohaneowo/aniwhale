@@ -42,10 +42,7 @@ pub fn episode_of(file_name: &str) -> Option<u32> {
 }
 
 pub fn is_video(p: &Path) -> bool {
-    p.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| VIDEO_EXT.contains(&e.to_ascii_lowercase().as_str()))
-        .unwrap_or(false)
+    p.extension().and_then(|e| e.to_str()).map(|e| VIDEO_EXT.contains(&e.to_ascii_lowercase().as_str())).unwrap_or(false)
 }
 
 /// One directory entry as the scanner sees it.
@@ -145,13 +142,7 @@ pub fn scan_with(db: &Db, folder_id: i64, list: Lister) -> Result<ScanReport> {
         }
         store::prune_files(db, folder_id, &keep, &unreadable)
     })?;
-    Ok(ScanReport {
-        folder_id,
-        files: found.len(),
-        with_episode,
-        removed,
-        unreadable: unreadable.iter().map(|p| p.to_string_lossy().to_string()).collect(),
-    })
+    Ok(ScanReport { folder_id, files: found.len(), with_episode, removed, unreadable: unreadable.iter().map(|p| p.to_string_lossy().to_string()).collect() })
 }
 
 #[cfg(test)]

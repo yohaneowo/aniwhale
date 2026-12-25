@@ -21,14 +21,24 @@ use anyhow::Result;
 /// cannot be done the take fails — the row stays the play's before, so its
 /// waiting position can still land; it is never lost by a take.
 #[allow(clippy::too_many_arguments)]
-pub fn take_resume_row(db: &Db, member_key: &str, item_id: &str, source_id: &str, job_uid: &str, work_id: Option<i64>, episode: Option<u32>, title: &str) -> Result<(Option<f64>, Option<f64>)> {
+pub fn take_resume_row(
+    db: &Db,
+    member_key: &str,
+    item_id: &str,
+    source_id: &str,
+    job_uid: &str,
+    work_id: Option<i64>,
+    episode: Option<u32>,
+    title: &str,
+) -> Result<(Option<f64>, Option<f64>)> {
     db.immediate(|| {
         let mut q = db.conn.prepare(
             "SELECT key, value FROM cache WHERE substr(key, 1, length(?1)) = ?1
                AND json_extract(value, '$.memberKey') = ?2 AND json_extract(value, '$.itemId') = ?3 AND json_extract(value, '$.sourceId') = ?4
              ORDER BY fetched_at",
         )?;
-        let waiting: Vec<(String, String)> = q.query_map(rusqlite::params![PENDING_PREFIX, member_key, item_id, source_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let waiting: Vec<(String, String)> =
+            q.query_map(rusqlite::params![PENDING_PREFIX, member_key, item_id, source_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         drop(q);
         for (key, value) in waiting {
             let v: serde_json::Value = serde_json::from_str(&value).unwrap_or_default();
@@ -137,10 +147,7 @@ pub fn apply_pending_after(db: &Db, after: &str) -> Result<(usize, String)> {
         let done = if member_key.is_empty() || item_id.is_empty() || source_id.is_empty() || uid.is_empty() {
             true // not one of ours: dropped
         } else {
-            match write_resume(db, &member_key, &item_id, &source_id, &uid, v["position"].as_f64(), v["duration"].as_f64()) {
-                Ok(_) => true,
-                Err(_) => false,
-            }
+            write_resume(db, &member_key, &item_id, &source_id, &uid, v["position"].as_f64(), v["duration"].as_f64()).is_ok()
         };
         if done {
             db.conn.execute("DELETE FROM cache WHERE key = ?1", [&key])?;
@@ -176,11 +183,9 @@ pub fn link_of(db: &Db, member_key: &str, work_id: i64) -> Result<Option<Link>> 
     use rusqlite::OptionalExtension;
     Ok(db
         .conn
-        .query_row(
-            "SELECT item_id, how FROM theater_links WHERE member_key = ?1 AND work_id = ?2",
-            rusqlite::params![member_key, work_id],
-            |r| Ok(Link { item_id: r.get(0)?, how: r.get(1)? }),
-        )
+        .query_row("SELECT item_id, how FROM theater_links WHERE member_key = ?1 AND work_id = ?2", rusqlite::params![member_key, work_id], |r| {
+            Ok(Link { item_id: r.get(0)?, how: r.get(1)? })
+        })
         .optional()?)
 }
 
@@ -220,10 +225,7 @@ pub fn set_episode_link(db: &Db, member_key: &str, work_id: i64, episode: u32, i
              ON CONFLICT (member_key, work_id, episode) DO UPDATE SET item_id = excluded.item_id, updated_at = excluded.updated_at",
             rusqlite::params![member_key, work_id, episode, id, crate::db::now()],
         )?,
-        None => db.conn.execute(
-            "DELETE FROM theater_episode_links WHERE member_key = ?1 AND work_id = ?2 AND episode = ?3",
-            rusqlite::params![member_key, work_id, episode],
-        )?,
+        None => db.conn.execute("DELETE FROM theater_episode_links WHERE member_key = ?1 AND work_id = ?2 AND episode = ?3", rusqlite::params![member_key, work_id, episode])?,
     };
     Ok(())
 }
@@ -361,7 +363,9 @@ mod tests {
         }
         take_resume_row(&db, M, ITEM, SRC, "z-good", None, None, "x").unwrap();
         keep_pending(&db, M, ITEM, SRC, "z-good", Some(720.0), Some(1400.0)).unwrap();
-        db.conn.execute_batch("CREATE TRIGGER test_refuse BEFORE UPDATE OF position_sec ON theater_items WHEN OLD.item_id LIKE 'stuck%' BEGIN SELECT RAISE(ABORT, 'refused'); END;").unwrap();
+        db.conn
+            .execute_batch("CREATE TRIGGER test_refuse BEFORE UPDATE OF position_sec ON theater_items WHEN OLD.item_id LIKE 'stuck%' BEGIN SELECT RAISE(ABORT, 'refused'); END;")
+            .unwrap();
         // the first batch: only entries that fail
         let (left, next) = apply_pending_after(&db, "").unwrap();
         assert_eq!(left, stuck + 1);

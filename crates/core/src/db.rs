@@ -401,9 +401,28 @@ pub const OLD_V2_SHAPE: &str = "資料庫是第 2 版，但是 3a 第 1 輪修�
 /// any of them from another connection fails with [`BUSY`] (see
 /// [`Db::set_session_guard`]); `cache` and `write_session` itself stay open.
 const GUARDED: &[&str] = &[
-    "works", "mappings", "folders", "files", "playback", "events", "write_plans", "write_log", "settings", "holds", "show_origins",
-    "show_rating_owed", "play_sessions", "bt_items", "media_keys", "danmaku", "bt_plays", "cache_trash", "watch_time",
-    "theater_links", "theater_episode_links", "theater_items",
+    "works",
+    "mappings",
+    "folders",
+    "files",
+    "playback",
+    "events",
+    "write_plans",
+    "write_log",
+    "settings",
+    "holds",
+    "show_origins",
+    "show_rating_owed",
+    "play_sessions",
+    "bt_items",
+    "media_keys",
+    "danmaku",
+    "bt_plays",
+    "cache_trash",
+    "watch_time",
+    "theater_links",
+    "theater_episode_links",
+    "theater_items",
 ];
 
 /// What a refused command says while Trakt is being written to.
@@ -510,7 +529,10 @@ impl std::fmt::Display for NotThisVersion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let first = self.files.first().map(|p| p.display().to_string()).unwrap_or_default();
         match self.newer {
-            Some(v) => write!(f, "偵測到較新版本（第 {v} 版）的資料庫，這一版（第 {SCHEMA_VERSION} 版）不能開它。請先把 {first} 移走或改名，再重新開啟（或改用較新版本的 anime-desktop）。")?,
+            Some(v) => write!(
+                f,
+                "偵測到較新版本（第 {v} 版）的資料庫，這一版（第 {SCHEMA_VERSION} 版）不能開它。請先把 {first} 移走或改名，再重新開啟（或改用較新版本的 anime-desktop）。"
+            )?,
             None => write!(f, "偵測到開發測試版的資料庫，請先把 {first} 移走或改名，再重新開啟。")?,
         }
         if self.files.len() > 1 {
@@ -1120,9 +1142,7 @@ impl Db {
     /// mark lands in the main file), check the mark, then switch to WAL.
     fn init(conn: Connection, lock_path: PathBuf) -> Result<Db> {
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
-        let mark = |c: &Connection| -> Result<(i32, i64)> {
-            Ok((c.query_row("PRAGMA application_id", [], |r| r.get(0))?, c.query_row("PRAGMA user_version", [], |r| r.get(0))?))
-        };
+        let mark = |c: &Connection| -> Result<(i32, i64)> { Ok((c.query_row("PRAGMA application_id", [], |r| r.get(0))?, c.query_row("PRAGMA user_version", [], |r| r.get(0))?)) };
         if mark(&conn)? == (0, 0) {
             conn.execute_batch("BEGIN EXCLUSIVE")?;
             let made = (|| -> Result<()> {
@@ -1215,17 +1235,11 @@ impl Db {
     // ------------------------------------------------------------ settings
 
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
-        Ok(self
-            .conn
-            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
-            .optional()?)
+        Ok(self.conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional()?)
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
-        )?;
+        self.conn.execute("INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, value])?;
         Ok(())
     }
 
@@ -1241,10 +1255,7 @@ impl Db {
     // ------------------------------------------------------------ cache
 
     pub fn cache_get(&self, key: &str) -> Result<Option<(String, String)>> {
-        Ok(self
-            .conn
-            .query_row("SELECT value, fetched_at FROM cache WHERE key = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?)
+        Ok(self.conn.query_row("SELECT value, fetched_at FROM cache WHERE key = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
     }
 
     pub fn cache_put(&self, key: &str, value: &str) -> Result<()> {
@@ -1268,13 +1279,7 @@ mod tests {
     use super::*;
 
     fn tables(db: &Db) -> Vec<String> {
-        db.conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .map(|r| r.unwrap())
-            .collect()
+        db.conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
     }
 
     /// One schema, marked as this app's, version 3 (phase 3d part 1); opening again changes nothing.
@@ -1285,9 +1290,30 @@ mod tests {
         let app: i32 = db.conn.query_row("PRAGMA application_id", [], |r| r.get(0)).unwrap();
         assert_eq!(app, APP_ID);
         for t in [
-            "works", "mappings", "folders", "files", "playback", "events", "write_plans", "write_log", "settings", "cache", "write_session", "holds",
-            "play_sessions", "show_origins", "show_rating_owed", "bt_items", "bt_plays", "cache_trash", "media_keys", "danmaku", "watch_time",
-            "theater_links", "theater_episode_links", "theater_items",
+            "works",
+            "mappings",
+            "folders",
+            "files",
+            "playback",
+            "events",
+            "write_plans",
+            "write_log",
+            "settings",
+            "cache",
+            "write_session",
+            "holds",
+            "play_sessions",
+            "show_origins",
+            "show_rating_owed",
+            "bt_items",
+            "bt_plays",
+            "cache_trash",
+            "media_keys",
+            "danmaku",
+            "watch_time",
+            "theater_links",
+            "theater_episode_links",
+            "theater_items",
         ] {
             assert!(tables(&db).contains(&t.to_string()), "missing table {t}");
         }
@@ -1649,9 +1675,7 @@ mod tests {
     #[test]
     fn plan_status_is_constrained() {
         let db = Db::open_in_memory().unwrap();
-        db.conn
-            .execute("INSERT INTO works(name, added_at, updated_at) VALUES ('x', 'n', 'n')", [])
-            .unwrap();
+        db.conn.execute("INSERT INTO works(name, added_at, updated_at) VALUES ('x', 'n', 'n')", []).unwrap();
         let bad = db.conn.execute(
             "INSERT INTO write_plans(work_id, created_at, status, target_json, ops_json, notes_json, book_json, hash)
              VALUES (1, 'n', 'sent_anyway', '{}', '[]', '[]', '{}', 'h')",
@@ -1674,7 +1698,11 @@ mod tests {
         let c = Connection::open(path).unwrap();
         c.execute("INSERT INTO folders(id, path, work_id, added_at) VALUES (1, ?1, 1, 'n')", [dir.to_string_lossy()]).unwrap();
         c.execute("INSERT INTO files(id, folder_id, path, size, episode, parsed_json, seen_at) VALUES (5, 1, ?1, 10, 4, '{}', 'n')", [file.to_string_lossy()]).unwrap();
-        c.execute("INSERT INTO play_sessions(token, file_id, work_id, path, size, mtime, started_at) VALUES ('tok1', 5, 1, ?1, 10, ?2, 'n')", params![file.to_string_lossy(), mtime]).unwrap();
+        c.execute(
+            "INSERT INTO play_sessions(token, file_id, work_id, path, size, mtime, started_at) VALUES ('tok1', 5, 1, ?1, 10, ?2, 'n')",
+            params![file.to_string_lossy(), mtime],
+        )
+        .unwrap();
         let entry = crate::journal::Entry {
             token: "tok1".into(),
             kind: crate::journal::PlayKind::File,
@@ -1722,7 +1750,10 @@ mod tests {
         let db = open_at_start(&path, &plays).unwrap();
         let journal = crate::journal::Journal::new(&plays);
         let recovered = crate::journal::recover(&db, &journal).unwrap();
-        assert!(matches!(recovered.as_slice(), [a] if a.token == "tok1" && matches!(a.end, crate::store::PlayEnd::Recorded { work_id: 1, episode: 4, watched: true })), "{recovered:?}");
+        assert!(
+            matches!(recovered.as_slice(), [a] if a.token == "tok1" && matches!(a.end, crate::store::PlayEnd::Recorded { work_id: 1, episode: 4, watched: true })),
+            "{recovered:?}"
+        );
         let count = |c: &Connection, t: &str| -> i64 { c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0)).unwrap() };
         assert_eq!((count(&db.conn, "events"), count(&db.conn, "play_sessions")), (1, 0), "recorded once in version 2");
         assert!(journal.all().is_empty() && files_of(&plays).is_empty(), "the journal was given and removed");

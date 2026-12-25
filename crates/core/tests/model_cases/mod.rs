@@ -80,7 +80,10 @@ pub fn run(cases: &[Case]) -> Summary {
         if ok {
             s.matched += 1;
         } else {
-            s.mismatches.push(format!("#{} {}\n  expected {:?} origin {:?}\n  got      {:?} origin {:?}\n  notes {:?}", c.id, c.desc, c.expected, c.expected_origin, p1.ops, origin1, p1.notes));
+            s.mismatches.push(format!(
+                "#{} {}\n  expected {:?} origin {:?}\n  got      {:?} origin {:?}\n  notes {:?}",
+                c.id, c.desc, c.expected, c.expected_origin, p1.ops, origin1, p1.notes
+            ));
         }
         let t2 = apply(&c.trakt, &p1.ops);
         // an in-app season rating written in run 1 leaves the show rating owed

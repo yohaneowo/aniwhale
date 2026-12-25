@@ -61,19 +61,18 @@ pub fn season_facts(seasons: &[Season], show_status: Option<&str>, season: u32, 
         return SeasonFacts { trakt_season_eps: None, trakt_aired: None, status: AirStatus::Unknown };
     };
     let listed: BTreeSet<u32> = s.episodes.iter().map(|e| e.number).collect();
-    let aired: BTreeSet<u32> =
-        s.episodes.iter().filter(|e| e.first_aired.as_deref().is_some_and(|a| aired_before(a, now))).map(|e| e.number).collect();
+    let aired: BTreeSet<u32> = s.episodes.iter().filter(|e| e.first_aired.as_deref().is_some_and(|a| aired_before(a, now))).map(|e| e.number).collect();
     let last = unit_eps.map(|u| episode_start + u.max(1) - 1);
-    let in_unit = |n: u32| n >= episode_start && last.map_or(true, |l| n <= l);
+    let in_unit = |n: u32| n >= episode_start && last.is_none_or(|l| n <= l);
     let recent_from = now - Duration::days(AIRING_WINDOW_DAYS);
-    let airs_now = s.episodes.iter().any(|e| {
-        in_unit(e.number) && e.first_aired.as_deref().and_then(|a| DateTime::parse_from_rfc3339(a).ok()).is_some_and(|a| a.with_timezone(&Utc) >= recent_from)
-    });
+    let airs_now = s
+        .episodes
+        .iter()
+        .any(|e| in_unit(e.number) && e.first_aired.as_deref().and_then(|a| DateTime::parse_from_rfc3339(a).ok()).is_some_and(|a| a.with_timezone(&Utc) >= recent_from));
     // only a date that parses and lies ahead: an empty or unreadable one is
     // no evidence of anything (review 3H7)
-    let future = s.episodes.iter().any(|e| {
-        in_unit(e.number) && e.first_aired.as_deref().and_then(|a| DateTime::parse_from_rfc3339(a).ok()).is_some_and(|a| a.with_timezone(&Utc) > now)
-    });
+    let future =
+        s.episodes.iter().any(|e| in_unit(e.number) && e.first_aired.as_deref().and_then(|a| DateTime::parse_from_rfc3339(a).ok()).is_some_and(|a| a.with_timezone(&Utc) > now));
     let closed = show_status.is_some_and(|st| matches!(st, "ended" | "canceled"))
         || seasons.iter().any(|o| o.number > season && o.episodes.iter().any(|e| e.first_aired.as_deref().is_some_and(|a| aired_before(a, now))));
     let status = match last {
@@ -180,7 +179,7 @@ pub fn compute_mapping(db: &Db, trakt: &Trakt, tables: &Tables, work_id: i64, fo
         match found.as_ref().map(|f| (f.first(), ids.len())) {
             None => {}
             Some((Some(c), 1)) => {
-                if matches!(verdict, DateVerdict::Uncertain { .. } | DateVerdict::MovieYear { .. } | DateVerdict::NotFound) && want.map_or(true, |k| k == c.kind) {
+                if matches!(verdict, DateVerdict::Uncertain { .. } | DateVerdict::MovieYear { .. } | DateVerdict::NotFound) && want.is_none_or(|k| k == c.kind) {
                     let sdate = subject.date.as_deref().and_then(parse_date);
                     checked = match check(trakt, c, sdate, subject.eps, want == Some(Kind::Show)) {
                         Ok(x) => x,
@@ -193,9 +192,7 @@ pub fn compute_mapping(db: &Db, trakt: &Trakt, tables: &Tables, work_id: i64, fo
                 }
                 table = TableInput::Hint(mapping::TableHint { kind: c.kind, id: c.trakt_id, season: h.season, source: h.source.to_string() });
             }
-            Some((None, _)) => {
-                table = TableInput::Unresolved(format!("{} 對照表的候選（TMDB {} {}）在 Trakt 找不到對應條目", h.source, h.kind.as_str(), h.tmdb_id))
-            }
+            Some((None, _)) => table = TableInput::Unresolved(format!("{} 對照表的候選（TMDB {} {}）在 Trakt 找不到對應條目", h.source, h.kind.as_str(), h.tmdb_id)),
             Some((Some(_), n)) => table = TableInput::Unresolved(format!("{} 對照表的候選（TMDB {}）在 Trakt 對到 {n} 個條目", h.source, h.tmdb_id)),
         }
     }
@@ -205,11 +202,8 @@ pub fn compute_mapping(db: &Db, trakt: &Trakt, tables: &Tables, work_id: i64, fo
         r.status = MapStatus::Uncertain;
         r.reasons.push(log.incomplete_reason());
     }
-    let candidates: Vec<serde_json::Value> = log
-        .checked
-        .iter()
-        .map(|(c, why)| json!({"kind": c.kind, "trakt_id": c.trakt_id, "slug": c.slug, "title": c.title, "year": c.year, "why": why}))
-        .collect();
+    let candidates: Vec<serde_json::Value> =
+        log.checked.iter().map(|(c, why)| json!({"kind": c.kind, "trakt_id": c.trakt_id, "slug": c.slug, "title": c.title, "year": c.year, "why": why})).collect();
     let table_json = match &table {
         TableInput::Hint(t) => json!(t),
         _ => serde_json::Value::Null,
@@ -309,11 +303,7 @@ pub fn plan_for(db: &Db, account: &str, work_id: i64, m: &Mapping, t: &TraktStat
     store::resolve_holds(db, account, m, t, before)?;
     let held: BTreeSet<String> = store::holds_of(db, account, m.kind, m.trakt_id)?.into_iter().map(|h| h.item).collect();
     let owed = m.kind == Kind::Show && store::show_rating_owed(db, account, m.trakt_id)?;
-    let o = Options {
-        write_show_rating: store::show_rating_write(db)?,
-        origin: store::show_origin(db, account, m.trakt_id)?,
-        show_rating_owed: owed,
-    };
+    let o = Options { write_show_rating: store::show_rating_write(db)?, origin: store::show_origin(db, account, m.trakt_id)?, show_rating_owed: owed };
     let mut p = plan(m, t, None, &store::events(db, work_id)?, &o);
     let rating_op = p.ops.iter().any(|op| op.atoms().iter().any(|a| matches!(a.hold_key(), Some(k) if k.starts_with("rating:"))));
     let rating_held = held.iter().any(|k| k.starts_with("rating:"));
@@ -344,7 +334,10 @@ fn compute_ops(db: &Db, trakt: &Trakt, work_id: i64) -> Result<std::result::Resu
     };
     let row = refresh_season(db, trakt, work_id)?.unwrap_or(row);
     if !row.status.can_write() {
-        return Ok(Err(format!("自動對照有疑問，要先在作品頁確認對照：{}", row.reasons.iter().filter(|r| r.starts_with("自動對照改成待確認")).cloned().collect::<Vec<_>>().join("；"))));
+        return Ok(Err(format!(
+            "自動對照有疑問，要先在作品頁確認對照：{}",
+            row.reasons.iter().filter(|r| r.starts_with("自動對照改成待確認")).cloned().collect::<Vec<_>>().join("；")
+        )));
     }
     let Some(m) = store::model_mapping(&w, &row) else { return Ok(Err("對照缺 Trakt 條目".into())) };
     // what this read-back can speak for: the state right before it is taken (5H4)
@@ -491,7 +484,9 @@ mod tests {
         use crate::http::{json_response, Recorder};
         let db = Db::open_in_memory().unwrap();
         let id = store::upsert_work(&db, &store::NewWork { bgm_id: Some(77), name: "新番".into(), ..Default::default() }).unwrap();
-        let http = Recorder::new(|_| json_response(200, json!({"id": 77, "name": "新番", "name_cn": "", "date": "2026-10-05", "platform": "TV", "eps": 12, "total_episodes": 12, "images": {}})));
+        let http = Recorder::new(|_| {
+            json_response(200, json!({"id": 77, "name": "新番", "name_cn": "", "date": "2026-10-05", "platform": "TV", "eps": 12, "total_episodes": 12, "images": {}}))
+        });
         assert!(refresh_work_info(&db, &http, id).unwrap());
         assert_eq!(store::work(&db, id).unwrap().eps, Some(12));
         let n = http.requests().len();

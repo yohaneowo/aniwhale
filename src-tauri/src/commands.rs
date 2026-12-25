@@ -19,8 +19,8 @@ use anime_core::player;
 use anime_core::store::{self, FileRow, Folder, MappingRow, Shelf, StoredPlan, Work, WriteLogRow};
 use anime_core::sync::{self, Prepared};
 use anime_core::trakt::auth::callback_addr;
-use anime_core::trakt::{client_id_or_builtin, redirect_or_default, saved_client_id};
 use anime_core::trakt::write::{bodies, Body};
+use anime_core::trakt::{client_id_or_builtin, redirect_or_default, saved_client_id};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -281,9 +281,8 @@ pub struct Calendar {
 pub fn calendar(state: State<AppState>, refresh: bool) -> R<Calendar> {
     let db = db!(state);
     let cached = db.cache_get(CALENDAR_KEY).map_err(err)?;
-    let fresh_enough = cached.as_ref().is_some_and(|(_, at)| {
-        chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|t| chrono::Utc::now().signed_duration_since(t).num_hours() < CALENDAR_TTL_HOURS)
-    });
+    let fresh_enough =
+        cached.as_ref().is_some_and(|(_, at)| chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|t| chrono::Utc::now().signed_duration_since(t).num_hours() < CALENDAR_TTL_HOURS));
     if !refresh && fresh_enough {
         let (v, at) = cached.unwrap();
         return Ok(Calendar { fetched_at: at, days: serde_json::from_str(&v).map_err(|e| e.to_string())?, stale: false });
@@ -372,21 +371,11 @@ pub fn work_detail(state: State<AppState>, id: i64) -> R<WorkDetail> {
     let max_file_ep = files.iter().filter_map(|f| f.episode).max().unwrap_or(0);
     let max_watched = watched.iter().max().copied().unwrap_or(0);
     let n = work.eps.unwrap_or(0).max(max_file_ep).max(max_watched);
-    let episodes = (1..=n)
-        .map(|ep| EpisodeRow { ep, watched: watched.contains(&ep), files: files.iter().filter(|f| f.episode == Some(ep)).cloned().collect() })
-        .collect();
+    let episodes = (1..=n).map(|ep| EpisodeRow { ep, watched: watched.contains(&ep), files: files.iter().filter(|f| f.episode == Some(ep)).cloned().collect() }).collect();
     let other_files = files.iter().filter(|f| f.episode.is_none()).cloned().collect();
     let folders = store::folders(&db).map_err(err)?.into_iter().filter(|f| f.work_id == Some(id)).collect();
     let plans = store::plans_of_work(&db, id, 10).map_err(err)?.into_iter().map(|p| plan_view(&work, p)).collect();
-    Ok(WorkDetail {
-        mapping: store::mapping(&db, id).map_err(err)?,
-        rating: store::local_rating(&db, id).map_err(err)?,
-        work,
-        episodes,
-        other_files,
-        folders,
-        plans,
-    })
+    Ok(WorkDetail { mapping: store::mapping(&db, id).map_err(err)?, rating: store::local_rating(&db, id).map_err(err)?, work, episodes, other_files, folders, plans })
 }
 
 #[tauri::command(async)]

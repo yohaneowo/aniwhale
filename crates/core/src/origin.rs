@@ -167,9 +167,7 @@ pub fn show_origin(db: &Db, account: &str, show_id: u64) -> Result<ShowOrigin> {
     let row = |acc: &str| -> Result<Option<(String, Option<i64>)>> {
         Ok(db
             .conn
-            .query_row("SELECT state, value FROM show_origins WHERE account_id = ?1 AND show_id = ?2", params![acc, show_id as i64], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row("SELECT state, value FROM show_origins WHERE account_id = ?1 AND show_id = ?2", params![acc, show_id as i64], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?)
     };
     let mine = if account.is_empty() { None } else { row(account)? };
@@ -185,11 +183,7 @@ pub fn show_origin(db: &Db, account: &str, show_id: u64) -> Result<ShowOrigin> {
 fn waiting(db: &Db, account: &str, show_id: u64) -> Result<bool> {
     Ok(db
         .conn
-        .query_row(
-            "SELECT 1 FROM show_origins WHERE account_id = ?1 AND show_id = ?2 AND pending IS NOT NULL",
-            params![account, show_id as i64],
-            |_| Ok(()),
-        )
+        .query_row("SELECT 1 FROM show_origins WHERE account_id = ?1 AND show_id = ?2 AND pending IS NOT NULL", params![account, show_id as i64], |_| Ok(()))
         .optional()?
         .is_some())
 }
@@ -198,11 +192,7 @@ fn waiting(db: &Db, account: &str, show_id: u64) -> Result<bool> {
 fn waits_on(db: &Db, account: &str, show_id: u64, request_id: &str) -> Result<Option<Pending>> {
     let p: Option<String> = db
         .conn
-        .query_row(
-            "SELECT pending FROM show_origins WHERE account_id = ?1 AND show_id = ?2 AND request_id = ?3",
-            params![account, show_id as i64, request_id],
-            |r| r.get(0),
-        )
+        .query_row("SELECT pending FROM show_origins WHERE account_id = ?1 AND show_id = ?2 AND request_id = ?3", params![account, show_id as i64, request_id], |r| r.get(0))
         .optional()?;
     Ok(p.as_deref().and_then(Pending::parse))
 }
@@ -544,7 +534,7 @@ mod tests {
         on_send(&db, "me", 5, "r1", Step::FirstOverwrite(ShowOrigin::Value(5))).unwrap();
         store::add_hold(&db, "me", &target(), &Atom::ShowRating { value: 8 }, "unknown", 1, 1, "r1").unwrap();
         let one = store::before_read(&db, "me", Kind::Show, 5).unwrap(); // window one, right before it reads Trakt (8)
-        // window two: its read-back shows 8, then the restore of 5 gets a 503
+                                                                         // window two: its read-back shows 8, then the restore of 5 gets a 503
         let two = store::before_read(&db, "me", Kind::Show, 5).unwrap();
         assert_eq!(store::resolve_holds(&db, "me", &m, &t(Some(8), None), &two).unwrap(), 1);
         on_send(&db, "me", 5, "r2", Step::Restore).unwrap();

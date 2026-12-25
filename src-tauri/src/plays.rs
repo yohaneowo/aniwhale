@@ -506,7 +506,12 @@ fn finish(st: &AppState, a: &Arc<Active>, cause: Cause, seeding: Option<(Option<
             if p.switched {
                 add_note(&mut ev, "mpv 視窗裡換成了別的影片：只記換片前這個檔案的進度".into());
             }
-            sample = Sample { position: p.position.or(sample.position), duration: p.duration.or(sample.duration), percent: p.watched_percent(), watched_sec: p.watched_sec.max(sample.watched_sec) };
+            sample = Sample {
+                position: p.position.or(sample.position),
+                duration: p.duration.or(sample.duration),
+                percent: p.watched_percent(),
+                watched_sec: p.watched_sec.max(sample.watched_sec),
+            };
         }
         Cause::Player(Err(e)) => ev.error = Some(err(e)),
         Cause::BtOff => add_note(&mut ev, "BT 關掉了，這次播放到此為止（記到最後的進度）".into()),
@@ -809,7 +814,15 @@ pub(crate) mod tests {
         let it = media::upsert_bt_item(
             &db,
             &st.cache_root,
-            &NewBtItem { work_id: Some(w), episode: Some(3), site: "feed".into(), title: "[G] テスト - 03".into(), parsed: serde_json::json!({}), source_url: "u".into(), info_hash: None },
+            &NewBtItem {
+                work_id: Some(w),
+                episode: Some(3),
+                site: "feed".into(),
+                title: "[G] テスト - 03".into(),
+                parsed: serde_json::json!({}),
+                source_url: "u".into(),
+                info_hash: None,
+            },
         )
         .unwrap();
         let token = media::bt_begin_play(&db, &it, PlaySource::Cache).unwrap();
@@ -956,7 +969,15 @@ pub(crate) mod tests {
         let it = media::upsert_bt_item(
             &db,
             &st.cache_root,
-            &NewBtItem { work_id: Some(w), episode: Some(3), site: "feed".into(), title: "[G] テスト - 03".into(), parsed: serde_json::json!({}), source_url: "u".into(), info_hash: None },
+            &NewBtItem {
+                work_id: Some(w),
+                episode: Some(3),
+                site: "feed".into(),
+                title: "[G] テスト - 03".into(),
+                parsed: serde_json::json!({}),
+                source_url: "u".into(),
+                info_hash: None,
+            },
         )
         .unwrap();
         let dir = std::path::PathBuf::from(&it.dir);
@@ -995,7 +1016,15 @@ pub(crate) mod tests {
         let it = media::upsert_bt_item(
             &db,
             &st.cache_root,
-            &NewBtItem { work_id: Some(w), episode: Some(3), site: "feed".into(), title: "[G] テスト - 03".into(), parsed: serde_json::json!({}), source_url: "u".into(), info_hash: None },
+            &NewBtItem {
+                work_id: Some(w),
+                episode: Some(3),
+                site: "feed".into(),
+                title: "[G] テスト - 03".into(),
+                parsed: serde_json::json!({}),
+                source_url: "u".into(),
+                info_hash: None,
+            },
         )
         .unwrap();
         let dir = std::path::PathBuf::from(&it.dir);

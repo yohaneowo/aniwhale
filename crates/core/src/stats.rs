@@ -256,7 +256,11 @@ pub fn parse_history(items: &[Value]) -> (Vec<HistoryItem>, u32) {
             let watched_at = date(&it["watched_at"])?;
             let (key, title) = match it["type"].as_str()? {
                 "episode" => (
-                    ItemKey::Episode { show: it["show"]["ids"]["trakt"].as_u64()?, season: it["episode"]["season"].as_u64()? as u32, number: it["episode"]["number"].as_u64()? as u32 },
+                    ItemKey::Episode {
+                        show: it["show"]["ids"]["trakt"].as_u64()?,
+                        season: it["episode"]["season"].as_u64()? as u32,
+                        number: it["episode"]["number"].as_u64()? as u32,
+                    },
                     it["show"]["title"].as_str().unwrap_or("").to_string(),
                 ),
                 "movie" => (ItemKey::Movie { movie: it["movie"]["ids"]["trakt"].as_u64()? }, it["movie"]["title"].as_str().unwrap_or("").to_string()),
@@ -280,7 +284,10 @@ pub fn parse_ratings(items: &[Value], kind: Kind) -> Vec<RatingItem> {
             let rating = it["rating"].as_u64()? as u8;
             let rated_at = date(&it["rated_at"])?;
             let (key, title) = match kind {
-                Kind::Show => (RatingKey::Season { show: it["show"]["ids"]["trakt"].as_u64()?, season: it["season"]["number"].as_u64()? as u32 }, it["show"]["title"].as_str().unwrap_or("").to_string()),
+                Kind::Show => (
+                    RatingKey::Season { show: it["show"]["ids"]["trakt"].as_u64()?, season: it["season"]["number"].as_u64()? as u32 },
+                    it["show"]["title"].as_str().unwrap_or("").to_string(),
+                ),
                 Kind::Movie => (RatingKey::Movie { movie: it["movie"]["ids"]["trakt"].as_u64()? }, it["movie"]["title"].as_str().unwrap_or("").to_string()),
             };
             Some(RatingItem { key, rating, rated_at, title })
@@ -314,10 +321,15 @@ pub fn save_snapshot(db: &Db, s: &Snapshot) -> Result<()> {
 pub enum Refresh {
     NotLoggedIn,
     /// Trakt was asked less than [`CHECK_INTERVAL`] ago; nothing sent
-    Throttled { next_in_secs: i64 },
+    Throttled {
+        next_in_secs: i64,
+    },
     /// `last_activities` show nothing new since the snapshot
     Unchanged,
-    Updated { history: usize, ratings: usize },
+    Updated {
+        history: usize,
+        ratings: usize,
+    },
     /// the login changed (another account, a logout, a new login) while
     /// Trakt was being read: nothing of what was read is kept (3b fix 1, H1)
     SessionChanged,
@@ -620,7 +632,8 @@ pub fn shelf_works(db: &Db) -> Result<Vec<ShelfWork>> {
         let row = store::mapping(db, w.id)?;
         let mapping_status = row.as_ref().map(|m| m.status);
         // the planner's own view of the mapping, so the statistics follow the same cut (H5)
-        let mapping = row.as_ref().filter(|m| m.status.can_write()).and_then(|m| Some(Mapped::of(&store::model_mapping(&w, m)?, Some(m.updated_at.clone()).filter(|s| !s.is_empty()))));
+        let mapping =
+            row.as_ref().filter(|m| m.status.can_write()).and_then(|m| Some(Mapped::of(&store::model_mapping(&w, m)?, Some(m.updated_at.clone()).filter(|s| !s.is_empty()))));
         let movie = crate::mapping::MOVIE_PLATFORMS.contains(&w.platform.as_str()) || mapping.as_ref().is_some_and(|m| m.kind == Kind::Movie);
         let eps = if movie { Some(1) } else { w.eps };
         let local_watched = store::watched_episodes(db, w.id)?;
@@ -629,7 +642,16 @@ pub fn shelf_works(db: &Db) -> Result<Vec<ShelfWork>> {
             .filter(|e| matches!(e.event, crate::model::EpisodeEvent::Progress(_) | crate::model::EpisodeEvent::MarkWatched))
             .filter_map(|e| e.at.and_then(|a| DateTime::parse_from_rfc3339(&a).ok()).map(|t| t.to_utc()))
             .max();
-        out.push(ShelfWork { id: w.id, title: if w.name_cn.is_empty() { w.name.clone() } else { w.name_cn.clone() }, shelf: w.shelf, eps, mapping, mapping_status, local_watched, last_local_at });
+        out.push(ShelfWork {
+            id: w.id,
+            title: if w.name_cn.is_empty() { w.name.clone() } else { w.name_cn.clone() },
+            shelf: w.shelf,
+            eps,
+            mapping,
+            mapping_status,
+            local_watched,
+            last_local_at,
+        });
     }
     Ok(out)
 }
@@ -1117,7 +1139,17 @@ mod tests {
 
     /// A finished season with no cut (the planner would write every episode of the unit).
     fn mapped(trakt_id: u64, season: u32, episode_start: u32, aired: Option<Vec<u32>>) -> Mapped {
-        Mapped { kind: Kind::Show, trakt_id, season, episode_start, aired: aired.map(|a| a.into_iter().collect()), keep: None, writable: true, finished_air: true, aired_as_of: None }
+        Mapped {
+            kind: Kind::Show,
+            trakt_id,
+            season,
+            episode_start,
+            aired: aired.map(|a| a.into_iter().collect()),
+            keep: None,
+            writable: true,
+            finished_air: true,
+            aired_as_of: None,
+        }
     }
 
     fn mapped_movie(trakt_id: u64) -> Mapped {
@@ -1155,7 +1187,15 @@ mod tests {
         assert_eq!(Range::Season.previous(jan).unwrap(), (at("2025-09-30T16:00:00Z"), at("2025-12-31T16:00:00Z")));
         // plays at the boundary
         let w = work(1, "A", Some(Shelf::Watching), Some(12), Some(mapped(42, 1, 1, None)));
-        let s = snapshot(vec![ep(1, 42, 1, 1, "2026-09-30T15:59:59Z"), ep(2, 42, 1, 2, "2026-09-30T16:00:00Z"), ep(3, 42, 1, 3, "2026-12-31T15:59:59Z"), ep(4, 42, 1, 4, "2026-12-31T16:00:00Z")], vec![]);
+        let s = snapshot(
+            vec![
+                ep(1, 42, 1, 1, "2026-09-30T15:59:59Z"),
+                ep(2, 42, 1, 2, "2026-09-30T16:00:00Z"),
+                ep(3, 42, 1, 3, "2026-12-31T15:59:59Z"),
+                ep(4, 42, 1, 4, "2026-12-31T16:00:00Z"),
+            ],
+            vec![],
+        );
         let d = build(Range::Season, Scope::Shelf, Some(&s), &[w]);
         assert_eq!(d.episodes.distinct, 2, "episodes 2 and 3 are this season's");
         assert_eq!(d.episodes.previous, Some(1), "episode 1 is last season's");
@@ -1170,7 +1210,16 @@ mod tests {
     #[test]
     fn distinct_episodes_with_rewatches_beside_and_movies_apart() {
         let w = work(1, "A", Some(Shelf::Watching), Some(12), Some(mapped(42, 1, 1, None)));
-        let m = ShelfWork { id: 2, title: "M".into(), shelf: Some(Shelf::Watched), eps: Some(1), mapping: Some(mapped_movie(9)), mapping_status: Some(MapStatus::Manual), local_watched: BTreeSet::new(), last_local_at: None };
+        let m = ShelfWork {
+            id: 2,
+            title: "M".into(),
+            shelf: Some(Shelf::Watched),
+            eps: Some(1),
+            mapping: Some(mapped_movie(9)),
+            mapping_status: Some(MapStatus::Manual),
+            local_watched: BTreeSet::new(),
+            last_local_at: None,
+        };
         let s = snapshot(
             vec![
                 ep(1, 42, 1, 1, "2026-10-05T12:00:00Z"),
@@ -1218,7 +1267,13 @@ mod tests {
         let all = build(Range::Season, Scope::AllTrakt, Some(&s), std::slice::from_ref(&w));
         assert_eq!((all.episodes.distinct, all.episodes.movies), (5, 1));
         let items: Vec<String> = all.bars.iter().flat_map(|b| b.items.clone()).collect();
-        assert!(items.contains(&"A2 第 1 集".to_string()) && items.contains(&"show42 S2E12".to_string()) && items.contains(&"show77 S1E1".to_string()) && items.contains(&"movie5（電影）".to_string()), "{items:?}");
+        assert!(
+            items.contains(&"A2 第 1 集".to_string())
+                && items.contains(&"show42 S2E12".to_string())
+                && items.contains(&"show77 S1E1".to_string())
+                && items.contains(&"movie5（電影）".to_string()),
+            "{items:?}"
+        );
         assert_eq!(all.progress.len(), 1, "progress stays the shelf's in both scopes");
         assert_eq!(all.progress[0].watched, 1);
     }
@@ -1240,7 +1295,15 @@ mod tests {
         assert_eq!((p.watched, p.total, p.aired, p.behind, p.pending, p.counted), (2, Some(12), Some(6), Some(4), 2, true));
         assert_eq!(p.last_at, Some(at("2026-11-28T12:00:00Z")), "the local mark is the newest activity");
         // once Trakt has them (the diff was written and the history read again) nothing waits
-        let s2 = snapshot(vec![ep(1, 42, 1, 1, "2026-10-05T12:00:00Z"), ep(2, 42, 1, 2, "2026-10-06T12:00:00Z"), ep(3, 42, 1, 3, "2026-11-28T12:00:00Z"), ep(4, 42, 1, 4, "2026-11-28T12:30:00Z")], vec![]);
+        let s2 = snapshot(
+            vec![
+                ep(1, 42, 1, 1, "2026-10-05T12:00:00Z"),
+                ep(2, 42, 1, 2, "2026-10-06T12:00:00Z"),
+                ep(3, 42, 1, 3, "2026-11-28T12:00:00Z"),
+                ep(4, 42, 1, 4, "2026-11-28T12:30:00Z"),
+            ],
+            vec![],
+        );
         let d2 = build(Range::Season, Scope::Shelf, Some(&s2), &[w]);
         assert_eq!((d2.episodes.distinct, d2.pending_sync, d2.progress[0].pending, d2.progress[0].behind), (4, 0, 0, Some(2)));
     }
@@ -1406,7 +1469,10 @@ mod tests {
         let m = parse_ratings(&[json!({"rating": 7, "rated_at": "2026-10-05T12:00:00Z", "movie": {"title": "M", "ids": {"trakt": 9}}})], Kind::Movie);
         assert_eq!(m[0].key, RatingKey::Movie { movie: 9 });
         let a = parse_activities(&json!({"episodes": {"watched_at": "e"}, "movies": {"watched_at": "m", "rated_at": "mr"}, "seasons": {"rated_at": "sr"}}));
-        assert_eq!(a, Activities { episodes_watched_at: Some("e".into()), movies_watched_at: Some("m".into()), seasons_rated_at: Some("sr".into()), movies_rated_at: Some("mr".into()) });
+        assert_eq!(
+            a,
+            Activities { episodes_watched_at: Some("e".into()), movies_watched_at: Some("m".into()), seasons_rated_at: Some("sr".into()), movies_rated_at: Some("mr".into()) }
+        );
         // the snapshot survives the cache (JSON) unchanged
         let s = snapshot(h, r);
         let back: Snapshot = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
@@ -1528,7 +1594,10 @@ mod tests {
         // the resume points: episode 2 at 30 % only (1 % is below the floor, 92 % is watched)
         let r = resume_points(&db, RESUME_LIMIT).unwrap();
         assert_eq!(r.len(), 1, "{r:?}");
-        assert_eq!((r[0].work_id, r[0].title.as_str(), r[0].episode, r[0].position_sec, r[0].percent, &r[0].source), (Some(w), "測試", Some(2), 400.0, 30.0, &ResumeSource::File { file_id: f2 }));
+        assert_eq!(
+            (r[0].work_id, r[0].title.as_str(), r[0].episode, r[0].position_sec, r[0].percent, &r[0].source),
+            (Some(w), "測試", Some(2), 400.0, 30.0, &ResumeSource::File { file_id: f2 })
+        );
         // the dashboard from these: episode 1 waits for 待確認寫入; episode 4 is not on Trakt's list yet (aired 1–3), so it waits for Trakt (H5)
         let d = dashboard(Range::Season, Scope::Shelf, Inputs { snapshot: None, works: &works, resume: r, now: now(), logged_in: true });
         assert_eq!((d.pending_sync, d.progress[0].pending, d.progress[0].unlisted, d.progress[0].aired, d.resume.len()), (1, 1, 1, Some(3), 1));

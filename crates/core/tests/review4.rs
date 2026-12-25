@@ -40,10 +40,8 @@ struct OnShowRating {
 impl Http for OnShowRating {
     fn send(&self, r: &Request) -> anyhow::Result<Response> {
         let body = r.body.clone().unwrap_or_default();
-        let hit = r.method == Method::Post
-            && r.url.ends_with("/sync/ratings")
-            && body["shows"][0]["rating"].as_u64() == Some(self.value)
-            && self.once.swap(false, Ordering::SeqCst);
+        let hit =
+            r.method == Method::Post && r.url.ends_with("/sync/ratings") && body["shows"][0]["rating"].as_u64() == Some(self.value) && self.once.swap(false, Ordering::SeqCst);
         if !hit {
             return Ok(self.fake.answer(r));
         }
@@ -163,9 +161,7 @@ fn h4_2_a_restore_whose_origin_could_not_be_forgotten_keeps_its_hold() {
     try_sync(&w.db, &w.trakt, work);
     rate(&w.db, work, None);
     let p = prepare(&w.db, &w.trakt, work);
-    w.db.conn
-        .execute_batch("CREATE TEMP TRIGGER keep_origin BEFORE DELETE ON main.show_origins BEGIN SELECT RAISE(FAIL, 'injected'); END;")
-        .unwrap();
+    w.db.conn.execute_batch("CREATE TEMP TRIGGER keep_origin BEFORE DELETE ON main.show_origins BEGIN SELECT RAISE(FAIL, 'injected'); END;").unwrap();
     let _ = confirm_live(&w.db, &w.trakt, &p);
     w.db.conn.execute_batch("DROP TRIGGER keep_origin;").unwrap();
     assert_eq!(w.fake.show_rating(803), Some(5), "Trakt stored the restore");
@@ -188,9 +184,7 @@ fn h4_s_a_refused_first_overwrite_is_withdrawn_with_its_journal_entry() {
     let t = on_show_rating(&w, 8, Act::Fail(422));
     rate(&w.db, work, Some(8));
     let p = prepare(&w.db, &t, work);
-    w.db.conn
-        .execute_batch("CREATE TEMP TRIGGER keep_origin BEFORE DELETE ON main.show_origins BEGIN SELECT RAISE(FAIL, 'injected'); END;")
-        .unwrap();
+    w.db.conn.execute_batch("CREATE TEMP TRIGGER keep_origin BEFORE DELETE ON main.show_origins BEGIN SELECT RAISE(FAIL, 'injected'); END;").unwrap();
     let _ = confirm_live(&w.db, &t, &p);
     w.db.conn.execute_batch("DROP TRIGGER keep_origin;").unwrap();
     assert_eq!(w.fake.show_rating(804), Some(5), "Trakt refused it");

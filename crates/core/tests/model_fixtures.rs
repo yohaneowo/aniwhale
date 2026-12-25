@@ -40,15 +40,13 @@ fn airing_rule_without_exception_one_would_block_new_shows() {
     // ADR row 3 as written: still airing → only watchlist. With E1 and a known
     // episode list the watched episode is written.
     let mut m: Mapping = serde_json::from_value(json!({"status": "auto", "kind": "show", "trakt_id": 1, "season": 1,
-        "unit_eps": null, "trakt_season_eps": 3, "airing": true})).unwrap();
+        "unit_eps": null, "trakt_season_eps": 3, "airing": true}))
+    .unwrap();
     let local = vec![LocalEvent { ep: 1, event: EpisodeEvent::Progress(90.0), at: Some("2026-11-27T12:00:00Z".into()) }];
     assert!(plan(&m, &TraktState::default(), None, &local, &Options::default()).ops.is_empty());
     m.trakt_aired = Some([1, 2, 3].into_iter().collect());
     let p = plan(&m, &TraktState::default(), None, &local, &Options::default());
-    assert_eq!(
-        p.ops,
-        vec![WriteOp::AddHistory { season: 1, episodes: vec![1], watched_at: [(1, "2026-11-27T12:00:00Z".to_string())].into_iter().collect() }]
-    );
+    assert_eq!(p.ops, vec![WriteOp::AddHistory { season: 1, episodes: vec![1], watched_at: [(1, "2026-11-27T12:00:00Z".to_string())].into_iter().collect() }]);
 }
 
 /// Owner decision 4 (2026-11-27): writing the show rating is optional and off
@@ -71,7 +69,8 @@ fn show_rating_is_only_suggested_by_default() {
 #[test]
 fn unknown_air_status_is_not_exception_one() {
     let m: Mapping = serde_json::from_value(json!({"status": "manual", "kind": "show", "trakt_id": 1, "season": 1, "unit_eps": 26,
-        "trakt_season_eps": 12, "trakt_aired": (1..=12).collect::<Vec<u32>>(), "air_unknown": true})).unwrap();
+        "trakt_season_eps": 12, "trakt_aired": (1..=12).collect::<Vec<u32>>(), "air_unknown": true}))
+    .unwrap();
     let local = vec![LocalEvent { ep: 1, event: EpisodeEvent::MarkWatched, at: None }];
     let p = plan(&m, &TraktState::default(), None, &local, &Options::default());
     assert!(p.ops.is_empty(), "26 episodes do not fit 12: {:?} {:?}", p.ops, p.notes);

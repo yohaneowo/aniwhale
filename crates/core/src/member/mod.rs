@@ -132,10 +132,7 @@ pub const API_PREFIX: &str = "/api/v1/bot/desktop";
 
 /// The fixed pairs: a site's full origin → its admin. Nothing saved moves
 /// these (fix 1, H1).
-pub const FIXED_PAIRS: &[(&str, &str)] = &[
-    ("https://yohaneowo.com:443", "https://admin.yohaneowo.com"),
-    ("https://www.yohaneowo.com:443", "https://admin.yohaneowo.com"),
-];
+pub const FIXED_PAIRS: &[(&str, &str)] = &[("https://yohaneowo.com:443", "https://admin.yohaneowo.com"), ("https://www.yohaneowo.com:443", "https://admin.yohaneowo.com")];
 
 /// The website's own test site and its admin (both bare https origins),
 /// given when the app is built (`ANIWHALE_TEST_SITE`, `ANIWHALE_TEST_ADMIN`):
@@ -463,11 +460,7 @@ impl MemberClient {
     }
 
     fn headers(&self, json_body: bool) -> Result<Vec<(String, String)>> {
-        let mut h = vec![
-            ("Authorization".into(), format!("Bearer {}", self.token()?)),
-            ("User-Agent".into(), USER_AGENT.into()),
-            ("Accept".into(), "application/json".into()),
-        ];
+        let mut h = vec![("Authorization".into(), format!("Bearer {}", self.token()?)), ("User-Agent".into(), USER_AGENT.into()), ("Accept".into(), "application/json".into())];
         if json_body {
             h.push(("Content-Type".into(), "application/json".into()));
         }
@@ -600,7 +593,11 @@ pub fn parse_me(d: &Value) -> Result<Me> {
         let username = short(&t["username"], 100).unwrap_or_default();
         let slug = short(&t["slug"], 100).unwrap_or_default();
         let uuid = short(&t["uuid"], 64).unwrap_or_default();
-        if username.is_empty() && slug.is_empty() && uuid.is_empty() { None } else { Some(MeTrakt { username, slug, uuid }) }
+        if username.is_empty() && slug.is_empty() && uuid.is_empty() {
+            None
+        } else {
+            Some(MeTrakt { username, slug, uuid })
+        }
     });
     Ok(Me { member_id, display_name, trakt, device_id: short(&d["device"]["id"], 64), device_name: short(&d["device"]["name"], 100) })
 }
@@ -839,13 +836,7 @@ pub fn parse_card(d: &Value) -> Result<PickCard> {
         })
         .take(4)
         .collect();
-    let links = d["links"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(k, v)| https_url(v).map(|u| (k.chars().take(16).collect(), u)))
-        .take(6)
-        .collect();
+    let links = d["links"].as_object().into_iter().flatten().filter_map(|(k, v)| https_url(v).map(|u| (k.chars().take(16).collect(), u))).take(6).collect();
     Ok(PickCard {
         pick_id,
         anilist_id: d["anilistId"].as_u64(),
@@ -928,24 +919,55 @@ mod tests {
         assert_eq!(admin_base_for("http://127.0.0.1:3000", None).as_deref(), Some("http://127.0.0.1:3000"), "a local test server is its own admin");
         assert_eq!(admin_base_for("https://other.example", None), None, "not known: nothing is guessed");
         assert_eq!(admin_base_for("https://other.example", Some("https://admin.other.example/")).as_deref(), Some("https://admin.other.example"), "進階 names it");
-        assert_eq!(admin_base_for("https://yohaneowo.com", Some("http://evil.example")).as_deref(), Some("https://admin.yohaneowo.com"), "a saved base the app may not talk to is ignored");
+        assert_eq!(
+            admin_base_for("https://yohaneowo.com", Some("http://evil.example")).as_deref(),
+            Some("https://admin.yohaneowo.com"),
+            "a saved base the app may not talk to is ignored"
+        );
         assert_eq!(admin_base_for("http://evil.example", None), None);
         assert!(MemberClient::new(Arc::new(Recorder::new(|_| json_response(200, json!({})))), &MemoryStore::default(), "https://other.example", None).is_none());
         // fix 1, H1: the pairs of the website and its dev site are fixed, whatever is saved
-        assert_eq!(admin_base_for("https://yohaneowo.com", Some("https://evil.example")).as_deref(), Some("https://admin.yohaneowo.com"), "a custom admin never moves a fixed pair");
-        assert_eq!(admin_base_for("https://dev.example.test", Some("https://admin.yohaneowo.com")).as_deref(), Some("https://admin-dev.example.test"), "not even to the other known admin");
+        assert_eq!(
+            admin_base_for("https://yohaneowo.com", Some("https://evil.example")).as_deref(),
+            Some("https://admin.yohaneowo.com"),
+            "a custom admin never moves a fixed pair"
+        );
+        assert_eq!(
+            admin_base_for("https://dev.example.test", Some("https://admin.yohaneowo.com")).as_deref(),
+            Some("https://admin-dev.example.test"),
+            "not even to the other known admin"
+        );
         assert_eq!(admin_base_for("https://yohaneowo.com:8443", None), None, "another port is another site, not known");
         let p = pairing_for("https://dev.example.test/", None).unwrap();
-        assert_eq!(p, Pairing { site_origin: "https://dev.example.test:443".into(), admin_base: "https://admin-dev.example.test".into(), admin_origin: "https://admin-dev.example.test:443".into(), fixed: true });
+        assert_eq!(
+            p,
+            Pairing {
+                site_origin: "https://dev.example.test:443".into(),
+                admin_base: "https://admin-dev.example.test".into(),
+                admin_origin: "https://admin-dev.example.test:443".into(),
+                fixed: true
+            }
+        );
         assert!(pairing_for("http://127.0.0.1:3000", None).unwrap().fixed, "a local test server as its own admin needs no binding");
         let custom = pairing_for("https://other.example", Some("https://admin.other.example:8443/")).unwrap();
         assert_eq!((custom.admin_base.as_str(), custom.admin_origin.as_str(), custom.fixed), ("https://admin.other.example:8443", "https://admin.other.example:8443", false));
         assert!(!pairing_for("http://127.0.0.1:3000", Some("http://127.0.0.1:4000")).unwrap().fixed, "another local test server: custom, to be bound");
         // only a bare origin is an admin base: a path, a query or a fragment is not one
-        for bad in ["https://admin.other.example/api/v1", "https://admin.other.example/?x=1", "https://admin.other.example/#f", "https://u:p@admin.other.example", "http://admin.other.example", "ftp://admin.other.example"] {
+        for bad in [
+            "https://admin.other.example/api/v1",
+            "https://admin.other.example/?x=1",
+            "https://admin.other.example/#f",
+            "https://u:p@admin.other.example",
+            "http://admin.other.example",
+            "ftp://admin.other.example",
+        ] {
             assert_eq!(admin_base_for("https://other.example", Some(bad)), None, "{bad}");
         }
-        assert_eq!(admin_base_for("http://127.0.0.1:3000", Some("https://admin.other.example")).as_deref(), Some("http://127.0.0.1:3000"), "a local test site takes only a local test admin: an https one is ignored, it stays its own");
+        assert_eq!(
+            admin_base_for("http://127.0.0.1:3000", Some("https://admin.other.example")).as_deref(),
+            Some("http://127.0.0.1:3000"),
+            "a local test site takes only a local test admin: an https one is ignored, it stays its own"
+        );
     }
 
     /// Fix 1, H1: a site without a fixed pair sends its token to its custom
@@ -982,10 +1004,14 @@ mod tests {
         assert_eq!(http.requests().len(), 1);
         assert_eq!(http.requests()[0].url, "https://admin-a.example/api/v1/bot/desktop/picks/anime/progress");
         // the admin changed in 進階 (same binding): nothing goes until a new login binds it
-        let moved = MemberClient::new(http.clone(), secrets.as_ref(), site, Some("https://admin-b.example")).unwrap().with_credential(Some("set-1"), bound("https://admin-a.example:443", "set-1"));
+        let moved = MemberClient::new(http.clone(), secrets.as_ref(), site, Some("https://admin-b.example"))
+            .unwrap()
+            .with_credential(Some("set-1"), bound("https://admin-a.example:443", "set-1"));
         assert!(moved.needs_rebind());
         assert!(is_not_member(&moved.progress().unwrap_err()));
-        let same_host_other_port = MemberClient::new(http.clone(), secrets.as_ref(), site, Some("https://admin-a.example:8443")).unwrap().with_credential(Some("set-1"), bound("https://admin-a.example:443", "set-1"));
+        let same_host_other_port = MemberClient::new(http.clone(), secrets.as_ref(), site, Some("https://admin-a.example:8443"))
+            .unwrap()
+            .with_credential(Some("set-1"), bound("https://admin-a.example:443", "set-1"));
         assert!(same_host_other_port.needs_rebind(), "the port is part of the pair");
         assert!(is_not_member(&same_host_other_port.progress().unwrap_err()));
         assert_eq!(http.requests().len(), 1, "nothing more left");
@@ -1001,7 +1027,12 @@ mod tests {
         let tampered = MemberClient {
             http: http.clone(),
             site_base: DEV.into(),
-            pairing: Pairing { site_origin: "https://dev.example.test:443".into(), admin_base: "https://evil.example".into(), admin_origin: "https://admin-dev.example.test:443".into(), fixed: true },
+            pairing: Pairing {
+                site_origin: "https://dev.example.test:443".into(),
+                admin_base: "https://evil.example".into(),
+                admin_origin: "https://admin-dev.example.test:443".into(),
+                fixed: true,
+            },
             token: Some(TOKEN.into()),
             token_set: None,
             bound: None,
@@ -1044,7 +1075,9 @@ mod tests {
             envelope(json!({"stage": null, "at": null}))
         }));
         // the old client: A's token, bound to admin-a as set-1 (what a login wrote)
-        let old = MemberClient::new(http.clone(), secrets.as_ref(), site, Some("https://admin-a.example")).unwrap().with_credential(Some("set-1"), bound("https://admin-a.example:443", "set-1"));
+        let old = MemberClient::new(http.clone(), secrets.as_ref(), site, Some("https://admin-a.example"))
+            .unwrap()
+            .with_credential(Some("set-1"), bound("https://admin-a.example:443", "set-1"));
         assert!(!old.needs_rebind());
         let worker = std::thread::spawn(move || {
             old.progress().unwrap();
@@ -1053,9 +1086,11 @@ mod tests {
             old
         });
         gate.wait(); // the first request is at the stand-in
-        // meanwhile: 設定 → 彈幕 saves B's token for the same site; a login binds it (set-2) to admin-b
+                     // meanwhile: 設定 → 彈幕 saves B's token for the same site; a login binds it (set-2) to admin-b
         site::store_token(secrets.as_ref(), site, TOKEN_B).unwrap();
-        let new = MemberClient::new(http.clone(), secrets.as_ref(), site, Some("https://admin-b.example")).unwrap().with_credential(Some("set-2"), bound("https://admin-b.example:443", "set-2"));
+        let new = MemberClient::new(http.clone(), secrets.as_ref(), site, Some("https://admin-b.example"))
+            .unwrap()
+            .with_credential(Some("set-2"), bound("https://admin-b.example:443", "set-2"));
         gate.wait(); // let the old client's requests go on
         let old = worker.join().unwrap();
         let reqs = http.requests();
@@ -1069,7 +1104,9 @@ mod tests {
         assert_eq!(old.token_hint().as_deref(), Some("ydt_0123"));
         // the new client is B's, bound to admin-b; the old binding (set-1) does not fit B's token set
         assert_eq!(new.token().unwrap(), TOKEN_B);
-        let stale_binding = MemberClient::new(http.clone(), secrets.as_ref(), site, Some("https://admin-a.example")).unwrap().with_credential(Some("set-2"), bound("https://admin-a.example:443", "set-1"));
+        let stale_binding = MemberClient::new(http.clone(), secrets.as_ref(), site, Some("https://admin-a.example"))
+            .unwrap()
+            .with_credential(Some("set-2"), bound("https://admin-a.example:443", "set-1"));
         assert!(stale_binding.needs_rebind() && is_not_member(&stale_binding.progress().unwrap_err()), "B's token is not bound to admin-a: a login has to bind it");
         assert_eq!(http.requests().len(), 2, "nothing of B's went to admin-a");
     }
@@ -1080,10 +1117,23 @@ mod tests {
     /// the Trakt account is compared by its uuid alone, never by a name.
     #[test]
     fn fix1_h3_me_names_the_member_and_the_trakt_linked_on_the_website() {
-        let http = Arc::new(Recorder::new(|_| envelope(json!({"memberId": "m-1", "displayName": "Yohane", "trakt": {"username": "Owner", "slug": "owner", "uuid": "uuid-owner"}, "device": {"id": "d-1", "name": "我的電腦"}}))));
+        let http = Arc::new(Recorder::new(|_| {
+            envelope(
+                json!({"memberId": "m-1", "displayName": "Yohane", "trakt": {"username": "Owner", "slug": "owner", "uuid": "uuid-owner"}, "device": {"id": "d-1", "name": "我的電腦"}}),
+            )
+        }));
         let c = client(http.clone(), Some(TOKEN));
         let me = c.me().unwrap();
-        assert_eq!(me, Me { member_id: "m-1".into(), display_name: "Yohane".into(), trakt: Some(MeTrakt { username: "Owner".into(), slug: "owner".into(), uuid: "uuid-owner".into() }), device_id: Some("d-1".into()), device_name: Some("我的電腦".into()) });
+        assert_eq!(
+            me,
+            Me {
+                member_id: "m-1".into(),
+                display_name: "Yohane".into(),
+                trakt: Some(MeTrakt { username: "Owner".into(), slug: "owner".into(), uuid: "uuid-owner".into() }),
+                device_id: Some("d-1".into()),
+                device_name: Some("我的電腦".into())
+            }
+        );
         assert_eq!(http.requests()[0].url, "https://admin-dev.example.test/api/v1/bot/desktop/me");
         assert_eq!(http.requests()[0].method, Method::Get);
         assert!(me.trakt_is("uuid-owner"), "the same uuid");
@@ -1148,7 +1198,12 @@ mod tests {
         let c2 = MemberClient {
             http: http.clone(),
             site_base: "http://127.0.0.1:3000".into(),
-            pairing: Pairing { site_origin: "http://127.0.0.1:3000".into(), admin_base: "http://192.168.1.9:3000".into(), admin_origin: "http://192.168.1.9:3000".into(), fixed: true },
+            pairing: Pairing {
+                site_origin: "http://127.0.0.1:3000".into(),
+                admin_base: "http://192.168.1.9:3000".into(),
+                admin_origin: "http://192.168.1.9:3000".into(),
+                fixed: true,
+            },
             token: Some(TEST.into()),
             token_set: None,
             bound: None,
@@ -1212,9 +1267,11 @@ mod tests {
     #[test]
     fn a_draw_sends_its_filters_and_reads_the_card() {
         let http = Arc::new(Recorder::new(|_| {
-            envelope(json!({"anilistId": 101921, "title": "かぐや様は告らせたい", "titleNative": "かぐや様は告らせたい", "cover": "https://s4.anilist.co/file/x.jpg", "year": 2022, "format": "MOVIE", "episodes": 1, "season": "WINTER", "score": 8.6,
+            envelope(
+                json!({"anilistId": 101921, "title": "かぐや様は告らせたい", "titleNative": "かぐや様は告らせたい", "cover": "https://s4.anilist.co/file/x.jpg", "year": 2022, "format": "MOVIE", "episodes": 1, "season": "WINTER", "score": 8.6,
                 "genres": ["Comedy", "Romance"], "studios": [{"id": 1, "name": "A-1 Pictures"}], "links": {"anilist": "https://anilist.co/anime/101921", "bangumi": "https://bgm.tv/subject/1", "bad": "http://x"},
-                "description": "desc", "pickId": "pick-1", "mode": "sequel", "modeLabel": "续作", "reason": "因為…", "ai": true, "usedBonus": false, "remainingToday": 3, "bonusLeft": 13, "owoReward": 2, "owoRewardItems": [{"kind": "bot", "amount": 2}]}))
+                "description": "desc", "pickId": "pick-1", "mode": "sequel", "modeLabel": "续作", "reason": "因為…", "ai": true, "usedBonus": false, "remainingToday": 3, "bonusLeft": 13, "owoReward": 2, "owoRewardItems": [{"kind": "bot", "amount": 2}]}),
+            )
         }));
         let c = client(http.clone(), Some(TOKEN));
         let card = c.draw(&DrawFilters { genre: Some("Comedy".into()), airing: true, skip: Some("old-pick".into()), format: Some("BAD".into()), ..Default::default() }).unwrap();
@@ -1270,7 +1327,11 @@ mod tests {
             }
         }
         // Cloudflare Access in front of admin: a redirect to its login page
-        let http = Arc::new(Recorder::new(|_| Response { status: 302, headers: vec![("Location".into(), "https://team.cloudflareaccess.com/cdn-cgi/access/login/x".into())], body: String::new() }));
+        let http = Arc::new(Recorder::new(|_| Response {
+            status: 302,
+            headers: vec![("Location".into(), "https://team.cloudflareaccess.com/cdn-cgi/access/login/x".into())],
+            body: String::new(),
+        }));
         let e = client(http, Some(TOKEN)).picks().unwrap_err();
         assert_eq!(error_of(&e), Some(MemberError::Blocked));
         assert!(format!("{e:#}").contains("Cloudflare Access") && !format!("{e:#}").contains("cloudflareaccess.com"));

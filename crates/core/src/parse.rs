@@ -112,12 +112,7 @@ fn group_of(t: &str) -> Option<String> {
         if let Some(c) = re_leading_bracket().captures(rest) {
             let g = c[1].trim();
             rest = &rest[c.get(0).unwrap().end()..];
-            let skip = g.is_empty()
-                || g == "搬运"
-                || g == "搬運"
-                || g.eq_ignore_ascii_case("4K")
-                || g.starts_with("V2")
-                || g.contains("月新番");
+            let skip = g.is_empty() || g == "搬运" || g == "搬運" || g.eq_ignore_ascii_case("4K") || g.starts_with("V2") || g.contains("月新番");
             if skip {
                 continue;
             }
@@ -329,16 +324,9 @@ fn aliases_v1(t: &str) -> Vec<String> {
         }
         body = body[end..].to_string();
     }
-    let cut = [" - ", "[", "(", " S0", " S1", "|"]
-        .iter()
-        .filter_map(|m| body.find(m))
-        .min()
-        .unwrap_or(body.len());
+    let cut = [" - ", "[", "(", " S0", " S1", "|"].iter().filter_map(|m| body.find(m)).min().unwrap_or(body.len());
     let head = &body[..cut];
-    head.split('/')
-        .map(norm_alias)
-        .filter(|a| a.chars().count() >= 2)
-        .collect()
+    head.split('/').map(norm_alias).filter(|a| a.chars().count() >= 2).collect()
 }
 
 pub fn parse(raw: &str) -> Parsed {
@@ -372,9 +360,7 @@ re!(re_tag_bracket, r"粤语|粵語|新番|国漫|國漫|搬运|搬運|^\d+月|^
 /// v2 alias normalisation: keep the year as a separate disambiguator.
 pub fn norm_alias_v2(s: &str) -> (String, Option<u32>) {
     let n = normalize(s);
-    let year = re_year_paren()
-        .captures(&n)
-        .and_then(|c| c.get(1).or(c.get(2)).map(|m| m.as_str().parse().unwrap()));
+    let year = re_year_paren().captures(&n).and_then(|c| c.get(1).or(c.get(2)).map(|m| m.as_str().parse().unwrap()));
     let n = re_year_paren().replace_all(&n, "");
     (norm_alias(&n), year)
 }
@@ -416,11 +402,7 @@ fn aliases_v2(t: &str) -> Vec<(String, Option<u32>)> {
         body = inner + " [" + &body[end..];
         break;
     }
-    let cut = [" - ", "[", " S0", " S1", "|", " (", "("]
-        .iter()
-        .filter_map(|m| body.find(m).filter(|i| *i > 0 || !m.starts_with('(')))
-        .min()
-        .unwrap_or(body.len());
+    let cut = [" - ", "[", " S0", " S1", "|", " (", "("].iter().filter_map(|m| body.find(m).filter(|i| *i > 0 || !m.starts_with('('))).min().unwrap_or(body.len());
     // keep "(YYYY)" right after the name: extend cut over a year in parentheses
     let mut head = body[..cut].to_string();
     if let Some(m) = re_year_paren().find(&body[cut..]) {
@@ -429,11 +411,7 @@ fn aliases_v2(t: &str) -> Vec<(String, Option<u32>)> {
         }
     }
     let mut segs: Vec<String> = head.split(" / ").map(String::from).collect();
-    if !head.contains(" / ") {
-        segs.extend(head.split('/').map(String::from));
-    } else {
-        segs.extend(head.split('/').map(String::from));
-    }
+    segs.extend(head.split('/').map(String::from));
     let mut extra = vec![];
     for s in &segs {
         let runs = script_runs(s);
@@ -443,9 +421,7 @@ fn aliases_v2(t: &str) -> Vec<(String, Option<u32>)> {
     }
     segs.extend(extra);
     // a year anywhere in the name block applies to every alias of this title
-    let title_year = re_year_paren()
-        .captures(&head)
-        .and_then(|c| c.get(1).or(c.get(2)).map(|m| m.as_str().parse::<u32>().unwrap()));
+    let title_year = re_year_paren().captures(&head).and_then(|c| c.get(1).or(c.get(2)).map(|m| m.as_str().parse::<u32>().unwrap()));
     let mut out: Vec<(String, Option<u32>)> = vec![];
     for s in segs {
         let mut a = norm_alias_v2(&s);
@@ -484,10 +460,11 @@ pub fn matches_subject(p: &Parsed, s: &Subject) -> bool {
     let name_ok = p.aliases.iter().any(|(a, ay)| {
         names.iter().any(|(n, ny)| {
             let sy = ny.or(s.year);
-            a == n && match (ay, sy) {
-                (Some(x), Some(y)) => *x == y,
-                _ => true,
-            }
+            a == n
+                && match (ay, sy) {
+                    (Some(x), Some(y)) => *x == y,
+                    _ => true,
+                }
         })
     });
     let season_ok = if p.season == 0 { s.season <= 1 } else { p.season == s.season };

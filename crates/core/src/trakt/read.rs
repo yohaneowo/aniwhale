@@ -55,12 +55,7 @@ pub fn parse_seasons(v: &Value) -> Vec<Season> {
                             .as_array()
                             .map(|eps| {
                                 eps.iter()
-                                    .filter_map(|e| {
-                                        Some(Episode {
-                                            number: e["number"].as_u64()? as u32,
-                                            first_aired: e["first_aired"].as_str().map(String::from),
-                                        })
-                                    })
+                                    .filter_map(|e| Some(Episode { number: e["number"].as_u64()? as u32, first_aired: e["first_aired"].as_str().map(String::from) }))
                                     .collect()
                             })
                             .unwrap_or_default(),
@@ -78,10 +73,7 @@ impl Trakt {
 
     pub fn lookup_tmdb(&self, tmdb_id: u64, kind: Kind) -> Result<Vec<Candidate>> {
         let t = if kind == Kind::Movie { "movie" } else { "show" };
-        Ok(parse_search(&self.get(&format!("/search/tmdb/{tmdb_id}?type={t}&extended=full"), false)?)
-            .into_iter()
-            .filter(|c| c.kind == kind)
-            .collect())
+        Ok(parse_search(&self.get(&format!("/search/tmdb/{tmdb_id}?type={t}&extended=full"), false)?).into_iter().filter(|c| c.kind == kind).collect())
     }
 
     pub fn show_seasons(&self, show_id: u64) -> Result<Vec<Season>> {
@@ -231,19 +223,13 @@ impl Trakt {
                     t.watched.insert(1);
                 }
                 t.watchlist = self.list("/sync/watchlist/movies")?.iter().any(|r| is(r, "movie"));
-                t.rating = self
-                    .list("/sync/ratings/movies")?
-                    .iter()
-                    .find(|r| is(r, "movie"))
-                    .and_then(|r| r["rating"].as_u64())
-                    .map(|r| r as u8);
+                t.rating = self.list("/sync/ratings/movies")?.iter().find(|r| is(r, "movie")).and_then(|r| r["rating"].as_u64()).map(|r| r as u8);
             }
             Kind::Show => {
                 t.watched = self.show_history(id)?.into_iter().filter(|(s, _)| *s == m.season).map(|(_, e)| e).collect();
                 let shows = self.list("/sync/watchlist/shows")?;
                 let seasons = self.list("/sync/watchlist/seasons")?;
-                t.watchlist = shows.iter().any(|r| is(r, "show"))
-                    || seasons.iter().any(|r| is(r, "show") && r["season"]["number"].as_u64() == Some(m.season as u64));
+                t.watchlist = shows.iter().any(|r| is(r, "show")) || seasons.iter().any(|r| is(r, "show") && r["season"]["number"].as_u64() == Some(m.season as u64));
                 let mut season_ratings = BTreeMap::new();
                 for r in self.list("/sync/ratings/seasons")? {
                     if is(&r, "show") {
@@ -254,12 +240,7 @@ impl Trakt {
                 }
                 t.rating = season_ratings.remove(&m.season);
                 t.other_season_ratings = season_ratings;
-                t.show_rating = self
-                    .list("/sync/ratings/shows")?
-                    .iter()
-                    .find(|r| is(r, "show"))
-                    .and_then(|r| r["rating"].as_u64())
-                    .map(|r| r as u8);
+                t.show_rating = self.list("/sync/ratings/shows")?.iter().find(|r| is(r, "show")).and_then(|r| r["rating"].as_u64()).map(|r| r as u8);
             }
         }
         Ok(t)

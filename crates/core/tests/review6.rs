@@ -59,8 +59,7 @@ impl Http for OnShowRating {
 }
 
 fn on_show_rating(w: &World, value: u64, act: Act) -> Trakt {
-    Trakt::new(Arc::new(OnShowRating { fake: w.fake.clone(), value: Some(value), act, once: AtomicBool::new(true) }), w.secrets.clone(), "cid", "")
-        .unpaced()
+    Trakt::new(Arc::new(OnShowRating { fake: w.fake.clone(), value: Some(value), act, once: AtomicBool::new(true) }), w.secrets.clone(), "cid", "").unpaced()
 }
 
 fn try_sync(db: &Db, t: &Trakt, work: i64) {
@@ -85,8 +84,7 @@ fn show_rating_writes(w: &World, show: u64) -> Vec<Option<u64>> {
         .filter_map(|r| {
             let b = r.body.as_ref()?;
             let s = &b["shows"][0];
-            (s["ids"]["trakt"].as_u64() == Some(show) && s.get("seasons").is_none())
-                .then(|| if r.url.ends_with("/remove") { None } else { s["rating"].as_u64() })
+            (s["ids"]["trakt"].as_u64() == Some(show) && s.get("seasons").is_none()).then(|| if r.url.ends_with("/remove") { None } else { s["rating"].as_u64() })
         })
         .collect()
 }
@@ -173,10 +171,7 @@ fn old_base(show: u64, ratings: &[u8]) -> String {
 #[test]
 fn h5_a_2xx_whose_count_does_not_show_the_write_keeps_the_restore_waiting() {
     // the restore of 5 is a set (`added`), not a removal
-    for (i, body) in [r#"{"added":{"shows":"?"},"not_found":{"shows":[]}}"#, r#"{"added":{"shows":0},"not_found":{"shows":[]}}"#]
-        .into_iter()
-        .enumerate()
-    {
+    for (i, body) in [r#"{"added":{"shows":"?"},"not_found":{"shows":[]}}"#, r#"{"added":{"shows":0},"not_found":{"shows":[]}}"#].into_iter().enumerate() {
         let show = 951 + i as u64;
         let (w, work) = show_rated_5(show, 1);
         rate(&w.db, work, Some(8));
@@ -217,12 +212,10 @@ fn h5_a_2xx_that_counts_nothing_does_not_confirm_a_first_overwrite() {
 /// An origin 5 of this account already 無法核實 (as `origin::repair` leaves
 /// one whose request can never be settled).
 fn unverified_5(show: u64) -> World {
-    let (dir, path) = database_with(
-        &format!(
-            "{}INSERT INTO show_origins(account_id, show_id, state, value, recorded_at) VALUES ('{OWNER}', {show}, 'unverified', 5, '2026-11-21T10:00:02Z');",
-            old_base(show, &[])
-        ),
-    );
+    let (dir, path) = database_with(&format!(
+        "{}INSERT INTO show_origins(account_id, show_id, state, value, recorded_at) VALUES ('{OWNER}', {show}, 'unverified', 5, '2026-11-21T10:00:02Z');",
+        old_base(show, &[])
+    ));
     let w = started(dir, path);
     rated_show(&w, show, 1, Some(7));
     w

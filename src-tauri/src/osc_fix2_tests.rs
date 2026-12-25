@@ -242,7 +242,8 @@ fn powershell(dir: &Path, script: &Path, args: &[&str]) -> (i32, String) {
     let f = std::fs::File::create(&out).unwrap();
     let e = f.try_clone().unwrap();
     // a parameter name (-Out) stays bare, a value is quoted
-    let quoted: Vec<String> = args.iter().map(|a| if a.starts_with('-') && !a.contains(['\\', '/', ' ']) { a.to_string() } else { format!("'{}'", a.replace('\'', "''")) }).collect();
+    let quoted: Vec<String> =
+        args.iter().map(|a| if a.starts_with('-') && !a.contains(['\\', '/', ' ']) { a.to_string() } else { format!("'{}'", a.replace('\'', "''")) }).collect();
     let command = format!(
         "& {{ $ErrorActionPreference = 'Stop'; try {{ & '{}' {}; if ($LASTEXITCODE) {{ exit $LASTEXITCODE }} else {{ exit 0 }} }} catch {{ Write-Output ('ERROR: ' + $_.Exception.Message); exit 1 }} }}",
         script.to_string_lossy().replace('\'', "''"),

@@ -123,12 +123,15 @@ mod tests {
     #[test]
     fn calendar_request_and_parse() {
         let http = Recorder::new(|_| {
-            json_response(200, json!([
-                {"weekday": {"en": "Sun", "cn": "星期日", "id": 7}, "items": [
-                    {"id": 1, "name": "B", "name_cn": "乙", "air_date": "2026-10-05", "images": {"common": "http://lain.bgm.tv/c.jpg"}, "rating": {"score": 7.1}}]},
-                {"weekday": {"en": "Mon", "cn": "星期一", "id": 1}, "items": [
-                    {"id": 2, "name": "A", "name_cn": "", "air_date": "", "images": null}]}
-            ]))
+            json_response(
+                200,
+                json!([
+                    {"weekday": {"en": "Sun", "cn": "星期日", "id": 7}, "items": [
+                        {"id": 1, "name": "B", "name_cn": "乙", "air_date": "2026-10-05", "images": {"common": "http://lain.bgm.tv/c.jpg"}, "rating": {"score": 7.1}}]},
+                    {"weekday": {"en": "Mon", "cn": "星期一", "id": 1}, "items": [
+                        {"id": 2, "name": "A", "name_cn": "", "air_date": "", "images": null}]}
+                ]),
+            )
         });
         let days = calendar(&http).unwrap();
         assert_eq!(days[0].weekday, 1);

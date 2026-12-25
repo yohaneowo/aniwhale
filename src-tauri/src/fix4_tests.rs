@@ -16,8 +16,8 @@ use anime_core::db::Db;
 use anime_core::gate;
 use anime_core::journal::{Entry, Journal, PlayKind, Writer};
 use anime_core::media::{self, BtState, NewBtItem};
-use anime_core::secrets::{MemoryStore, SecretStore};
 use anime_core::model::EpisodeEvent;
+use anime_core::secrets::{MemoryStore, SecretStore};
 use anime_core::store::{self, NewWork, Sample};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
@@ -41,7 +41,15 @@ fn cached(st: &AppState, db: &Db, w: i64, ep: u32, hash: &str) -> (i64, PathBuf)
     let it = media::upsert_bt_item(
         db,
         &st.cache_root,
-        &NewBtItem { work_id: Some(w), episode: Some(ep), site: "feed".into(), title: format!("[G] テスト - {ep:02}"), parsed: serde_json::json!({}), source_url: format!("magnet:?xt=urn:btih:{hash}"), info_hash: Some(hash.into()) },
+        &NewBtItem {
+            work_id: Some(w),
+            episode: Some(ep),
+            site: "feed".into(),
+            title: format!("[G] テスト - {ep:02}"),
+            parsed: serde_json::json!({}),
+            source_url: format!("magnet:?xt=urn:btih:{hash}"),
+            info_hash: Some(hash.into()),
+        },
     )
     .unwrap();
     let dir = PathBuf::from(&it.dir);
@@ -99,7 +107,14 @@ fn end_send(send: (Db, std::fs::File)) {
 }
 
 fn journal_entry(token: &str, pct: f64) -> Entry {
-    Entry { token: token.into(), kind: PlayKind::Cache, sample: Sample { position: Some(pct * 14.0), duration: Some(1400.0), percent: Some(pct), watched_sec: 0.0 }, ended: false, item: None, until_restart: false }
+    Entry {
+        token: token.into(),
+        kind: PlayKind::Cache,
+        sample: Sample { position: Some(pct * 14.0), duration: Some(1400.0), percent: Some(pct), watched_sec: 0.0 },
+        ended: false,
+        item: None,
+        until_restart: false,
+    }
 }
 
 // ------------------------------------------------------------------ 1. no rebuild
@@ -194,7 +209,10 @@ fn fix4_a_test_versions_database_is_left_exactly_as_it_was() {
         let text = format!("{e:#}");
         println!("{{\"message\":{text:?}}}");
         assert!(text.contains(&format!("偵測到開發測試版的資料庫，請先把 {} 移走或改名，再重新開啟", db.display())), "{text}");
-        assert!(text.contains(&format!("{}-wal", db.display())) && text.contains(&format!("{}-shm", db.display())) && text.contains(&data.join("plays").display().to_string()), "{text}");
+        assert!(
+            text.contains(&format!("{}-wal", db.display())) && text.contains(&format!("{}-shm", db.display())) && text.contains(&data.join("plays").display().to_string()),
+            "{text}"
+        );
         assert_eq!(snapshot(&data), before, "the database, its -wal and -shm and the play journal are exactly as they were");
         assert!(tokens_as_they_were(&secrets), "no token was cleared");
     }
@@ -556,7 +574,12 @@ fn fix4_r3_07_a_real_mpv_played_to_the_end() {
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    println!("{{\"ended_after_s\":{:.2},\"lease_gone_while_mpv_ran\":{lease_gone_while_running},\"leases\":{},\"watched\":{:?}}}", t.elapsed().as_secs_f64(), leases(&db), store::watched_episodes(&db, w).unwrap());
+    println!(
+        "{{\"ended_after_s\":{:.2},\"lease_gone_while_mpv_ran\":{lease_gone_while_running},\"leases\":{},\"watched\":{:?}}}",
+        t.elapsed().as_secs_f64(),
+        leases(&db),
+        store::watched_episodes(&db, w).unwrap()
+    );
     assert!(!lease_gone_while_running);
     assert_eq!(leases(&db), 0);
     assert!(mpvs.iter().all(|p| !alive(*p)), "mpv is gone");

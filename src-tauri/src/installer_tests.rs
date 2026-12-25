@@ -143,31 +143,47 @@ fn fix2_the_lock_is_held_through_the_installed_versions_uninstaller() {
     assert!(told < reinst.rfind("ExecWait '$R1' $0").unwrap());
     // an app that runs is said (never closed) and nothing is run
     assert!(reinst.find("Call TakeAppLock").unwrap() < reinst.find("HideWindow").unwrap());
-    assert!(reinst.contains("${If} $R9 <> 1
-      ${If} $R8 == \"installer\""));
+    assert!(reinst.contains(
+        "${If} $R9 <> 1
+      ${If} $R8 == \"installer\""
+    ));
     // the lock the page took is the one the sections keep: taking it again is a no-op
     let take = block(NSI, "Function ${UN}TakeAppLock", "FunctionEnd");
-    assert!(take.contains("StrCpy $R8 \"\"
+    assert!(
+        take.contains(
+            "StrCpy $R8 \"\"
   ${If} $AppLock <> 0
     StrCpy $R9 1
-    Goto take_app_lock_done"), "{take}");
+    Goto take_app_lock_done"
+        ),
+        "{take}"
+    );
     // the uninstaller: /LOCKHELD read when it starts; it goes on only for an installer's lock
     let uninit = block(NSI, "Function un.onInit", "FunctionEnd");
-    assert!(uninit.contains("${GetOptions} $CMDLINE \"/LOCKHELD\" $LockHeld
+    assert!(uninit.contains(
+        "${GetOptions} $CMDLINE \"/LOCKHELD\" $LockHeld
   ${IfNot} ${Errors}
-    StrCpy $LockHeld 1"));
+    StrCpy $LockHeld 1"
+    ));
     let wait = block(NSI, "Function ${UN}TakeAppLockOrStop", "FunctionEnd");
-    assert!(wait.contains("${If} $LockHeld = 1
+    assert!(
+        wait.contains(
+            "${If} $LockHeld = 1
   ${AndIf} $R8 == \"installer\"
     Pop $R7
-    Return"), "{wait}");
+    Return"
+        ),
+        "{wait}"
+    );
     // "installer" means the installer's own mark is held next to the lock, which only an installer makes
     assert!(take.contains("OpenMutexW(i 0x00100000, i 0, w \"${APPLOCK_INSTALLER}$UserSid\")"));
     assert!(!block(NSI, "Section Uninstall", "SectionEnd").contains("${APPLOCK_INSTALLER}"));
     assert!(nsi.contains("Var LockHeld"));
     // an older uninstaller (before /LOCKHELD) stops when it finds the lock held: said so, nothing closed
-    assert!(reinst.contains("${AndIf} $0 = ${EXIT_APP_RUNNING}
-        MessageBox MB_ICONEXCLAMATION \"$(animeOldUninstaller)\""));
+    assert!(reinst.contains(
+        "${AndIf} $0 = ${EXIT_APP_RUNNING}
+        MessageBox MB_ICONEXCLAMATION \"$(animeOldUninstaller)\""
+    ));
     assert!(nsi.contains("LangString animeOldUninstaller ${LANG_TRADCHINESE}") && nsi.contains("LangString animeOldUninstaller ${LANG_ENGLISH}"));
     // still: no Restart Manager or kill anywhere
     for gone in ["CheckIfAppIsRunning", "RestartManager", "RmShutdown", "KillProcess", "taskkill", "TerminateProcess"] {
@@ -188,7 +204,9 @@ fn fix2_an_uninstall_first_never_leaves_nothing_installed() {
     // the destination first (passive: stop, exit 4; by hand: said, the page stays), before the lock and the uninstaller
     let check = reinst.find("Call CheckInstallDir").unwrap();
     assert!(check < reinst.find("Call TakeAppLock").unwrap() && check < reinst.find("ExecWait").unwrap());
-    assert!(reinst[check..].starts_with("Call CheckInstallDir
+    assert!(
+        reinst[check..].starts_with(
+            "Call CheckInstallDir
     ${If} $R9 <> 1
       ${If} $PassiveMode = 1
         StrCpy $R6 \"$(animeFolderRefused)\"
@@ -196,19 +214,29 @@ fn fix2_an_uninstall_first_never_leaves_nothing_installed() {
         Call StopWith
       ${EndIf}
       MessageBox MB_ICONEXCLAMATION|MB_OK \"$(animeFolderRefused)\"
-      Abort"), "{reinst}");
+      Abort"
+        ),
+        "{reinst}"
+    );
     // the installed version's folder with the mark is remembered before its uninstaller runs there
     let approved = reinst.find("StrCpy $ApprovedDir $4").unwrap();
     assert!(check < approved && approved < reinst.find("ExecWait").unwrap());
-    assert!(reinst[..approved].contains("StrCpy $INSTDIR $4
+    assert!(reinst[..approved].contains(
+        "StrCpy $INSTDIR $4
         Call IsAppFolder
         Pop $INSTDIR
-        ${If} $1 = 1"));
+        ${If} $1 = 1"
+    ));
     // ... and accepted again by every later check (Section -AnimePrepare, the folder page), that folder only
     let dir = block(NSI, "Function CheckInstallDir", "FunctionEnd");
-    assert!(dir.contains("${If} $ApprovedDir != \"\"
+    assert!(
+        dir.contains(
+            "${If} $ApprovedDir != \"\"
   ${AndIf} $INSTDIR == $ApprovedDir
-    StrCpy $R9 1"), "{dir}");
+    StrCpy $R9 1"
+        ),
+        "{dir}"
+    );
     assert!(dir.find("$ApprovedDir").unwrap() < dir.find("${GetRoot}").unwrap());
     assert_eq!(nsi.matches("StrCpy $ApprovedDir $4").count(), 1);
     assert!(nsi.contains("Var ApprovedDir"));

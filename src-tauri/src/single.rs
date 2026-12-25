@@ -75,10 +75,7 @@ pub fn is_app_window(title: &str, exe_name: &str, product: Option<&str>) -> bool
 /// What a start says when another app window is open (none: go on).
 pub fn refusal(others: &[OtherApp]) -> Option<String> {
     let o = others.first()?;
-    Some(format!(
-        "另一個 anime-desktop 還開著（{}，程序 {}），可能是舊版。\n\n一次只能開一個 app：請先關掉它，再開這一版（這次沒有打開資料庫，什麼都沒改）。",
-        o.exe, o.pid
-    ))
+    Some(format!("另一個 anime-desktop 還開著（{}，程序 {}），可能是舊版。\n\n一次只能開一個 app：請先關掉它，再開這一版（這次沒有打開資料庫，什麼都沒改）。", o.exe, o.pid))
 }
 
 /// What a start says when this version runs in another logon session of the same user.
@@ -93,8 +90,12 @@ mod os {
     use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
     use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER};
     use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
-    use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, MessageBoxW, SetForegroundWindow, ShowWindow, MB_ICONWARNING, SW_RESTORE};
+    use windows_sys::Win32::System::Threading::{
+        CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, MessageBoxW, SetForegroundWindow, ShowWindow, MB_ICONWARNING, SW_RESTORE,
+    };
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -330,10 +331,10 @@ mod os {
     }
 }
 
-#[cfg(windows)]
-pub use os::{acquire, acquire_for, focus, installing, message, others, running_from, user_sid};
 #[cfg(all(windows, test))]
 pub use os::exists;
+#[cfg(windows)]
+pub use os::{acquire, acquire_for, focus, installing, message, others, running_from, user_sid};
 
 /// Is the program `path` in `dir` or a folder in it (Windows paths: any
 /// case, either slash)?

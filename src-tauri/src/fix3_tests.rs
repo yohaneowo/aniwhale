@@ -46,7 +46,20 @@ fn leases(db: &Db) -> i64 {
 /// A finished episode 5 in the cache (as a play would have left it).
 fn cached_episode(st: &crate::state::AppState, db: &Db, w: i64) -> (i64, PathBuf) {
     let hash = "02767050e0be2fd4db9a2ad6c12416ac806ed6ed";
-    let it = media::upsert_bt_item(db, &st.cache_root, &NewBtItem { work_id: Some(w), episode: Some(5), site: "feed".into(), title: "[G] テスト - 05".into(), parsed: serde_json::json!({}), source_url: format!("magnet:?xt=urn:btih:{hash}"), info_hash: Some(hash.into()) }).unwrap();
+    let it = media::upsert_bt_item(
+        db,
+        &st.cache_root,
+        &NewBtItem {
+            work_id: Some(w),
+            episode: Some(5),
+            site: "feed".into(),
+            title: "[G] テスト - 05".into(),
+            parsed: serde_json::json!({}),
+            source_url: format!("magnet:?xt=urn:btih:{hash}"),
+            info_hash: Some(hash.into()),
+        },
+    )
+    .unwrap();
     let dir = PathBuf::from(&it.dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("ep05.mkv"), vec![1u8; 4096]).unwrap();
@@ -134,7 +147,8 @@ fn r3_05_a_test_versions_play_stays_whole() {
         assert!(refusal(&e).starts_with("偵測到開發測試版的資料庫"), "{e:#}");
     }
     let b = Connection::open(&path).unwrap();
-    let (ver, pct): (i64, f64) = (b.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap(), b.query_row("SELECT percent FROM play_sessions WHERE token = 'v8play'", [], |r| r.get(0)).unwrap());
+    let (ver, pct): (i64, f64) =
+        (b.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap(), b.query_row("SELECT percent FROM play_sessions WHERE token = 'v8play'", [], |r| r.get(0)).unwrap());
     assert_eq!((ver, pct), (8, 86.0), "the play with its 86 %, as the test version left it");
     assert!(secrets.get(anime_core::trakt::TOKEN_KEY).unwrap().is_some());
     assert!(secrets.get("site_device_token").unwrap().is_some());
@@ -190,7 +204,15 @@ fn r3_02_a_stuck_disk_never_holds_back_the_end_of_an_episode() {
     media::set_flag(&db, media::S_BT_ENABLED, true).unwrap();
     let hash = librqbit::torrent_from_bytes(&bytes).unwrap().info_hash.as_string();
     media::save_torrent(&st.cache_root, &hash, &bytes).unwrap();
-    let rel = rss::Release { site: "feed".into(), title: "[G] テスト - 03 [1080p]".into(), torrent: format!("magnet:?xt=urn:btih:{hash}"), info_hash: Some(hash.clone()), size: None, published: None, page: None };
+    let rel = rss::Release {
+        site: "feed".into(),
+        title: "[G] テスト - 03 [1080p]".into(),
+        torrent: format!("magnet:?xt=urn:btih:{hash}"),
+        info_hash: Some(hash.clone()),
+        size: None,
+        published: None,
+        page: None,
+    };
     let started = {
         let _adm = gate::admit_media(&db, Duration::from_secs(1)).unwrap();
         media_cmds::play_release(&st, &db, w, 3, &rel).unwrap()

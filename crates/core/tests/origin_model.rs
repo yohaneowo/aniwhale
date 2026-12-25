@@ -175,7 +175,11 @@ enum Truth {
 enum PostKind {
     Season,
     /// `restore`: sent when Trakt has no season rating left
-    Show { restore: bool, value: Option<u8>, truth: Truth },
+    Show {
+        restore: bool,
+        value: Option<u8>,
+        truth: Truth,
+    },
     Other,
 }
 
@@ -508,13 +512,7 @@ impl Sim {
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        let marks = c
-            .prepare("SELECT COALESCE(mark, '-') FROM show_rating_owed ORDER BY rowid")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .map(|r| r.unwrap())
-            .collect();
+        let marks = c.prepare("SELECT COALESCE(mark, '-') FROM show_rating_owed ORDER BY rowid").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
         let one = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
         let pending_plans = c
             .prepare("SELECT work_id, ops_json FROM write_plans WHERE status = 'pending' ORDER BY work_id")
@@ -546,14 +544,9 @@ impl Sim {
         let holds: Vec<String> = o.holds.iter().map(|h| format!("{}:{}:{}:{}:{}:{:?}", h.1, h.2, h.3, h.4, h.5, applied(&h.5))).collect();
         let ids: Vec<i64> = o.holds.iter().map(|h| h.0).collect();
         let seen: Vec<String> = self.seen.iter().map(|s| ids.iter().position(|i| i == s).map_or("gone".to_string(), |p| p.to_string())).collect();
-        let origins: Vec<String> =
-            o.origins.iter().map(|r| format!("{}:{}:{}:{:?}:{:?}:{:?}:{:?}", r.0, r.1, r.2, r.3, r.4, r.5, r.5.as_deref().and_then(applied))).collect();
+        let origins: Vec<String> = o.origins.iter().map(|r| format!("{}:{}:{}:{:?}:{:?}:{:?}:{:?}", r.0, r.1, r.2, r.3, r.4, r.5, r.5.as_deref().and_then(applied))).collect();
         let plans: Vec<String> = o.pending_plans.iter().map(|p| format!("{:?}:{}", self.slot_of(p.0), p.1)).collect();
-        let previews: Vec<String> = self
-            .previews
-            .iter()
-            .map(|p| format!("{:?}:{}:{:?}:{:?}", self.slot_of(p.work), p.version == self.version(p.work), p.before, p.t))
-            .collect();
+        let previews: Vec<String> = self.previews.iter().map(|p| format!("{:?}:{}:{:?}:{:?}", self.slot_of(p.work), p.version == self.version(p.work), p.before, p.t)).collect();
         let st = self.fake.st.lock().unwrap();
         let net = self.net.st.lock().unwrap();
         let raw = format!(
@@ -875,11 +868,7 @@ impl Sim {
         // and whose hold is already gone: the session's own read-back
         // confirmed it (R5's trigger)
         let confirmed_now = new_seasons.iter().any(|rid| {
-            let sent: bool = self
-                .db
-                .conn
-                .query_row("SELECT outcome = 'sent' FROM write_log WHERE request_id = ?1", [rid], |r| r.get(0))
-                .unwrap_or(false);
+            let sent: bool = self.db.conn.query_row("SELECT outcome = 'sent' FROM write_log WHERE request_id = ?1", [rid], |r| r.get(0)).unwrap_or(false);
             let held: bool = self.db.conn.query_row("SELECT EXISTS (SELECT 1 FROM holds WHERE request_id = ?1)", [rid], |r| r.get(0)).unwrap_or(false);
             sent && !held
         });
@@ -1091,12 +1080,7 @@ impl Sim {
         }
         let owed = self.net.st.lock().unwrap().owed;
         if owed {
-            return Err(format!(
-                "the show rating is {:?} after a quiet completion; R5 wants {:?} (Trakt's origin {:?})",
-                self.trakt_show(),
-                self.r5_target(),
-                self.truth()
-            ));
+            return Err(format!("the show rating is {:?} after a quiet completion; R5 wants {:?} (Trakt's origin {:?})", self.trakt_show(), self.r5_target(), self.truth()));
         }
         Ok(())
     }
@@ -1391,6 +1375,3 @@ fn the_checker_itself_catches_a_wrong_origin() {
     s.db.conn.execute("DELETE FROM show_origins WHERE account_id = ''", []).unwrap();
     assert!(s.check(&with, &s.obs(), &[], Truth::Clean).is_err(), "a lost 無法核實 origin is caught");
 }
-
-
-

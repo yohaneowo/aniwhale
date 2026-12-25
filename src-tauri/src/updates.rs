@@ -249,10 +249,7 @@ fn install_dir() -> Option<PathBuf> {
 
 fn updater<R: Runtime>(app: &AppHandle<R>, st: &AppState) -> Result<Updater, String> {
     let st = st.clone();
-    app.updater_builder()
-        .on_before_exit(move || flush(&st))
-        .build()
-        .map_err(|e| format!("更新設定有誤：{e}"))
+    app.updater_builder().on_before_exit(move || flush(&st)).build().map_err(|e| format!("更新設定有誤：{e}"))
 }
 
 /// Install `update` (`bytes` its installer, checked again here). On success
@@ -436,7 +433,10 @@ async fn download<R: Runtime>(app: &AppHandle<R>, st: &AppState, keep: bool) -> 
         Ok(b) => b,
         Err(e) => {
             let msg = match e {
-                tauri_plugin_updater::Error::Minisign(_) | tauri_plugin_updater::Error::SignatureUtf8(_) | tauri_plugin_updater::Error::MissingSignedVersion | tauri_plugin_updater::Error::SignedVersionMismatch { .. } => bad_package(&e),
+                tauri_plugin_updater::Error::Minisign(_)
+                | tauri_plugin_updater::Error::SignatureUtf8(_)
+                | tauri_plugin_updater::Error::MissingSignedVersion
+                | tauri_plugin_updater::Error::SignedVersionMismatch { .. } => bad_package(&e),
                 e => format!("下載更新失敗：{e}"),
             };
             u.set(st, |s| {

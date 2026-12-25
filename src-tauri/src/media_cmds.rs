@@ -343,9 +343,10 @@ pub fn find_sources(state: State<AppState>, work_id: i64, episode: Option<u32>, 
     let key = format!("{}{work_id}", feeds::CACHE_PREFIX);
     // what an older version's built-in sites found (review M1)
     let _ = db.cache_delete_prefix(feeds::OLD_CACHE_PREFIX);
-    let cached = db.cache_get(&key).map_err(err)?.filter(|(_, at)| {
-        chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|t| chrono::Utc::now().signed_duration_since(t).num_minutes() < SEARCH_TTL_MINUTES)
-    });
+    let cached = db
+        .cache_get(&key)
+        .map_err(err)?
+        .filter(|(_, at)| chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|t| chrono::Utc::now().signed_duration_since(t).num_minutes() < SEARCH_TTL_MINUTES));
     let (releases, notes): (Vec<rss::Release>, Vec<sources::SearchNote>) = match cached.filter(|_| !refresh).and_then(|(v, _)| serde_json::from_str(&v).ok()) {
         Some(x) => x,
         None => {
@@ -674,7 +675,17 @@ fn start_bt(st: &AppState, db: &Db, mpv: PathBuf, permit: Permit<Engine>, item: 
     let start = player::resume_position(item.position_sec, item.duration_sec, item.percent);
     let title = title_of(db, &item);
     // the player ends with the app, a crash included (R3-07)
-    let req = PlayRequest { mpv, file: PathBuf::new(), url: Some(url), start, title: title.clone(), extra_args: vec![], contain: true, wid: st.embed.wid(), config_dir: crate::osc::config_dir() };
+    let req = PlayRequest {
+        mpv,
+        file: PathBuf::new(),
+        url: Some(url),
+        start,
+        title: title.clone(),
+        extra_args: vec![],
+        contain: true,
+        wid: st.embed.wid(),
+        config_dir: crate::osc::config_dir(),
+    };
     let session = st.spawn_player(&req).map_err(cancel)?;
     if !session.player.contained() {
         let e = anyhow::anyhow!("播放器沒有放進 job object（不會跟著 app 一起結束），這次不播放");
@@ -690,7 +701,12 @@ fn start_bt(st: &AppState, db: &Db, mpv: PathBuf, permit: Permit<Engine>, item: 
     begin_now(st, id, &title, "bt", &session.pipe, item.work_id, item.episode);
     let file_name = base_name(&file.path).to_string();
     let engine = permit.engine().clone();
-    start_danmaku(st.clone(), id, DanmakuInput::Bt { engine: engine.clone(), torrent: tid, file: file.index, name: file_name.clone(), size: file.len, item_id: item.id }, bangumi_episode(db, item.work_id, item.episode));
+    start_danmaku(
+        st.clone(),
+        id,
+        DanmakuInput::Bt { engine: engine.clone(), torrent: tid, file: file.index, name: file_name.clone(), size: file.len, item_id: item.id },
+        bangumi_episode(db, item.work_id, item.episode),
+    );
     let s = st.clone();
     std::thread::spawn(move || follow_bt(s, active, session, engine, tid));
     Ok(PlayStarted { file_id: 0, item_id: item.id, resume_from: start, source: "bt", file_name, already: false, raised: false })
@@ -702,7 +718,17 @@ fn play_cached(st: &AppState, db: &Db, mpv: PathBuf, item: BtItem, path: PathBuf
     let start = player::resume_position(item.position_sec, item.duration_sec, item.percent);
     let title = title_of(db, &item);
     // the player ends with the app, a crash included: never a player on a cached file without its lease (R3-07)
-    let req = PlayRequest { mpv, file: path.clone(), url: None, start, title: title.clone(), extra_args: vec![], contain: true, wid: st.embed.wid(), config_dir: crate::osc::config_dir() };
+    let req = PlayRequest {
+        mpv,
+        file: path.clone(),
+        url: None,
+        start,
+        title: title.clone(),
+        extra_args: vec![],
+        contain: true,
+        wid: st.embed.wid(),
+        config_dir: crate::osc::config_dir(),
+    };
     // phase 3a: one video area — whatever else plays ends first
     switch_away(st, Key::Item(item.id)).inspect_err(|_| {
         let _ = media::bt_cancel_play(db, &token);
@@ -749,7 +775,17 @@ pub fn play_local(st: &AppState, db: &Db, file_id: i64) -> anyhow::Result<PlaySt
     };
     let start = player::resume_position(file.position_sec, file.duration_sec, file.percent);
     // phase 3a: inside the app's window, and in the app's job object like every player (it has no window of its own to stay open in)
-    let req = PlayRequest { mpv, file: PathBuf::from(&file.path), url: None, start, title: title.clone(), extra_args: vec![], contain: true, wid: st.embed.wid(), config_dir: crate::osc::config_dir() };
+    let req = PlayRequest {
+        mpv,
+        file: PathBuf::from(&file.path),
+        url: None,
+        start,
+        title: title.clone(),
+        extra_args: vec![],
+        contain: true,
+        wid: st.embed.wid(),
+        config_dir: crate::osc::config_dir(),
+    };
     // one video area — whatever else plays ends first
     switch_away(st, Key::File(file_id)).inspect_err(|_| {
         let _ = store::end_play(db, &play.token, None);
@@ -897,14 +933,29 @@ pub enum DanmakuInput {
     File(PathBuf),
     /// the finished file of a cached item: its key is also the item's
     /// (`bt_items.media_key`), which the work page and the shelf read
-    Cached { path: PathBuf, item_id: i64 },
-    Bt { engine: Arc<Engine>, torrent: usize, file: usize, name: String, size: u64, item_id: i64 },
+    Cached {
+        path: PathBuf,
+        item_id: i64,
+    },
+    Bt {
+        engine: Arc<Engine>,
+        torrent: usize,
+        file: usize,
+        name: String,
+        size: u64,
+        item_id: i64,
+    },
     /// phase 3d: a 放映廳 video — no file here to hash (§7.3.6): matched by
     /// its name and the work's Bangumi episode; kept as `theater-<item>:<size>`.
     /// Review H2: asked through the play's own source (its snapshot's site
     /// and token, only while it is current), never the site saved now
     /// review 2 H2: `hash` is the member's and the item's ([`crate::theater::danmaku_hash_of`])
-    Theater { name: String, hash: String, size: u64, src: Arc<dyn danmaku::DanmakuSource> },
+    Theater {
+        name: String,
+        hash: String,
+        size: u64,
+        src: Arc<dyn danmaku::DanmakuSource>,
+    },
 }
 
 /// The danmaku source for a video's key: the website's proxy saved now —
@@ -1585,7 +1636,15 @@ pub fn work_media_of(state: &AppState, db: &Db, work_id: i64) -> anyhow::Result<
             }
         }
         let pct = it.file_len.filter(|l| *l > 0).map(|l| (it.have_bytes as f64 / l as f64 * 100.0).min(100.0));
-        e.bt.push(BtView { id: it.id, title: it.title.clone(), state: it.state, finished: finished_file(&state.cache_root, &it).is_some(), percent: pct, have_bytes: it.have_bytes, file_len: it.file_len });
+        e.bt.push(BtView {
+            id: it.id,
+            title: it.title.clone(),
+            state: it.state,
+            finished: finished_file(&state.cache_root, &it).is_some(),
+            percent: pct,
+            have_bytes: it.have_bytes,
+            file_len: it.file_len,
+        });
     }
     for f in store::files_of_work(db, work_id)? {
         let Some(ep) = f.episode else { continue };
@@ -1631,7 +1690,8 @@ pub fn shelf_media_of(state: &AppState, db: &Db) -> anyhow::Result<BTreeMap<i64,
     for w in store::works(db)? {
         for f in store::files_of_work(db, w.id)? {
             let Some(ep) = f.episode else { continue };
-            let matched = media::cached_media_key(db, &f.path).ok().flatten().and_then(|k| media::danmaku(db, &k).ok().flatten()).is_some_and(|r| r.state == media::DanmakuState::Matched);
+            let matched =
+                media::cached_media_key(db, &f.path).ok().flatten().and_then(|k| media::danmaku(db, &k).ok().flatten()).is_some_and(|r| r.state == media::DanmakuState::Matched);
             if matched {
                 seen.entry((w.id, ep)).or_default().1 = true;
                 out.entry(w.id).or_default();

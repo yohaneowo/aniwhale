@@ -31,7 +31,15 @@ fn h08_no_write_session_starts_while_a_media_command_runs() {
     let it = media::upsert_bt_item(
         &other,
         &w.dir.path().join("bt-cache"),
-        &NewBtItem { work_id: Some(work), episode: Some(1), site: "feed".into(), title: "[G] x - 01".into(), parsed: serde_json::json!({}), source_url: "u".into(), info_hash: None },
+        &NewBtItem {
+            work_id: Some(work),
+            episode: Some(1),
+            site: "feed".into(),
+            title: "[G] x - 01".into(),
+            parsed: serde_json::json!({}),
+            source_url: "u".into(),
+            info_hash: None,
+        },
     )
     .unwrap();
     media::delete_cache_item(&other, w.dir.path(), it.id).unwrap();

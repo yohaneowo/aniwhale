@@ -22,12 +22,6 @@ mod fix5_tests;
 mod flow_tests;
 #[cfg(test)]
 mod installer_tests;
-#[cfg(test)]
-mod phase3a_fix1_tests;
-#[cfg(test)]
-mod phase3a_tests;
-#[cfg(test)]
-mod phase3b_tests;
 mod media_cmds;
 mod member_cmds;
 #[cfg(test)]
@@ -39,6 +33,12 @@ mod osc_fix1_tests;
 mod osc_fix2_tests;
 #[cfg(test)]
 mod osc_tests;
+#[cfg(test)]
+mod phase3a_fix1_tests;
+#[cfg(test)]
+mod phase3a_tests;
+#[cfg(test)]
+mod phase3b_tests;
 mod plays;
 mod single;
 mod state;

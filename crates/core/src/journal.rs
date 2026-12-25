@@ -445,11 +445,8 @@ pub fn recover(db: &Db, journal: &Journal) -> Result<Vec<Applied>> {
             }
         }
     }
-    let bt: Vec<(String, String)> = db
-        .conn
-        .prepare("SELECT token, source FROM bt_plays ORDER BY started_at")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
+    let bt: Vec<(String, String)> =
+        db.conn.prepare("SELECT token, source FROM bt_plays ORDER BY started_at")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     for (token, source) in bt {
         let kind = if source == "bt" { PlayKind::Bt } else { PlayKind::Cache };
         let end = crate::media::bt_end_play_with(db, &token, &Sample::default())?;
@@ -469,7 +466,14 @@ mod tests {
     use super::*;
 
     fn entry(token: &str, pct: f64) -> Entry {
-        Entry { token: token.into(), kind: PlayKind::Bt, sample: Sample { position: Some(pct), duration: Some(100.0), percent: Some(pct), watched_sec: 0.0 }, ended: false, item: None, until_restart: false }
+        Entry {
+            token: token.into(),
+            kind: PlayKind::Bt,
+            sample: Sample { position: Some(pct), duration: Some(100.0), percent: Some(pct), watched_sec: 0.0 },
+            ended: false,
+            item: None,
+            until_restart: false,
+        }
     }
 
     #[test]

@@ -35,7 +35,15 @@ fn cached(st: &AppState, db: &Db, w: i64, ep: u32, hash: &str) -> (i64, PathBuf)
     let it = media::upsert_bt_item(
         db,
         &st.cache_root,
-        &NewBtItem { work_id: Some(w), episode: Some(ep), site: "feed".into(), title: format!("[G] テスト - {ep:02}"), parsed: serde_json::json!({}), source_url: source_of(hash), info_hash: Some(hash.into()) },
+        &NewBtItem {
+            work_id: Some(w),
+            episode: Some(ep),
+            site: "feed".into(),
+            title: format!("[G] テスト - {ep:02}"),
+            parsed: serde_json::json!({}),
+            source_url: source_of(hash),
+            info_hash: Some(hash.into()),
+        },
     )
     .unwrap();
     let dir = PathBuf::from(&it.dir);
@@ -149,7 +157,10 @@ fn fix5_2_a_cache_item_or_a_source_has_one_play_at_a_time() {
     assert_eq!(st.plays.all().len(), 1, "a second play of the same episode started");
     assert_eq!(newest.pipe, mpv.pipe, "a second mpv was started");
     // the same release from 選源 (BT is off: nothing would start anyway)
-    let rel = rss::Release { site: "feed".into(), title: "[G] テスト - 05".into(), torrent: source_of(HASH_A), info_hash: Some(HASH_A.into()), size: None, published: None, page: None };
+    let rel =
+        rss::Release {
+            site: "feed".into(), title: "[G] テスト - 05".into(), torrent: source_of(HASH_A), info_hash: Some(HASH_A.into()), size: None, published: None, page: None
+        };
     let r = {
         let _adm = gate::admit_media(&db, Duration::from_secs(5)).unwrap();
         media_cmds::play_release(&st, &db, w, 5, &rel)

@@ -237,7 +237,8 @@ fn seed_a_data_folder_for_the_real_machine_run() {
         let id = history.len() as u64 + 1;
         history.push(HistoryItem { id, watched_at: ago(days, hour), key: ItemKey::Episode { show, season: 1, number }, title: title.into() });
     };
-    let progress = |work: i64, e: u32, pct: f32, days: i64| store::add_event(&db, work, e, anime_core::model::EpisodeEvent::Progress(pct), Some(ago(days, 22).to_rfc3339())).unwrap();
+    let progress =
+        |work: i64, e: u32, pct: f32, days: i64| store::add_event(&db, work, e, anime_core::model::EpisodeEvent::Progress(pct), Some(ago(days, 22).to_rfc3339())).unwrap();
     // A: 在看, mapped, Trakt has 1–5, the app recorded 1–6 (episode 6 waits), 9 aired → 4 behind; a resume point on episode 7
     let a = store::upsert_work(&db, &NewWork { bgm_id: Some(511936), name: "ロメリア戦記".into(), name_cn: "罗梅莉亚战记".into(), eps: Some(12), ..Default::default() }).unwrap();
     store::set_shelf(&db, a, Some(store::Shelf::Watching)).unwrap();
@@ -288,7 +289,11 @@ fn seed_a_data_folder_for_the_real_machine_run() {
         ep(&mut history, 900005, "Test E", e, 55 - e as i64 * 4, 12);
     }
     ratings.push(RatingItem { key: RatingKey::Season { show: 900005, season: 1 }, rating: 8, rated_at: ago(6, 23), title: "Test E".into() });
-    let f = store::upsert_work(&db, &NewWork { bgm_id: Some(400006), name: "テスト映画F".into(), name_cn: "電影 F".into(), platform: "劇場版".into(), eps: Some(1), ..Default::default() }).unwrap();
+    let f = store::upsert_work(
+        &db,
+        &NewWork { bgm_id: Some(400006), name: "テスト映画F".into(), name_cn: "電影 F".into(), platform: "劇場版".into(), eps: Some(1), ..Default::default() },
+    )
+    .unwrap();
     store::set_shelf(&db, f, Some(store::Shelf::Watched)).unwrap();
     store::save_mapping(&db, f, &mapping("movie", 900006, vec![], "auto")).unwrap();
     let id = history.len() as u64 + 1;
@@ -307,13 +312,19 @@ fn seed_a_data_folder_for_the_real_machine_run() {
         ratings.push(RatingItem { key: RatingKey::Season { show, season: 1 }, rating, rated_at: ago(days, 10), title: format!("show {show}") });
     }
     store::set_account(&db, Some(("test-account", "測試帳號"))).unwrap();
-    anime_core::stats::save_snapshot(&db, &Snapshot { account: "test-account".into(), fetched_at: now - D::minutes(50), activities: Activities::default(), history, ratings, skipped: 1 }).unwrap();
+    anime_core::stats::save_snapshot(
+        &db,
+        &Snapshot { account: "test-account".into(), fetched_at: now - D::minutes(50), activities: Activities::default(), history, ratings, skipped: 1 },
+    )
+    .unwrap();
     // a made-up device token, in the test store only (3c's rule names it; never the owner's)
     if let Ok(explicit) = std::env::var("ANIME_DESKTOP_3B_SECRET_SERVICE") {
         use anime_core::secrets::SecretStore;
         let service = crate::state::secret_service_for(Some(&dir), Some(&explicit)).unwrap();
         assert!(service.starts_with(anime_core::secrets::TEST_SERVICE_PREFIX), "{service}");
-        anime_core::secrets::CredentialManager::new(&service).set(&anime_core::danmaku::site::token_key(anime_core::danmaku::site::DEFAULT_BASE), "ydt_test_phase3b_not_a_real_token").unwrap();
+        anime_core::secrets::CredentialManager::new(&service)
+            .set(&anime_core::danmaku::site::token_key(anime_core::danmaku::site::DEFAULT_BASE), "ydt_test_phase3b_not_a_real_token")
+            .unwrap();
     }
     println!("seeded {}", dir.display());
 }

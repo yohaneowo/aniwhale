@@ -50,7 +50,15 @@ fn cached_episode(st: &AppState, db: &Db, w: i64, ep: u32) -> (i64, std::path::P
     let it = media::upsert_bt_item(
         db,
         &st.cache_root,
-        &NewBtItem { work_id: Some(w), episode: Some(ep), site: "feed".into(), title: format!("[G] テスト - {ep:02}"), parsed: serde_json::json!({}), source_url: format!("magnet:?xt=urn:btih:{hash}"), info_hash: Some(hash.clone()) },
+        &NewBtItem {
+            work_id: Some(w),
+            episode: Some(ep),
+            site: "feed".into(),
+            title: format!("[G] テスト - {ep:02}"),
+            parsed: serde_json::json!({}),
+            source_url: format!("magnet:?xt=urn:btih:{hash}"),
+            info_hash: Some(hash.clone()),
+        },
     )
     .unwrap();
     let dir = std::path::PathBuf::from(&it.dir);

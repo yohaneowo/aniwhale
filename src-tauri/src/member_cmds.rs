@@ -54,8 +54,8 @@ use anime_core::member::{self, error_of, CalendarWindow, DrawFilters, MemberClie
 use anime_core::store;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::State;
@@ -381,7 +381,9 @@ pub fn current_owner(st: &AppState, db: &Db) -> anyhow::Result<Option<Owner>> {
 
 fn current_owner_locked(st: &AppState, db: &Db) -> anyhow::Result<Option<Owner>> {
     Ok(notify_state_locked(st, db)?.and_then(|(n, id)| match (n, id) {
-        (Notify::Ready, Some(id)) => Some(Owner { member_id: id.member_id, trakt_account: id.trakt_account.unwrap_or_default(), site_origin: id.site_origin, admin_origin: id.admin_origin }),
+        (Notify::Ready, Some(id)) => {
+            Some(Owner { member_id: id.member_id, trakt_account: id.trakt_account.unwrap_or_default(), site_origin: id.site_origin, admin_origin: id.admin_origin })
+        }
         _ => None,
     }))
 }
@@ -477,10 +479,7 @@ fn notify_note(n: &Notify, id: Option<&Identity>, local_trakt: Option<&str>) -> 
 pub fn start(st: AppState) {
     let (tx, rx) = mpsc::channel();
     *st.member.kick.lock().unwrap() = Some(tx);
-    std::thread::Builder::new()
-        .name("member-watches".into())
-        .spawn(move || run(st, rx))
-        .expect("spawn member thread");
+    std::thread::Builder::new().name("member-watches".into()).spawn(move || run(st, rx)).expect("spawn member thread");
 }
 
 fn run(st: AppState, rx: Receiver<()>) {
@@ -950,9 +949,9 @@ pub fn calendar_of(st: &AppState, db: &Db, start: Option<String>, days: Option<u
         Some(k) => db.cache_get(k).map_err(err)?,
         None => None,
     };
-    let fresh_enough = cached.as_ref().is_some_and(|(_, at)| {
-        chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|t| chrono::Utc::now().signed_duration_since(t).num_minutes() < CALENDAR_TTL_MINUTES)
-    });
+    let fresh_enough = cached
+        .as_ref()
+        .is_some_and(|(_, at)| chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|t| chrono::Utc::now().signed_duration_since(t).num_minutes() < CALENDAR_TTL_MINUTES));
     if !refresh && fresh_enough {
         let (v, at) = cached.unwrap();
         let window = serde_json::from_str(&v).map_err(|e| e.to_string())?;
