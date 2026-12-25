@@ -20,7 +20,7 @@ def keep(member):
     return None if member.name.rsplit("/", 1)[-1] in LEFT_OUT else member
 
 
-with tarfile.open(out, "w:gz", format=tarfile.PAX_FORMAT) as tar:
+with tarfile.open(out, "w:gz", format=tarfile.PAX_FORMAT, compresslevel=6) as tar:
     tar.add(start, arcname=tree.name, filter=keep)
 
 

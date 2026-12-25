@@ -126,8 +126,10 @@ New-Item -ItemType Directory -Path $bin | Out-Null
 Copy-Item $exe, $com, (Join-Path $src "LICENSE.GPL"), $sources $bin
 Compress-Archive (Join-Path $bin "*") (Join-Path $Out "$name-x86_64.zip")
 
-Get-ChildItem $Out -File | Where-Object Name -ne "SHA256SUMS.txt" | ForEach-Object {
+$sums = Get-ChildItem $Out -File | Where-Object Name -ne "SHA256SUMS.txt" | ForEach-Object {
     "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
-} | Set-Content (Join-Path $Out "SHA256SUMS.txt") -Encoding ascii
+}
+# LF: sha256sum takes a CR for part of the name
+[IO.File]::WriteAllText((Join-Path $Out "SHA256SUMS.txt"), ($sums -join "`n") + "`n")
 Get-Content (Join-Path $Out "SHA256SUMS.txt")
 Get-ChildItem $Out | ForEach-Object { "$($_.Name) $([math]::Round($_.Length / 1MB, 1)) MB" }
