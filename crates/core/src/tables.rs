@@ -38,12 +38,18 @@ impl Tables {
 
     pub fn from_json(bangumi_data: &Value, fribb: &Value) -> Tables {
         let mut t = Tables::default();
+        t.index_bangumi(bangumi_data);
+        t.index_fribb(fribb);
+        t
+    }
+
+    fn index_bangumi(&mut self, bangumi_data: &Value) {
         for it in bangumi_data["items"].as_array().into_iter().flatten() {
             let mut bgm = None;
             let mut anidb = None;
             let mut tmdb = None;
             for s in it["sites"].as_array().into_iter().flatten() {
-                let id = s["id"].as_str().map(String::from);
+                let id = s["id"].as_str();
                 match s["site"].as_str() {
                     Some("bangumi") if bgm.is_none() => bgm = id.and_then(|i| i.parse().ok()),
                     Some("anidb") if anidb.is_none() => anidb = id.and_then(|i| i.parse().ok()),
@@ -52,12 +58,15 @@ impl Tables {
                 }
             }
             if let Some(b) = bgm {
-                t.bd.insert(b, (anidb, tmdb));
+                self.bd.insert(b, (anidb, tmdb.map(String::from)));
             }
         }
+    }
+
+    fn index_fribb(&mut self, fribb: &Value) {
         for x in fribb.as_array().into_iter().flatten() {
             let Some(a) = x["anidb_id"].as_u64() else { continue };
-            if t.fribb.contains_key(&a) {
+            if self.fribb.contains_key(&a) {
                 continue; // first row wins, like the prototype
             }
             let tm = &x["themoviedb_id"];
@@ -68,9 +77,8 @@ impl Tables {
                 _ => None,
             };
             let season = x["season"]["tmdb"].as_u64().map(|s| s as u32);
-            t.fribb.insert(a, (tv, movie, season));
+            self.fribb.insert(a, (tv, movie, season));
         }
-        t
     }
 
     /// Candidates for one Bangumi subject: Fribb first, then bangumi-data's TMDB field.
@@ -140,9 +148,14 @@ pub fn load(dir: &Path) -> Result<Tables> {
     if !bd.exists() || !fr.exists() {
         return Ok(Tables::default());
     }
-    let bdv: Value = serde_json::from_slice(&std::fs::read(&bd)?)?;
-    let frv: Value = serde_json::from_slice(&std::fs::read(&fr)?)?;
-    Ok(Tables::from_json(&bdv, &frv))
+    fn read_json(path: &Path) -> Result<Value> {
+        Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+    }
+    // Drop each JSON tree after indexing it, before reading the next file.
+    let mut t = Tables::default();
+    t.index_bangumi(&read_json(&bd)?);
+    t.index_fribb(&read_json(&fr)?);
+    Ok(t)
 }
 
 #[cfg(test)]
@@ -167,5 +180,26 @@ mod tests {
         );
         assert_eq!(t.hints(200), vec![TmdbHint { kind: Kind::Movie, tmdb_id: 9, season: None, source: "bangumi-data" }]);
         assert!(t.hints(300).is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let (bd_path, fr_path) = cache_paths(dir.path());
+        std::fs::write(bd_path, bd.to_string()).unwrap();
+        std::fs::write(fr_path, fr.to_string()).unwrap();
+        let loaded = load(dir.path()).unwrap();
+        assert_eq!(loaded.bd, t.bd);
+        assert_eq!(loaded.fribb, t.fribb);
+    }
+
+    #[test]
+    fn incomplete_cache_is_empty_but_invalid_json_in_a_complete_cache_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bd, fr) = cache_paths(dir.path());
+        std::fs::write(&bd, "{").unwrap();
+        assert!(load(dir.path()).unwrap().is_empty());
+        std::fs::write(&fr, "[]").unwrap();
+        assert!(load(dir.path()).is_err());
+        std::fs::write(&bd, r#"{"items":[]}"#).unwrap();
+        std::fs::write(&fr, "[").unwrap();
+        assert!(load(dir.path()).is_err());
     }
 }
