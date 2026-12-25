@@ -40,6 +40,8 @@ foreach ($change in @(
         @("-Dlibplacebo:vulkan=enabled ``", "-Dlibplacebo:vulkan=disabled ``"),
         @("-Dffmpeg:vulkan=auto ``", "-Dffmpeg:vulkan=disabled ``"),
         @("cp ./build/subprojects/vulkan-loader/vulkan.dll ./build/vulkan-1.dll`n", ""),
+        # the C and C++ runtime goes into mpv.exe: not every Windows has the Visual C++ one
+        @("meson setup build ```n", "meson setup build ```n    -Db_vscrt=mt ```n"),
         # subrandr (YouTube's subtitle format): a Rust library that needs a nightly compiler
         @("-Dsubrandr=enabled ``", "-Dsubrandr=disabled ``")
     )) {
@@ -69,18 +71,27 @@ if ($about -notmatch [regex]::Escape("v$Version")) { throw "not mpv v$Version" }
 foreach ($ask in @(
         @("--vo=help", "gpu-next"), @("--gpu-context=help", "d3d11"), @("--ao=help", "wasapi"), @("--hwdec=help", "d3d11va"),
         @("--vd=help", "libdav1d"), @("--vd=help", "hevc"), @("--ad=help", "flac"), @("--ad=help", "opus"),
-        @("--list-protocols", "https://"), @("--list-options", "--script-opts"), @("--list-options", "--input-ipc-server")
+        @("--list-protocols", "https://"), @("--list-options", "--input-ipc-server")
     )) {
     $said = (& $com --no-config $ask[0]) -join "`n"
     if (-not $said.Contains($ask[1])) { throw "mpv $($ask[0]) does not name $($ask[1]):`n$said" }
 }
+# the app's control bar is a Lua script: one has to run
+$lua = Join-Path $Work "runs.lua"
+[IO.File]::WriteAllText($lua, "require 'mp.assdraw'`nprint('lua runs in mpv ' .. mp.get_property('mpv-version'))`nmp.command('quit')`n")
+$said = (& $com --no-config --idle=yes --vo=null --ao=null "--script=$lua") -join "`n"
+if (-not $said.Contains("lua runs in mpv")) { throw "mpv runs no Lua script:`n$said" }
+
+# DLLs that are part of every Windows 10 (1903 and later) and 11; anything else (a compiler's runtime, vulkan-1.dll) may
+# be on this machine and missing on a member's
+$windowsDlls = "advapi32", "avicap32", "avrt", "bcrypt", "bcryptprimitives", "cfgmgr32", "combase", "comdlg32", "crypt32", "d3d11", "d3d9",
+    "d3dcompiler_47", "dbghelp", "dnsapi", "dwmapi", "dwrite", "dxgi", "dxva2", "gdi32", "icu", "imm32", "iphlpapi", "kernel32", "mf", "mfplat",
+    "mfreadwrite", "msimg32", "ncrypt", "normaliz", "ntdll", "ole32", "oleaut32", "opengl32", "powrprof", "propsys", "psapi", "rpcrt4", "secur32",
+    "setupapi", "shcore", "shell32", "shlwapi", "user32", "userenv", "uxtheme", "version", "winmm", "wldap32", "ws2_32"
 $dlls = @(dumpbin /nologo /dependents $exe | Where-Object { $_ -match '^\s+(\S+\.dll)\s*$' } | ForEach-Object { $_.Trim() })
 if (-not $dlls) { throw "dumpbin named no DLL" }
-foreach ($dll in $dlls) {
-    # api-ms-win-*: Windows' own names for parts of it
-    if ($dll -notlike "api-ms-win-*" -and -not (Test-Path (Join-Path $env:SystemRoot "System32\$dll"))) { throw "mpv.exe needs $dll, which Windows does not have" }
-    if ($dll -match '^(vcruntime|msvcp|vulkan)') { throw "mpv.exe needs $dll, which not every Windows has" }
-}
+$other = @($dlls | Where-Object { $_ -notlike "api-ms-win-*" -and ($_ -replace '\.dll$') -notin $windowsDlls })
+if ($other) { throw "mpv.exe needs what not every Windows has: $($other -join ', ')" }
 Write-Output "mpv.exe needs: $($dlls -join ', ')"
 
 # ---- the source: every project built, at the commit it was built from

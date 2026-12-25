@@ -3,7 +3,7 @@
 安裝包附一個獨立的 `mpv\mpv.exe`。mpv 是 GPL，散布執行檔就要一併提供同一版的完整原始碼，包括編在裡面的 FFmpeg 和其他函式庫。官方的 Windows 版沒有附這些，所以這裡自己編：
 
 - `.github/workflows/mpv.yml` 在 GitHub 的 Windows 機器上，用 mpv 官方的 `ci/build-win32.ps1` 編指定的版本。
-- `build.ps1` 只關掉 app 用不到的 Vulkan 和 subrandr，mpv 和函式庫的程式碼沒有修改。
+- `build.ps1` 只關掉 app 用不到的 Vulkan 和 subrandr，並把 C++ 執行階段編進 mpv.exe（電腦不用另外裝 Visual C++）；mpv 和函式庫的程式碼沒有修改。
 - 編完把當時抓到的整棵原始碼一起打包，每個專案的 commit 寫在 `SOURCES.txt`。
 
 ## 換版本
