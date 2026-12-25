@@ -79,15 +79,22 @@ foreach ($ask in @(
 # the app's control bar is a Lua script: one has to run
 $lua = Join-Path $Work "runs.lua"
 [IO.File]::WriteAllText($lua, "require 'mp.assdraw'`nprint('lua runs in mpv ' .. mp.get_property('mpv-version'))`nmp.command('quit')`n")
-$said = (& $com --no-config --idle=yes --vo=null --ao=null "--script=$lua") -join "`n"
+$heard = Join-Path $Work "runs.txt"
+$run = Start-Process $com -ArgumentList "--no-config", "--idle=yes", "--vo=null", "--ao=null", "--script=`"$lua`"" -RedirectStandardOutput $heard -NoNewWindow -PassThru
+if (-not $run.WaitForExit(60000)) {
+    # a script that does not load never says quit
+    Get-Process mpv -ErrorAction SilentlyContinue | Stop-Process -Force
+    throw "mpv runs no Lua script (60 s):`n$(Get-Content $heard -Raw)"
+}
+$said = [string] (Get-Content $heard -Raw)
 if (-not $said.Contains("lua runs in mpv")) { throw "mpv runs no Lua script:`n$said" }
 
-# DLLs that are part of every Windows 10 (1903 and later) and 11; anything else (a compiler's runtime, vulkan-1.dll) may
-# be on this machine and missing on a member's
-$windowsDlls = "advapi32", "avicap32", "avrt", "bcrypt", "bcryptprimitives", "cfgmgr32", "combase", "comdlg32", "crypt32", "d3d11", "d3d9",
-    "d3dcompiler_47", "dbghelp", "dnsapi", "dwmapi", "dwrite", "dxgi", "dxva2", "gdi32", "icu", "imm32", "iphlpapi", "kernel32", "mf", "mfplat",
-    "mfreadwrite", "msimg32", "ncrypt", "normaliz", "ntdll", "ole32", "oleaut32", "opengl32", "powrprof", "propsys", "psapi", "rpcrt4", "secur32",
-    "setupapi", "shcore", "shell32", "shlwapi", "user32", "userenv", "uxtheme", "version", "winmm", "wldap32", "ws2_32"
+# DLLs that are part of every Windows 10 (1903 and later) and 11, the N editions included (those have no
+# Media Foundation: mf*.dll). Anything else, such as a compiler's runtime or vulkan-1.dll, may be on this
+# machine and missing on a member's
+$windowsDlls = "advapi32", "avrt", "bcrypt", "bcryptprimitives", "cfgmgr32", "crypt32", "d3d11", "dwmapi", "dwrite", "dxgi", "gdi32", "icu", "imm32",
+    "iphlpapi", "kernel32", "ncrypt", "normaliz", "ntdll", "ole32", "oleaut32", "opengl32", "secur32", "setupapi", "shell32", "shlwapi", "user32",
+    "userenv", "uxtheme", "version", "winmm", "wldap32", "ws2_32"
 $dlls = @(dumpbin /nologo /dependents $exe | Where-Object { $_ -match '^\s+(\S+\.dll)\s*$' } | ForEach-Object { $_.Trim() })
 if (-not $dlls) { throw "dumpbin named no DLL" }
 $other = @($dlls | Where-Object { $_ -notlike "api-ms-win-*" -and ($_ -replace '\.dll$') -notin $windowsDlls })
