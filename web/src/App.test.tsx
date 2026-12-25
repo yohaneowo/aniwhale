@@ -66,9 +66,13 @@ vi.mock("react", async (importOriginal) => {
 
 // ---- the Tauri event module: listeners go to the test
 const listeners = new Map<string, (event: { payload: unknown }) => void>();
+let pendingListen: Promise<void> | undefined;
+let failedListen: string | undefined;
 vi.mock("@tauri-apps/api/event", () => ({
   listen: async (name: string, handler: (event: { payload: unknown }) => void) => {
+    if (name === failedListen) throw new Error("registration failed");
     listeners.set(name, handler);
+    if (name === "now-playing") await pendingListen;
     return () => listeners.delete(name);
   },
 }));
@@ -166,6 +170,8 @@ beforeEach(() => {
   nowRequests = [];
   calls = [];
   listeners.clear();
+  pendingListen = undefined;
+  failedListen = undefined;
   setInvoker(<T,>(cmd: string) => {
     calls.push(cmd);
     if (cmd === "app_info") return Promise.resolve(info as T);
@@ -173,10 +179,38 @@ beforeEach(() => {
     return Promise.reject(new Error(`unexpected command ${cmd}`));
   });
 });
-afterEach(() => {
-  // unmount: every effect's cleanup (the listeners, the polling timers)
+function unmount() {
   for (const s of slots) s.cleanup?.();
+  slots.length = 0;
+}
+afterEach(() => {
+  unmount();
   setInvoker(async () => Promise.reject(new Error("no invoker")));
+});
+
+describe("App event subscriptions", () => {
+  it("skips registration if the effect ends before the event module loads", async () => {
+    render();
+    unmount();
+    await vi.dynamicImportSettled();
+    expect(listeners.size).toBe(0);
+  });
+
+  it("ignores events after cleanup and releases late listeners even if a sibling failed", async () => {
+    let finish!: () => void;
+    pendingListen = new Promise<void>((resolve) => (finish = resolve));
+    failedListen = "show-mini";
+    render();
+    await vi.dynamicImportSettled();
+    fire("now-playing", null);
+    expect(nowRequests).toHaveLength(1);
+    unmount();
+    fire("now-playing", null);
+    expect(nowRequests).toHaveLength(1);
+    finish();
+    await vi.dynamicImportSettled();
+    expect(listeners.size).toBe(0);
+  });
 });
 
 describe("App: what plays now, with answers out of order (phase 3a fix 2, review 2 H3; phase 3b, review 3 H3)", () => {
