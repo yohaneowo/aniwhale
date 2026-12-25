@@ -50,23 +50,6 @@ function Assert-BuildMemory {
     if ($free -lt $MinFreeGB) { throw "only $free GB free (need $MinFreeGB GB): not building now" }
 }
 
-# Cargo locks only one target directory. Coordinate installer builds across
-# checkouts in this Windows session, including preparation and output copies.
-$buildSlot = [System.Threading.Mutex]::new($false, 'Local\AniWhale.InstallerBuild')
-$ownsSlot = $false
-try {
-    try {
-        $ownsSlot = $buildSlot.WaitOne(0)
-        if (-not $ownsSlot) {
-            Write-Output "Waiting for the other AniWhale installer build to finish..."
-            $ownsSlot = $buildSlot.WaitOne()
-        }
-    } catch [System.Threading.AbandonedMutexException] {
-        # Windows grants ownership to the waiter if the previous process died.
-        $ownsSlot = $true
-    }
-    Assert-BuildMemory
-
 $repo = Split-Path -Parent $PSScriptRoot
 Set-Location $repo
 
@@ -156,6 +139,26 @@ foreach ($f in $configFiles) {
     $resources[$f.FullName] = "mpv-config/$rel"
 }
 Write-Output "mpv-config: $($configFiles.Count) files"
+
+# Cargo locks only one target directory. Coordinate installer builds across
+# checkouts in this Windows session, after read-only validation and through output copies.
+$buildSlot = [System.Threading.Mutex]::new($false, 'Local\AniWhale.InstallerBuild')
+$ownsSlot = $false
+try {
+    try {
+        $ownsSlot = $buildSlot.WaitOne(0)
+        if (-not $ownsSlot) {
+            Write-Output "Waiting for the other AniWhale installer build to finish..."
+            $ownsSlot = $buildSlot.WaitOne()
+        }
+    } catch [System.Threading.AbandonedMutexException] {
+        # Windows grants ownership to the waiter if the previous process died.
+        $ownsSlot = $true
+    }
+    Assert-BuildMemory
+
+# A queued build may have waited while an output path changed.
+$outDir = Resolve-OutDir $Out $repo
 
 # ---- the WebView2 bootstrapper put in the installer (docs §1): Microsoft's, checked
 # Microsoft's code-signing roots (Microsoft Root Certificate Authority 2010 and 2011, Microsoft
