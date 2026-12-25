@@ -83,7 +83,7 @@ $heard = Join-Path $Work "runs.txt"
 $run = Start-Process $com -ArgumentList "--no-config", "--idle=yes", "--vo=null", "--ao=null", "--script=`"$lua`"" -RedirectStandardOutput $heard -NoNewWindow -PassThru
 if (-not $run.WaitForExit(60000)) {
     # a script that does not load never says quit
-    Get-Process mpv -ErrorAction SilentlyContinue | Stop-Process -Force
+    $run.Kill($true) # mpv.com and the mpv.exe it started
     throw "mpv runs no Lua script (60 s):`n$(Get-Content $heard -Raw)"
 }
 $said = [string] (Get-Content $heard -Raw)
