@@ -2,7 +2,7 @@
 
 ## 打包
 
-需要：Rust（版本由 `rust-toolchain.toml` 決定）、Node 24＋pnpm、`cargo install tauri-cli --version 2.12.6 --locked`、一份 Windows 版 mpv（資料夾裡要有 `mpv.exe` 和 `LICENSE.GPL`，少一個就停）。
+需要：Rust（版本由 `rust-toolchain.toml` 決定）、Node 24＋pnpm、`cargo install tauri-cli --version 2.12.6 --locked`、一份 Windows 版 mpv（資料夾裡要有 `mpv.exe` 和 `LICENSE.GPL`，少一個就停）。要散布安裝檔就用 `release.yml` 寫的那一份，它附有完整原始碼（[tools/mpv](../tools/mpv/README.md)）。
 
 ```powershell
 cd web; pnpm install; cd ..
@@ -30,8 +30,7 @@ powershell -ExecutionPolicy Bypass -File tools\build.ps1 -Out target\release-out
    - 勾 Required reviewers，加上負責發布的人。
    - Deployment branches and tags 選 Selected branches and tags，加一條 Tag 規則 `v*`。
    - 把 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 加成這個 environment 的 environment secret。不要加成 repository secret，否則不用核准就拿得到。
-4. **Settings → Secrets and variables → Actions → Variables**：加 `MPV_SOURCE_URL`，填安裝包裡那一版 mpv 的完整原始碼下載位置。mpv 是 GPL，散布它的執行檔就要提供對應的原始碼，包括編在裡面的 FFmpeg 和其他函式庫。官方的 full 版是用當時最新的 FFmpeg 等原始碼編的，發布頁沒有附這些，所以要自己留一份，或改用自己編的 mpv。沒設定時 workflow 會停。
-5. **Settings → Actions → General → Workflow permissions** 選 Read repository contents。
+4. **Settings → Actions → General → Workflow permissions** 選 Read repository contents。
 
 ## 每次發布
 

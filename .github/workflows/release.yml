@@ -14,9 +14,7 @@
 #     and tags = the tag pattern v*, and these environment secrets (not repo secrets):
 #       TAURI_SIGNING_PRIVATE_KEY           the update signing private key (the key file's text)
 #       TAURI_SIGNING_PRIVATE_KEY_PASSWORD  its password
-#   - the variable MPV_SOURCE_URL: where the complete source of the mpv build below (mpv, FFmpeg
-#     and the libraries in it) can be downloaded. The GPL asks for it; unset, nothing is released.
-#   - optional variable APP_PRODUCT_NAME: the installer's product name (unset: tauri.conf.json's)
+#   - optional variable APP_PRODUCT_NAME: the installer's product name (unset: AniWhale)
 # No names are written here: the repo the app asks for updates is the one this runs in.
 # Every action is pinned to a full commit (the version it was tagged as in the comment).
 
@@ -98,11 +96,12 @@ jobs:
       VERSION: ${{ needs.check.outputs.version }}
       NOTES: ${{ needs.check.outputs.notes }}
       RELEASE_BRANCH: main
-      APP_PRODUCT_NAME: ${{ vars.APP_PRODUCT_NAME }}
-      MPV_SOURCE_URL: ${{ vars.MPV_SOURCE_URL }}
-      # the mpv put in the installer: the official Windows build, checked against its hash
-      MPV_URL: https://github.com/mpv-player/mpv/releases/download/v0.42.0/mpv-v0.42.0-x86_64-w64-mingw32-full.zip
-      MPV_SHA256: c7d4ff6a67dd33659f71d81efa56335fea2213c7522fd67235f3abf0d9ea1dbd
+      APP_PRODUCT_NAME: ${{ vars.APP_PRODUCT_NAME || 'AniWhale' }}
+      # the mpv put in the installer: built by mpv.yml (tools/mpv/README.md), checked against its hash,
+      # and the complete source it was built from, which the GPL asks to be offered with it
+      MPV_URL: https://github.com/yohaneowo/aniwhale/releases/download/mpv-0.42.0-r1/mpv-0.42.0-r1-x86_64.zip
+      MPV_SHA256: 18c332a7d2e0ea26fc7e7d35f9c02575eac18bf65066af10756200821eb6a1de
+      MPV_SOURCE_URL: https://github.com/yohaneowo/aniwhale/releases/download/mpv-0.42.0-r1/mpv-0.42.0-r1-source.tar.gz
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -120,7 +119,8 @@ jobs:
       - name: The source of the mpv in the installer is offered
         shell: pwsh
         run: |
-          if ($env:MPV_SOURCE_URL -notmatch '^https://\S+$') { throw "the variable MPV_SOURCE_URL is not set (docs/releasing.md): the installer has a GPL mpv in it, its source has to be offered with it" }
+          # there to be downloaded, not only named
+          Invoke-WebRequest $env:MPV_SOURCE_URL -Method Head | Out-Null
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:

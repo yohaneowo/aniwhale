@@ -4,7 +4,7 @@ AniWhale 本身是 AGPL-3.0。下面是隨 app 一起散布、或複製進這個
 
 | 軟體 | 授權 | 怎麼用 |
 |---|---|---|
-| [mpv](https://mpv.io) | GPL-2.0-or-later（完整建置可能含 GPL-3.0 元件） | 安裝包裡的獨立程式 `mpv\mpv.exe`，沒有修改，授權全文在旁邊的 `LICENSE.GPL`。用哪一版、從哪裡下載寫在 `.github/workflows/release.yml`；每一版安裝檔的發布頁會寫明對應原始碼的下載位置。這個 repo 裡沒有 mpv |
+| [mpv](https://mpv.io) | GPL-2.0-or-later（完整建置可能含 GPL-3.0 元件） | 安裝包裡的獨立程式 `mpv\mpv.exe`，沒有修改，授權全文在旁邊的 `LICENSE.GPL`。由 `tools/mpv` 編出來，用哪一版、從哪裡下載寫在 `.github/workflows/release.yml`；每一版安裝檔的發布頁會寫明對應原始碼的下載位置。這個 repo 裡沒有 mpv |
 | [Anime4K](https://github.com/bloc97/Anime4K) v4.0.1 | MIT | `src-tauri/mpv-config/shaders/anime4k`，授權全文在同一個資料夾 |
 | [librqbit](https://github.com/ikatson/rqbit) 9.1.0 | Apache-2.0 | `third_party/librqbit-9.1.0`，**有修改**，改了什麼寫在該資料夾的 `ANIME-DESKTOP-PATCH.md` |
 | [Tauri](https://tauri.app) 的 NSIS 安裝程式樣板 | MIT 或 Apache-2.0 | `src-tauri/nsis/installer.nsi`，有修改 |
