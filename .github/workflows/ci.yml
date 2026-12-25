@@ -16,6 +16,7 @@ concurrency:
 
 jobs:
   changes:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -28,10 +29,10 @@ jobs:
           persist-credentials: false
       - id: scope
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           # Compare the tested tree with its base, including removals and both sides
-          # of renames. Manual runs and unknown bases keep the complete suite.
+          # of renames. Never trim main pushes, which can cancel an earlier run.
           if [[ -z "$BASE" ]] || ! git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
             exit 0
           fi
@@ -46,9 +47,17 @@ jobs:
             echo "skip_web=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # This source check walks tools/mpv too. Run it without compiling the
+      # desktop dependency tree whenever the full Rust job would be skipped.
+      - name: Check source policy
+        if: steps.scope.outputs.skip_rust == 'true'
+        run: |
+          CARGO_MANIFEST_DIR="$PWD/src-tauri" rustc +stable --edition=2021 --test src-tauri/checks/no_danmaku_credentials.rs -o "$RUNNER_TEMP/check-source"
+          "$RUNNER_TEMP/check-source"
+
   web:
     needs: changes
-    if: "!cancelled() && needs.changes.outputs.skip_web != 'true'"
+    if: "!cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.skip_web != 'true')"
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -73,7 +82,7 @@ jobs:
 
   rust:
     needs: changes
-    if: "!cancelled() && needs.changes.outputs.skip_rust != 'true'"
+    if: "!cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.skip_rust != 'true')"
     runs-on: windows-latest
     timeout-minutes: 45
     env:
