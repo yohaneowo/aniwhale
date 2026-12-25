@@ -15,7 +15,40 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      skip_web: ${{ steps.scope.outputs.skip_web }}
+      skip_rust: ${{ steps.scope.outputs.skip_rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # Compare the tested tree with its base, including removals and both sides
+          # of renames. Manual runs and unknown bases keep the complete suite.
+          if [[ -z "$BASE" ]] || ! git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
+            exit 0
+          fi
+          # The native mpv build has its own workflow. Rust tests read App.tsx,
+          # tools/build.ps1, release.yml and docs/releasing.md, so keep these in scope.
+          independent=(':(exclude)tools/mpv/' ':(exclude).github/workflows/mpv.yml'
+                       ':(exclude)README.md' ':(exclude)AGENTS.md')
+          if git diff --quiet --no-renames "$BASE" HEAD -- . "${independent[@]}"; then
+            echo "skip_rust=true" >> "$GITHUB_OUTPUT"
+            echo "skip_web=true" >> "$GITHUB_OUTPUT"
+          elif git diff --quiet --no-renames "$BASE" HEAD -- . "${independent[@]}" ':(exclude)crates/' ':(exclude)src-tauri/src/'; then
+            echo "skip_web=true" >> "$GITHUB_OUTPUT"
+          fi
+
   web:
+    needs: changes
+    if: "!cancelled() && needs.changes.outputs.skip_web != 'true'"
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -39,6 +72,8 @@ jobs:
         run: pnpm build
 
   rust:
+    needs: changes
+    if: "!cancelled() && needs.changes.outputs.skip_rust != 'true'"
     runs-on: windows-latest
     timeout-minutes: 45
     env:
