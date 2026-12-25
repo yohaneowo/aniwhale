@@ -10,8 +10,10 @@ import tarfile
 
 LEFT_OUT = {".git", "packagecache"}
 tree, out = pathlib.Path(sys.argv[1]).resolve(), sys.argv[2]
-# paths in it can be longer than Windows' usual 260 characters
-start = ("\\\\?\\" if os.name == "nt" else "") + str(tree)
+start = str(tree)
+if os.name == "nt" and not start.startswith("\\\\?\\"):
+    # paths in it can be longer than Windows' usual 260 characters
+    start = "\\\\?\\UNC" + start[1:] if start.startswith("\\\\") else "\\\\?\\" + start
 
 
 def keep(member):
@@ -34,6 +36,7 @@ def count(folder):
 # read back whole: every file of the tree is in it
 with tarfile.open(out) as tar:
     packed = sum(not member.isdir() for member in tar)
-if packed != count(start):
-    sys.exit(f"{packed} files packed, the tree has {count(start)}")
+expected = count(start)
+if packed != expected:
+    sys.exit(f"{packed} files packed, the tree has {expected}")
 print(f"{packed} files packed")
