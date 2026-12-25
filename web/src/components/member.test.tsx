@@ -135,8 +135,9 @@ describe("member login card", () => {
   });
 
   it("a login kept while the server can't be asked says so", () => {
-    expect(loginDone({ error: null })).toBe("登入成功");
-    expect(loginDone({ error: "離線" })).toContain("離線");
+    expect(loginDone({ logged_in: true, error: null })).toBe("登入成功");
+    expect(loginDone({ logged_in: true, error: "離線" })).toContain("離線");
+    expect(loginDone({ logged_in: false, error: null })).toContain("途中改過");
   });
 
   it("a site without a known admin says so; a local test server asks for a test token", () => {

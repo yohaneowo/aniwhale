@@ -20,7 +20,8 @@ export function signedInLine(s: Pick<MemberStatus, "site_base" | "token_hint" | 
 }
 
 /** What a login that was kept says. */
-export function loginDone(s: Pick<MemberStatus, "error">): string {
+export function loginDone(s: Pick<MemberStatus, "logged_in" | "error">): string {
+  if (!s.logged_in) return "登入資料已存給登入時的網站，但網站網址途中改過了";
   return s.error ? `登入資料已保存，但現在問不到伺服器：${s.error}` : "登入成功";
 }
 
@@ -141,16 +142,24 @@ export function MemberPage() {
   const loginElsewhere = !loggingIn && status?.login_pending === true;
   useEffect(() => {
     if (!loginElsewhere) return;
+    let over = false;
+    const stop = () => {
+      over = true;
+      clearInterval(t);
+    };
     const t = setInterval(() => {
       memberApi.status(false).then(
         (s) => {
-          if (!s.login_pending) loadStatus(true);
+          if (over || s.login_pending) return;
+          stop();
+          // shown at once, so that a full check that fails does not leave the page waiting
+          void statusCall(async () => s).then(() => loadStatus(true));
         },
-        () => undefined,
+        () => undefined, // asked again
       );
     }, 2000);
-    return () => clearInterval(t);
-  }, [loginElsewhere, loadStatus]);
+    return stop;
+  }, [loginElsewhere, statusCall, loadStatus]);
 
   const loadCalendar = useCallback((from: string, refresh: boolean) => {
     const n = ++calSeq.current;

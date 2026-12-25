@@ -178,7 +178,7 @@ mod tests {
     ) -> (Result<String>, Vec<Request>, String, String) {
         let http = Recorder::new(answer);
         let ctl = LoginControl::default();
-        let attempt = ctl.begin();
+        let attempt = ctl.begin().unwrap();
         let (tx, rx) = mpsc::channel();
         let opened = Arc::new(Mutex::new(String::new()));
         let seen = opened.clone();
@@ -190,6 +190,7 @@ mod tests {
         };
         let got = sign_in_within(&http, SITE, "My PC", &attempt, Duration::from_secs(10), open, |t| {
             assert!(!ctl.cancel() && ctl.pending(), "being kept: past cancelling, not over");
+            assert!(ctl.begin().is_err() && ctl.pending(), "and no other login takes its place");
             keep(t)
         });
         let page = opened.lock().unwrap().clone();
@@ -278,7 +279,7 @@ mod tests {
             }
             json_response(200, json!({}))
         });
-        let attempt = ctl.begin();
+        let attempt = ctl.begin().unwrap();
         let e = sign_in_within(
             &http,
             SITE,
@@ -306,7 +307,7 @@ mod tests {
         let http = Recorder::new(|_| panic!("nothing is sent"));
         let port = Arc::new(Mutex::new(String::new()));
         let (c, p) = (ctl.clone(), port.clone());
-        let attempt = ctl.begin();
+        let attempt = ctl.begin().unwrap();
         let e = sign_in_within(
             &http,
             SITE,
@@ -331,7 +332,7 @@ mod tests {
         let ctl = LoginControl::default();
         let http = Recorder::new(|_| json_response(401, json!({"error": "unauthorized"})));
         for base in ["http://site.example", "https://site.example/path", "https://a@site.example", "ftp://x", ""] {
-            assert!(sign_in(&http, base, "PC", &ctl.begin(), |_| panic!("not opened"), kept).is_err(), "{base}");
+            assert!(sign_in(&http, base, "PC", &ctl.begin().unwrap(), |_| panic!("not opened"), kept).is_err(), "{base}");
             assert!(sign_out(&http, base, TOKEN).is_err(), "{base}");
         }
         assert!(sign_out(&http, "http://127.0.0.1:3000", TOKEN).is_err(), "a real token never leaves over http");

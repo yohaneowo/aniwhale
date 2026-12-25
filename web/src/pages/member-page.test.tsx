@@ -331,7 +331,11 @@ describe("MemberPage (3c-M8): logout and another identity drop what the one befo
       expect(waiting("member_status"), "still waiting: nothing else is asked").toBe(0);
       vi.advanceTimersByTime(2000);
       take("member_status").resolve(signedIn("set-b", null));
-      await settle();
+      tree = await settle();
+      expect(loginProps(tree), "shown before the full check answers").toBeUndefined();
+      // a slow full check is asked once
+      vi.advanceTimersByTime(10000);
+      expect(waiting("member_status")).toBe(1);
       const check = take("member_status");
       expect(check.args).toEqual({ check: true });
       check.resolve(signedIn("set-b", 2));

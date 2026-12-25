@@ -409,6 +409,28 @@ fn a_browser_login_does_not_replace_a_token_saved_meanwhile() {
     assert!(!w.st.member_login.pending());
 }
 
+/// Another site chosen in 設定 while admin is asked keeps the first site's
+/// token, so that one is not revoked: it works when the site is chosen again.
+#[test]
+fn a_browser_login_survives_another_site_chosen_while_it_is_confirmed() {
+    let w = world();
+    let db = w.st.db().unwrap();
+    let gate = Arc::new(Barrier::new(2));
+    *w.fake.hold.lock().unwrap() = Some(("/me".into(), gate.clone()));
+    let s = std::thread::scope(|scope| {
+        let login = scope.spawn(|| member_cmds::login_in_browser(&w.st, &w.st.db().unwrap(), DEV, "", press_allow));
+        gate.wait(); // admin is being asked
+        assert!(w.st.member_login.pending());
+        media_cmds::save_site(&w.st, &db, "https://other.example", "").unwrap();
+        gate.wait();
+        login.join().unwrap()
+    });
+    assert!(!s.unwrap().logged_in, "the other site has no login");
+    assert_eq!(w.st.secrets.get(&site::token_key(DEV)).unwrap().as_deref(), Some(TOKEN));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(site_login_requests(&w, 1).len(), 1, "nothing revoked");
+}
+
 /// A browser login is known as one from the moment its token is in, before
 /// admin has answered: an app closed right then still revokes it at logout.
 /// Admin out of reach is no refusal: the token is kept.

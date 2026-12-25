@@ -844,18 +844,18 @@ pub fn login_in_browser(st: &AppState, db: &Db, base: &str, label: &str, open: i
     let device = Some(label.trim().to_string()).filter(|l| !l.is_empty()).or_else(|| std::env::var("COMPUTERNAME").ok()).unwrap_or_default();
     let seen = logins_seen(db, to).map_err(err)?;
     // ends a login still waiting; 「取消登入」 ends this one
-    let attempt = st.member_login.begin();
+    let attempt = st.member_login.begin().map_err(err)?;
+    // Err: the token is not kept. Kept, the page may still have an error to show.
     let keep = |token: &str| {
         let kept = (|| {
             idle!(db);
             let saved = save_browser_login(st, db, base, to, token, &seen)?;
-            match confirm_login(st, db, &saved, label) {
-                Ok(s) if login_still_saved(st, db, &saved) => Ok(s),
-                Ok(_) => Err(LOGIN_CHANGED.to_string()),
-                Err(e) => {
-                    let _ = forget_site_token_if(st, db, &saved);
-                    Err(e)
-                }
+            // takes the token out again when admin refuses it
+            let said = confirm_login(st, db, &saved, label);
+            if login_still_saved(st, db, &saved) {
+                Ok(said)
+            } else {
+                Err(said.err().unwrap_or_else(|| LOGIN_CHANGED.to_string()))
             }
         })();
         kept.map_err(|e: String| {
@@ -863,17 +863,23 @@ pub fn login_in_browser(st: &AppState, db: &Db, base: &str, label: &str, open: i
             anyhow::anyhow!(e)
         })
     };
-    let mut s = member::login::sign_in(st.http.as_ref(), to, &device, &attempt, open, keep).map_err(err)?;
+    let mut s = member::login::sign_in(st.http.as_ref(), to, &device, &attempt, open, keep).map_err(err)??;
+    if site_of(db).map_err(err)?.0 != s.site_base {
+        // another site was chosen while admin was asked: the page shows that one
+        s = status_of(st, db, true).map_err(err)?;
+    }
     s.login_pending = false; // over with this answer
     Ok(s)
 }
 
-/// Whether the login saved is still the one the app has. What can't be read
-/// counts as still there: a token in use is not revoked on a guess.
+/// Whether the token of the login saved is still the one kept for its site,
+/// also when another site was chosen since (its token stays for when it is
+/// chosen again). What can't be read counts as still there: a token in use is
+/// not revoked on a guess.
 fn login_still_saved(st: &AppState, db: &Db, saved: &SavedLogin) -> bool {
     let _g = st.credentials();
-    let now = site_of(db).and_then(|(base, origin)| Ok((base, db.setting(&member::token_set_key(&origin))?)));
-    now.map_or(true, |(base, set)| base == saved.base && set.as_deref() == Some(saved.token_set.as_str()))
+    let origin = site::origin(&saved.base).unwrap_or_default();
+    db.setting(&member::token_set_key(&origin)).map_or(true, |set| set.as_deref() == Some(saved.token_set.as_str()))
 }
 
 /// The token of `base` when a browser login gave it: whoever removes it has

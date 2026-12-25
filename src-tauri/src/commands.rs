@@ -213,7 +213,7 @@ pub fn trakt_login(app: AppHandle, state: State<AppState>) -> R<TraktStatus> {
     idle!(db);
     let t = state.trakt(&db).map_err(err)?;
     // ends a login still waiting; 「取消登入」 ends this one (trakt_login_cancel)
-    let attempt = state.login.begin();
+    let attempt = state.login.begin().map_err(err)?;
     let tok = t.login(&attempt, |url| app.opener().open_url(url, None::<&str>).map_err(|e| anyhow::anyhow!("打不開瀏覽器：{e}"))).map_err(err)?;
     let who = match t.whoami() {
         Ok(u) => u,

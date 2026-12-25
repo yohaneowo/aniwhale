@@ -59,14 +59,24 @@ pub struct LoginAttempt<'a> {
 
 impl LoginControl {
     /// Start a new attempt. A login still waiting is cancelled first, so a
-    /// new 「登入 Trakt」 always finds the port free.
-    pub fn begin(&self) -> LoginAttempt<'_> {
-        self.cancel();
+    /// new 「登入 Trakt」 always finds the port free. Err while one is being
+    /// kept ([`LoginAttempt::settle`]): that one ends first.
+    pub fn begin(&self) -> Result<LoginAttempt<'_>> {
+        let mut current = loop {
+            self.cancel();
+            let current = self.current.lock().unwrap();
+            match current.as_ref() {
+                None => break current,
+                Some((_, s)) if s.settled.load(Ordering::SeqCst) => bail!("上一次登入正在保存，請稍等一下再試"),
+                // begun by someone else since the cancel: cancelled too
+                Some(_) => {}
+            }
+        };
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let shared =
             Arc::new(Shared { cancelled: AtomicBool::new(false), settled: AtomicBool::new(false), listening: Mutex::new(false), closed: Condvar::new(), url: Mutex::new(None) });
-        *self.current.lock().unwrap() = Some((id, shared.clone()));
-        LoginAttempt { ctl: self, id, shared }
+        *current = Some((id, shared.clone()));
+        Ok(LoginAttempt { ctl: self, id, shared })
     }
 
     /// Cancel the waiting login: its state and PKCE verifier are void (a code
@@ -656,7 +666,7 @@ mod tests {
     fn start<'s>(s: &'s std::thread::Scope<'s, '_>, t: &'s Trakt, ctl: &'s LoginControl) -> (String, std::thread::ScopedJoinHandle<'s, Result<Token>>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let h = s.spawn(move || {
-            let attempt = ctl.begin();
+            let attempt = ctl.begin().unwrap();
             t.login_within(&attempt, Duration::from_secs(20), |url| {
                 tx.send(url.to_string()).unwrap();
                 Ok(())
