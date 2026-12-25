@@ -117,11 +117,9 @@ foreach ($p in Get-ChildItem (Join-Path $build "subprojects") -Directory) {
     if (-not (Test-Path (Join-Path $src "subprojects/$($p.Name)"))) { throw "the source of $($p.Name) is not in the tree" }
 }
 New-Item -ItemType Directory -Path (Join-Path $src "aniwhale") | Out-Null
-Copy-Item (Join-Path $here "build.ps1"), (Join-Path $here "README.md"), (Join-Path $here "../../.github/workflows/mpv.yml") (Join-Path $src "aniwhale")
+Copy-Item (Join-Path $here "build.ps1"), (Join-Path $here "pack_source.py"), (Join-Path $here "README.md"), (Join-Path $here "../../.github/workflows/mpv.yml") (Join-Path $src "aniwhale")
 
-# packagecache: the same archives again, still packed
-$sourceTar = Join-Path $Out "$name-source.tar.gz"
-& "$env:SystemRoot\System32\tar.exe" -czf $sourceTar --exclude ".git" --exclude "packagecache" -C $Work "$name-source"
+python -I (Join-Path $here "pack_source.py") $src (Join-Path $Out "$name-source.tar.gz")
 
 $bin = Join-Path $Work "bin"
 New-Item -ItemType Directory -Path $bin | Out-Null
