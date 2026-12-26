@@ -7,8 +7,7 @@
 //! Manager. Without a token, or while the proxy answers 503 `disabled` (no
 //! source chosen yet), danmaku are 「彈幕未啟用」.
 //!
-//! What leaves the machine for one video: its file name (without folder and
-//! extension), the MD5 of its first 16 MiB and its size. Never the video.
+//! See [`super::MatchQuery`] for the video metadata sent for matching.
 //!
 //! Fix 3 (review R3-10): a device token belongs to one site — the
 //! normalized scheme, host and port of the base it was pasted for
@@ -369,11 +368,6 @@ impl DanmakuSource for SiteProxy {
         let mut headers = self.headers()?;
         headers.push(("Content-Type".into(), "application/json".into()));
         let name: String = q.file_name.chars().take(512).collect();
-        // exactly these: name, hash, size (and the length when known, and
-        // the work's Bangumi id with the episode number when both are known).
-        // Phase 3d: a 放映廳 video has no file here to hash (§7.3.6): its
-        // query carries no MD5, and then no fileHash is sent (the proxy
-        // matches by name and the Bangumi episode)
         let mut body = json!({ "fileName": name, "fileSize": q.file_size });
         if is_md5(&q.file_hash) {
             body["fileHash"] = json!(q.file_hash);
@@ -420,7 +414,7 @@ mod tests {
 
     const BASE: &str = "https://dev.example.test/";
 
-    fn proxy(http: Arc<Recorder>, token: Option<&str>) -> SiteProxy {
+    fn proxy(http: Arc<dyn Http>, token: Option<&str>) -> SiteProxy {
         let s = Arc::new(MemoryStore::default());
         if let Some(t) = token {
             store_token(s.as_ref(), BASE, t).unwrap();
@@ -622,8 +616,7 @@ mod tests {
         assert!(http.requests().is_empty());
     }
 
-    /// The requests: the two endpoints, the device token as Bearer, only the
-    /// three facts about the video; the answers in the proxy's shape.
+    /// A file match without duration or Bangumi data, followed by a comment request.
     #[test]
     fn match_and_comments_through_the_proxy() {
         let http = Arc::new(Recorder::new(|r| {
@@ -707,19 +700,7 @@ mod tests {
                 anyhow::bail!("POST https://dev.example.test/api/danmaku/match: Connection refused (10.0.0.7:443) hunter2")
             }
         }
-        let s = SiteProxy::new(
-            Arc::new(Down),
-            {
-                let m = Arc::new(MemoryStore::default());
-                store_token(m.as_ref(), BASE, TOKEN).unwrap();
-                m
-            },
-            BASE,
-        )
-        .match_file(&q())
-        .map(|_| ())
-        .unwrap_err();
-        let s = format!("{s:#}");
+        let s = format!("{:#}", proxy(Arc::new(Down), Some(TOKEN)).match_file(&q()).unwrap_err());
         assert!(s.contains("site-network") && !s.contains("10.0.0.7") && !s.contains("hunter2"), "{s}");
     }
 

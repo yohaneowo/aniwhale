@@ -435,12 +435,8 @@ mod tests {
         let derived = secret_service_for(Some(&dir), None).unwrap();
         for same in ["ANIME-DESKTOP", "Anime-Desktop", "anime-Desktop", " ANIME-DESKTOP ", "aNiMe-DeSkToP"] {
             for folder in [Some(dir.as_path()), None] {
-                let r = secret_service_for(folder, Some(same));
-                match &r {
-                    Ok(name) => assert!(!name.eq_ignore_ascii_case(SECRET_SERVICE), "{same} with folder {folder:?}: {name}"),
-                    Err(e) => assert!(e.to_string().contains("正式資料夾"), "{same}: {e}"),
-                }
-                assert!(r.is_err(), "{same}: every spelling of the normal name is refused, not just the exact one");
+                let e = secret_service_for(folder, Some(same)).unwrap_err();
+                assert!(e.to_string().contains("正式資料夾"), "{same} with folder {folder:?}: {e}");
             }
         }
         // whatever is accepted is a test store, never the normal name nor a folder's derived name (whatever its case)

@@ -24,7 +24,6 @@ export function quotaLine(v: Pick<Quota, "quota" | "remaining_today" | "bonus">)
   return v.quota === null ? left : `今天 ${v.quota} 次，${left}`;
 }
 
-/** Nothing left today: the day's picks and the bonus are both spent. */
 export function quotaExhausted(v: Pick<Quota, "remaining_today" | "bonus">): boolean {
   return v.remaining_today === 0 && v.bonus === 0;
 }
@@ -77,7 +76,6 @@ function PickRow({ p }: { p: PickItem }) {
   );
 }
 
-/** 推薦 and 抽推薦: the website's anime recommendation, its shared daily quota and owo rules. */
 export function MemberPicks({ view, quota, card, error, busy, sending, onDraw, onRefresh }: Props) {
   const [genre, setGenre] = useState("");
   const [decade, setDecade] = useState("");

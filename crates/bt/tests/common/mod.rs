@@ -61,7 +61,7 @@ pub fn seed(e: &Engine, cache: &Path, name: &str, len: usize, seed_: u64) -> (us
     (id, meta)
 }
 
-fn hash20(hex: &str) -> [u8; 20] {
+pub(crate) fn hash20(hex: &str) -> [u8; 20] {
     let mut out = [0u8; 20];
     for (i, b) in out.iter_mut().enumerate() {
         *b = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
@@ -138,7 +138,6 @@ pub fn fake_peer(addr: SocketAddr, meta: &Meta, plan: Plan, t0: Instant, tag: u8
         };
         request(plan.burst.max(plan.in_flight), &mut next);
         sock.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-        let mut got = 0usize;
         let mut last_top_up = Instant::now();
         let mut buf = vec![];
         let mut tmp = vec![0u8; 64 * 1024];
@@ -166,7 +165,6 @@ pub fn fake_peer(addr: SocketAddr, meta: &Meta, plan: Plan, t0: Instant, tag: u8
                 if len > 9 && buf[4] == 7 {
                     let payload = (len - 9) as u64;
                     s2.pieces.lock().unwrap().push((t0.elapsed().as_secs_f64(), payload));
-                    got += 1;
                     if plan.in_flight > 0 {
                         request(1, &mut next);
                     }
@@ -179,7 +177,6 @@ pub fn fake_peer(addr: SocketAddr, meta: &Meta, plan: Plan, t0: Instant, tag: u8
                 last_top_up = Instant::now();
             }
         }
-        let _ = got;
     });
     (seen, h)
 }

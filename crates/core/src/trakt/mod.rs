@@ -435,6 +435,14 @@ pub enum Pages {
 /// Phase 1 read test L2: a 429 is waited out as Trakt asks, and the app's
 /// GETs slow down for the rest of the batch.
 #[cfg(test)]
+pub(crate) fn logged_in_client(http: Arc<crate::http::Recorder>) -> Trakt {
+    let store = Arc::new(crate::secrets::MemoryStore::default());
+    let token = serde_json::json!({"access_token": "AT", "refresh_token": "RT", "created_at": chrono::Utc::now().timestamp(), "expires_in": 7776000});
+    store.set(TOKEN_KEY, &token.to_string()).unwrap();
+    Trakt::new(http, store, "cid", "").unpaced()
+}
+
+#[cfg(test)]
 mod pacing_tests {
     use super::*;
     use crate::http::{json_response, status_of, Recorder};

@@ -19,7 +19,6 @@ export function signedInLine(s: Pick<MemberStatus, "site_base" | "token_hint" | 
   return `已登入 ${s.site_base} 會員${name}${device}`;
 }
 
-/** What a login that was kept says. */
 export function loginDone(s: Pick<MemberStatus, "logged_in" | "error">): string {
   if (!s.logged_in) return "登入資料已存給登入時的網站，但網站網址途中改過了";
   return s.error ? `登入資料已保存，但現在問不到伺服器：${s.error}` : "登入成功";

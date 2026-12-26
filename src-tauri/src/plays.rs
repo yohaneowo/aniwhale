@@ -39,6 +39,7 @@
 //! window to the front ([`Active::raise`]). When the app closes, each play's
 //! wait for its disk is its own, counted from when it starts waiting.
 
+use crate::commands::err;
 use crate::state::AppState;
 use anime_bt::{Engine, SeedingGuard, Stats};
 use anime_core::journal::{self, Entry, ItemEnd, PlayKind};
@@ -440,10 +441,6 @@ pub struct PlaybackEnded {
 /// What the end of a play says while a Trakt write session locks the app.
 pub const WAITING: &str = "正在送出到 Trakt：這次播放的進度先存在本機，送出結束後自動記上（關掉 app 也不會遺失）";
 
-fn err(e: anyhow::Error) -> String {
-    format!("{e:#}")
-}
-
 fn add_note(ev: &mut PlaybackEnded, n: String) {
     ev.note = Some(match ev.note.take() {
         Some(o) => format!("{o}；{n}"),
@@ -662,18 +659,10 @@ pub fn stop_bt_seeding(st: &AppState) {
     }
 }
 
-/// The app closes: BT stops for good (each play's torrent first), then every
-/// play at the same time (fix 4, R3-06): its BT or cache player is closed
-/// (H07: never a player on a cached file without its lease; one that could
-/// not be closed keeps its lease until the next start, R3-07) and the play
-/// is ended with its last progress. The app goes once every play's final
-/// progress is on disk, whoever ended it (R3-06), or that play's own wait
-/// is over: each play waits [`journal::FINISH_WAIT`] for its own file,
-/// counted from when it starts waiting (fix 5: no one deadline shared by
-/// all), so one that stalls or starts waiting later holds back or cuts
-/// short no other. Nothing then waits for the journal writers: every play
-/// had its own wait. Nothing here waits for a Trakt write session: what it
-/// refuses stays in the journal for the next start.
+/// Stop BT, then close and finish plays in parallel. Each gets its own
+/// [`journal::FINISH_WAIT`] for final progress, even if another thread
+/// claimed the end. Unclosed players keep their leases until next start.
+/// Progress blocked by a Trakt write stays in the journal for recovery.
 pub fn end_all_at_exit(st: &AppState) {
     stop_bt_seeding(st);
     st.bt.exit();
@@ -820,24 +809,14 @@ pub(crate) mod tests {
     use anime_core::media::{self, NewBtItem, PlaySource};
     use anime_core::store::{self, NewWork};
 
-    pub(crate) fn offline(root: std::path::PathBuf) -> anime_bt::EngineConfig {
-        anime_bt::EngineConfig { cache_root: root, upload_limit_bps: anime_bt::APP_UPLOAD_LIMIT, dht: false, trackers: false, listen: None }
-    }
-
     pub(crate) fn app(dir: &std::path::Path) -> AppState {
-        AppState::with(dir.to_path_buf(), offline, Arc::new(anime_core::secrets::MemoryStore::default())).unwrap()
+        AppState::with(dir.to_path_buf(), crate::testkit::offline, Arc::new(anime_core::secrets::MemoryStore::default())).unwrap()
     }
 
-    /// An app in a temporary folder with one work and one cached episode
-    /// playing (no network: progress stays under the watched threshold, so
-    /// no Trakt diff is prepared).
-    pub(crate) fn app_with_a_play(pct: f64) -> (tempfile::TempDir, AppState, Arc<Active>, i64) {
-        let tmp = tempfile::tempdir().unwrap();
-        let st = app(tmp.path());
-        let db = st.db().unwrap();
-        let w = store::upsert_work(&db, &NewWork { bgm_id: Some(7), name: "テスト".into(), eps: Some(12), ..Default::default() }).unwrap();
+    fn cached_episode(st: &AppState, db: &anime_core::db::Db) -> (i64, media::BtItem) {
+        let w = store::upsert_work(db, &NewWork { bgm_id: Some(7), name: "テスト".into(), eps: Some(12), ..Default::default() }).unwrap();
         let it = media::upsert_bt_item(
-            &db,
+            db,
             &st.cache_root,
             &NewBtItem {
                 work_id: Some(w),
@@ -850,6 +829,17 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
+        (w, it)
+    }
+
+    /// An app in a temporary folder with one work and one cached episode
+    /// playing (no network: progress stays under the watched threshold, so
+    /// no Trakt diff is prepared).
+    pub(crate) fn app_with_a_play(pct: f64) -> (tempfile::TempDir, AppState, Arc<Active>, i64) {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = app(tmp.path());
+        let db = st.db().unwrap();
+        let (w, it) = cached_episode(&st, &db);
         let token = media::bt_begin_play(&db, &it, PlaySource::Cache).unwrap();
         let mut a = Active::new(1, token, PlayKind::Cache, r"\\.\pipe\none".into());
         a.item_id = Some(it.id);
@@ -1004,21 +994,7 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let st = crate::testkit::app(tmp.path());
         let db = st.db().unwrap();
-        let w = store::upsert_work(&db, &NewWork { bgm_id: Some(7), name: "テスト".into(), eps: Some(12), ..Default::default() }).unwrap();
-        let it = media::upsert_bt_item(
-            &db,
-            &st.cache_root,
-            &NewBtItem {
-                work_id: Some(w),
-                episode: Some(3),
-                site: "feed".into(),
-                title: "[G] テスト - 03".into(),
-                parsed: serde_json::json!({}),
-                source_url: "u".into(),
-                info_hash: None,
-            },
-        )
-        .unwrap();
+        let (_, it) = cached_episode(&st, &db);
         let dir = std::path::PathBuf::from(&it.dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("ep03.mkv"), vec![1u8; 4096]).unwrap();
@@ -1051,21 +1027,7 @@ pub(crate) mod tests {
         });
         let db = st.db().unwrap();
         db.set_setting(crate::state::S_MPV, &mpv).unwrap();
-        let w = store::upsert_work(&db, &NewWork { bgm_id: Some(7), name: "テスト".into(), eps: Some(12), ..Default::default() }).unwrap();
-        let it = media::upsert_bt_item(
-            &db,
-            &st.cache_root,
-            &NewBtItem {
-                work_id: Some(w),
-                episode: Some(3),
-                site: "feed".into(),
-                title: "[G] テスト - 03".into(),
-                parsed: serde_json::json!({}),
-                source_url: "u".into(),
-                info_hash: None,
-            },
-        )
-        .unwrap();
+        let (_, it) = cached_episode(&st, &db);
         let dir = std::path::PathBuf::from(&it.dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("ep03.mkv");

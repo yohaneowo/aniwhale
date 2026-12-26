@@ -65,10 +65,7 @@ export function refreshTheaterIdentity(): Promise<void> {
   );
 }
 
-/** Review 3 A1: follow the identity (for what shows a 放映廳 generation's data outside the block). */
-export function subscribeTheaterIdentity(l: () => void) {
-  return subscribe(l);
-}
+export { subscribe as subscribeTheaterIdentity };
 
 function subscribe(l: () => void) {
   listeners.add(l);

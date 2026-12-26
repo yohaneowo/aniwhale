@@ -117,10 +117,13 @@ impl UploadPace {
         let mut g = self.state.lock();
         let before = self.clock.now();
         let (tokens, last) = *g;
-        let tokens = (tokens + before.saturating_duration_since(last).as_secs_f64() * self.rate).min(self.burst);
+        let tokens = (tokens + before.saturating_duration_since(last).as_secs_f64() * self.rate)
+            .min(self.burst);
         if tokens < need {
             *g = (tokens, before);
-            return Paced::Wait(Duration::from_secs_f64((need - tokens) / self.rate).max(Duration::from_millis(1)));
+            return Paced::Wait(
+                Duration::from_secs_f64((need - tokens) / self.rate).max(Duration::from_millis(1)),
+            );
         }
         let n = (want as f64).min(tokens.floor()) as usize;
         let r = write(n);
@@ -140,7 +143,11 @@ impl UploadPace {
 
 /// Write all of `buf`, paced by `pace` (each write through
 /// [`UploadPace::write_with`]).
-pub async fn write_all_paced<W: AsyncWrite + Unpin + ?Sized>(w: &mut W, buf: &[u8], pace: &UploadPace) -> std::io::Result<()> {
+pub async fn write_all_paced<W: AsyncWrite + Unpin + ?Sized>(
+    w: &mut W,
+    buf: &[u8],
+    pace: &UploadPace,
+) -> std::io::Result<()> {
     let mut off = 0usize;
     let mut sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
     std::future::poll_fn(|cx: &mut Context<'_>| {
@@ -154,9 +161,13 @@ pub async fn write_all_paced<W: AsyncWrite + Unpin + ?Sized>(w: &mut W, buf: &[u
                     Poll::Pending => return Poll::Pending,
                 }
             }
-            match pace.write_with(buf.len() - off, |n| Pin::new(&mut *w).poll_write(cx, &buf[off..off + n])) {
+            match pace.write_with(buf.len() - off, |n| {
+                Pin::new(&mut *w).poll_write(cx, &buf[off..off + n])
+            }) {
                 Paced::Wait(d) => sleep = Some(Box::pin(tokio::time::sleep(d))),
-                Paced::Done(Poll::Ready(Ok(0))) => return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into())),
+                Paced::Done(Poll::Ready(Ok(0))) => {
+                    return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+                }
                 Paced::Done(Poll::Ready(Ok(k))) => off += k,
                 Paced::Done(Poll::Ready(Err(e))) => return Poll::Ready(Err(e)),
                 Paced::Done(Poll::Pending) => return Poll::Pending,
@@ -176,12 +187,20 @@ pub struct PacedWriter<W> {
 
 impl<W> PacedWriter<W> {
     pub fn new(inner: W, pace: Option<Arc<UploadPace>>) -> PacedWriter<W> {
-        PacedWriter { inner, pace, sleep: None }
+        PacedWriter {
+            inner,
+            pace,
+            sleep: None,
+        }
     }
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for PacedWriter<W> {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
         let Some(pace) = this.pace.clone() else {
             return Pin::new(&mut this.inner).poll_write(cx, buf);
@@ -220,6 +239,14 @@ pub const MAX_QUEUED_PER_SESSION: usize = 32;
 pub struct UploadQueue(Arc<AtomicUsize>);
 
 impl UploadQueue {
+    fn reserve(&self, limit: usize) -> Option<usize> {
+        self.0
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < limit).then_some(n + 1)
+            })
+            .ok()
+    }
+
     pub fn len(&self) -> usize {
         self.0.load(Ordering::SeqCst)
     }
@@ -239,12 +266,8 @@ pub struct UploadTicket {
 impl UploadTicket {
     /// A place in both queues, or `None` (the request is dropped).
     pub fn take(peer: &UploadQueue, session: &UploadQueue) -> Option<UploadTicket> {
-        if peer.0.fetch_add(1, Ordering::SeqCst) >= MAX_QUEUED_PER_PEER {
-            peer.0.fetch_sub(1, Ordering::SeqCst);
-            return None;
-        }
-        if session.0.fetch_add(1, Ordering::SeqCst) >= MAX_QUEUED_PER_SESSION {
-            session.0.fetch_sub(1, Ordering::SeqCst);
+        peer.reserve(MAX_QUEUED_PER_PEER)?;
+        if session.reserve(MAX_QUEUED_PER_SESSION).is_none() {
             peer.0.fetch_sub(1, Ordering::SeqCst);
             return None;
         }

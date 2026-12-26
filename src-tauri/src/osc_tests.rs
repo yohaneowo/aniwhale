@@ -1,12 +1,11 @@
-//! Phase 3 OSC (owner 2026-11-29): the app's side of the control bar,
-//! through the app's own code with the stand-in mpv (`crate::testkit`): the
+//! The app's side of the control bar with the stand-in mpv in `crate::testkit`. The
 //! bar's messages arrive as `client-message` lines on the IPC connection
 //! the app follows, and what the app tells the bar is read from the
 //! commands the stand-in received. Nothing leaves the machine (the danmaku
 //! proxy is the stand-in on 127.0.0.1 of `danmaku_fix_tests`), no window opens.
 
-use crate::danmaku_fix_tests::use_proxy;
-use crate::danmaku_recheck_tests::local_episode;
+use crate::danmaku_fix_tests::{use_proxy, Proxy};
+use crate::danmaku_recheck_tests::{local_episode, wait_loaded};
 use crate::embed::tests::Recorder;
 use crate::media_cmds;
 use crate::osc;
@@ -15,7 +14,7 @@ use crate::state::AppState;
 use crate::testkit::{self, wait, FakeMpv};
 use anime_core::db::Db;
 use anime_core::gate;
-use anime_core::media::{self, BtState, NewBtItem};
+use anime_core::media::{self, BtState};
 use anime_core::store::{self, NewWork};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -36,39 +35,14 @@ pub(crate) fn app(dir: &std::path::Path) -> (AppState, Events) {
 
 /// Another local episode of the work `local_episode` made (Bangumi 7, 12 episodes).
 pub(crate) fn episode_file(db: &Db, dir: &std::path::Path, ep: u32) -> (i64, std::path::PathBuf) {
-    let w = store::upsert_work(db, &NewWork { bgm_id: Some(7), name: "テスト".into(), eps: Some(12), ..Default::default() }).unwrap();
-    let path = dir.join(format!("[G] テスト - {ep:02} [1080p].mkv"));
-    std::fs::write(&path, vec![ep as u8; 4096]).unwrap();
-    let folder = store::add_folder(db, &dir.to_string_lossy(), Some(w)).unwrap();
-    let file = store::upsert_file(db, folder, &path.to_string_lossy(), 4096, Some(ep), &serde_json::json!({})).unwrap();
+    let (_, file, path) = testkit::episode(db, dir, ep, ep as u8);
     (file, path)
 }
 
 /// A finished episode in the cache (what a BT play left), of the same work.
 fn cached_episode(st: &AppState, db: &Db, w: i64, ep: u32) -> (i64, std::path::PathBuf) {
     let hash = format!("{:040x}", 0x5151u128 + ep as u128);
-    let it = media::upsert_bt_item(
-        db,
-        &st.cache_root,
-        &NewBtItem {
-            work_id: Some(w),
-            episode: Some(ep),
-            site: "feed".into(),
-            title: format!("[G] テスト - {ep:02}"),
-            parsed: serde_json::json!({}),
-            source_url: format!("magnet:?xt=urn:btih:{hash}"),
-            info_hash: Some(hash.clone()),
-        },
-    )
-    .unwrap();
-    let dir = std::path::PathBuf::from(&it.dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let name = format!("ep{ep:02}.mkv");
-    std::fs::write(dir.join(&name), vec![7u8; 8192]).unwrap();
-    media::set_bt_file(db, it.id, &hash, &dir, 0, &name, 8192).unwrap();
-    media::set_bt_progress(db, it.id, 8192, 0).unwrap();
-    media::set_bt_state(db, it.id, BtState::Complete, None).unwrap();
-    (it.id, dir.join(name))
+    testkit::cached_with_data(st, db, w, ep, &hash, &[7; 8192])
 }
 
 pub(crate) fn play(st: &AppState, db: &Db, file: i64) {
@@ -81,21 +55,26 @@ pub(crate) fn bar(mpv: &FakeMpv, args: &[&str]) {
     mpv.say(&serde_json::json!({"event": "client-message", "args": args}).to_string());
 }
 
-/// The states the app told this bar so far (`aniwhale-state`), oldest first.
-pub(crate) fn states(mpv: &FakeMpv) -> Vec<serde_json::Value> {
+fn commands<T>(mpv: &FakeMpv, select: impl Fn(&[serde_json::Value]) -> Option<T>) -> Vec<T> {
     mpv.commands
         .lock()
         .unwrap()
         .iter()
         .filter_map(|(_, c)| {
             let v: serde_json::Value = serde_json::from_str(c).ok()?;
-            let cmd = v["command"].as_array()?;
-            if cmd.first()?.as_str()? != "script-message-to" || cmd.get(1)?.as_str()? != "aniwhale" || cmd.get(2)?.as_str()? != "aniwhale-state" {
-                return None;
-            }
-            serde_json::from_str(cmd.get(3)?.as_str()?).ok()
+            select(v["command"].as_array()?)
         })
         .collect()
+}
+
+/// The states the app told this bar so far (`aniwhale-state`), oldest first.
+pub(crate) fn states(mpv: &FakeMpv) -> Vec<serde_json::Value> {
+    commands(mpv, |cmd| {
+        if cmd.first()?.as_str()? != "script-message-to" || cmd.get(1)?.as_str()? != "aniwhale" || cmd.get(2)?.as_str()? != "aniwhale-state" {
+            return None;
+        }
+        serde_json::from_str(cmd.get(3)?.as_str()?).ok()
+    })
 }
 
 pub(crate) fn last_state(mpv: &FakeMpv) -> serde_json::Value {
@@ -104,16 +83,12 @@ pub(crate) fn last_state(mpv: &FakeMpv) -> serde_json::Value {
 
 /// What the app said on the video (`show-text`).
 pub(crate) fn said(mpv: &FakeMpv) -> Vec<String> {
-    mpv.commands
-        .lock()
-        .unwrap()
-        .iter()
-        .filter_map(|(_, c)| {
-            let v: serde_json::Value = serde_json::from_str(c).ok()?;
-            let cmd = v["command"].as_array()?;
-            (cmd.first()?.as_str()? == "show-text").then(|| cmd.get(1)?.as_str().map(String::from))?
-        })
-        .collect()
+    commands(mpv, |cmd| {
+        if cmd.first()?.as_str()? != "show-text" {
+            return None;
+        }
+        cmd.get(1)?.as_str().map(String::from)
+    })
 }
 
 /// The stand-in mpv of the play of `key`, once that play is in the list (a
@@ -182,7 +157,7 @@ fn sparse_episode_numbers_cannot_expand_the_menu_past_selectable_episodes() {
     let (work, _, _, _) = local_episode(&db, &lib, 1);
     episode_file(&db, &lib, osc::MAX_EPISODE);
     cached_episode(&st, &db, work, osc::MAX_EPISODE + 1);
-    let menu = osc::episodes_of(&st, &db, work, Some(osc::MAX_EPISODE + 2)).unwrap();
+    let menu = osc::episodes_of(&db, work, Some(osc::MAX_EPISODE + 2)).unwrap();
     assert_eq!(menu.len(), osc::MAX_EPISODE as usize);
     assert!(menu.last().unwrap().source);
     assert_eq!(osc::next_of(&menu, Some(osc::MAX_EPISODE - 1)), Some(osc::MAX_EPISODE));
@@ -353,6 +328,16 @@ fn picking_an_episode_plays_its_source_and_one_without_is_refused() {
     plays::end_all_at_exit(&st);
 }
 
+fn play_with_danmaku(st: &AppState, db: &Db, dir: &std::path::Path) -> (Proxy, FakeMpv, String) {
+    let (_, file, path, key) = local_episode(db, &dir.join("lib"), 1);
+    let proxy = use_proxy(st, db);
+    play(st, db, file);
+    let mpv = testkit::mpv_for(&path.to_string_lossy());
+    mpv.loaded.store(true, Ordering::SeqCst);
+    wait_loaded(st);
+    (proxy, mpv, key)
+}
+
 /// 彈幕設定 on the bar: one value changes the one style setting 設定 → 彈幕
 /// edits, the danmaku of the playing video are rendered again with it and
 /// loaded in place of the old track (the old one removed), and the bar is
@@ -364,12 +349,7 @@ fn a_style_value_from_the_bar_is_saved_and_the_danmaku_rendered_again() {
     let tmp = tempfile::tempdir().unwrap();
     let (st, _events) = app(tmp.path());
     let db = st.db().unwrap();
-    let (_w, file, path, _key) = local_episode(&db, &tmp.path().join("lib"), 1);
-    let _proxy = use_proxy(&st, &db);
-    play(&st, &db, file);
-    let mpv = testkit::mpv_for(&path.to_string_lossy());
-    mpv.loaded.store(true, Ordering::SeqCst);
-    wait("the danmaku are loaded", 20.0, || st.now.lock().unwrap().as_ref().is_some_and(|n| n.danmaku_loaded));
+    let (_proxy, mpv, _) = play_with_danmaku(&st, &db, tmp.path());
     let ass = st.now.lock().unwrap().as_ref().unwrap().ass.clone().unwrap();
     assert!(std::fs::read_to_string(&ass).unwrap().contains("&H33FFFFFF"), "opacity 0.8 → alpha 0x33");
     assert_eq!(mpv.sent("sub-add").len(), 1);
@@ -403,12 +383,7 @@ fn the_danmaku_switch_on_the_bar_hides_and_shows_them() {
     let tmp = tempfile::tempdir().unwrap();
     let (st, _events) = app(tmp.path());
     let db = st.db().unwrap();
-    let (_w, file, path, key) = local_episode(&db, &tmp.path().join("lib"), 1);
-    let _proxy = use_proxy(&st, &db);
-    play(&st, &db, file);
-    let mpv = testkit::mpv_for(&path.to_string_lossy());
-    mpv.loaded.store(true, Ordering::SeqCst);
-    wait("the danmaku are loaded", 20.0, || st.now.lock().unwrap().as_ref().is_some_and(|n| n.danmaku_loaded));
+    let (_proxy, mpv, key) = play_with_danmaku(&st, &db, tmp.path());
     assert_eq!(mpv.vf.lock().unwrap().len(), 1, "the smoothing filter while they show");
     bar(&mpv, &["aniwhale-danmaku-toggle"]);
     wait("hidden", 5.0, || !mpv.sent(r#"["set_property","secondary-sub-visibility",false]"#).is_empty() && !st.now.lock().unwrap().as_ref().unwrap().enabled);
@@ -496,25 +471,24 @@ fn the_follower_keeps_reading_while_a_request_runs() {
     plays::end_all_at_exit(&st);
 }
 
-/// The app's part of the bar is wired: the followers hand messages over,
-/// the style command shares its apply path with the bar, and the source
-/// tree holds the configuration folder the installer ships.
+/// Both followers forward bar messages and use the app's mpv configuration.
+/// The style command shares its apply path with the bar.
 #[test]
 fn the_bar_is_wired_into_the_app() {
     let media = include_str!("media_cmds.rs").replace("\r\n", "\n");
-    assert_eq!(media.matches("let bar = crate::osc::Bar::new(&st, a.id);").count(), 2, "both followers (local/cache, BT) have the play's bar (fix 1, H1)");
-    assert_eq!(media.matches("bar.on_message(m);").count(), 2, "and hand every message to it");
-    assert_eq!(media.matches("crate::osc::on_message(").count(), 0, "nothing starts a thread per message any more");
-    assert_eq!(media.matches("config_dir: crate::osc::config_dir()").count(), 3, "every player starts with the app's configuration");
-    let style = media.split("pub fn set_danmaku_style(").nth(1).unwrap().split("\n}\n").next().unwrap();
-    assert!(style.contains("apply_style(&state, &db, style)"), "設定's save applies to what plays, like the bar's");
-    let main = include_str!("main.rs");
-    assert!(main.contains("mod osc;"));
-    let app = include_str!("../../web/src/App.tsx");
-    assert!(app.contains(r#"listen("show-mini""#), "the page goes to the shelf for 小窗");
-    // the installer takes the folder along (tools/build.ps1 resources)
-    let build = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../tools/build.ps1")).unwrap();
-    assert!(build.contains("mpv-config"), "the build script ships mpv-config");
+    let body = |name: &str| media.split_once(&format!("fn {name}(")).unwrap().1.split_once("\n}\n").unwrap().0;
+    for name in ["follow_play", "follow_bt"] {
+        assert!(body(name).contains("follow_messages(&st, &a, &session)"), "{name}");
+    }
+    let messages = body("follow_messages");
+    assert!(messages.contains("crate::osc::Bar::new(st, a.id)"));
+    assert!(messages.contains("bar.on_message(m)"));
+    assert!(!media.contains("crate::osc::on_message("), "do not spawn a thread per message");
+    for name in ["start_bt", "play_cached", "play_local"] {
+        assert!(body(name).contains("play_request(st,"), "{name}");
+    }
+    assert!(body("play_request").contains("config_dir: crate::osc::config_dir()"));
+    assert!(body("set_danmaku_style").contains("apply_style(&state, &db, style)"));
 }
 
 /// Not a check: makes the data folder for a run of the real app on this

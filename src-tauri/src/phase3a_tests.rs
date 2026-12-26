@@ -8,44 +8,27 @@ use crate::danmaku_recheck_tests::local_episode;
 use crate::embed::tests::Recorder;
 use crate::embed::ViewRect;
 use crate::media_cmds;
+use crate::osc_tests::{episode_file, names, Events};
 use crate::plays;
 use crate::state::AppState;
 use crate::testkit::{self, wait};
 use anime_core::db::Db;
 use anime_core::gate;
-use anime_core::store::{self, NewWork};
-use std::sync::{Arc, Mutex};
+use anime_core::store;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// An app with the recording host attached (as the real app has its child
 /// window), and the events it emits.
-fn app(dir: &std::path::Path) -> (AppState, Arc<Recorder>, Arc<Mutex<Vec<(String, serde_json::Value)>>>) {
+fn app(dir: &std::path::Path) -> (AppState, Arc<Recorder>, Events) {
     let st = testkit::app(dir);
-    let rec = Recorder::at(1.5);
-    st.embed.attach(Box::new(rec.clone()));
-    let events: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::default();
-    let e = events.clone();
-    st.set_events(move |name, payload| e.lock().unwrap().push((name.to_string(), payload)));
+    let (rec, events) = crate::phase3a_fix1_tests::attach(&st);
     (st, rec, events)
-}
-
-/// A second local episode of the same work (another file).
-fn another_episode(db: &Db, dir: &std::path::Path) -> (i64, std::path::PathBuf) {
-    let w = store::upsert_work(db, &NewWork { bgm_id: Some(7), name: "テスト".into(), eps: Some(12), ..Default::default() }).unwrap();
-    let path = dir.join("[G] テスト - 05 [1080p].mkv");
-    std::fs::write(&path, vec![9u8; 4096]).unwrap();
-    let folder = store::add_folder(db, &dir.to_string_lossy(), Some(w)).unwrap();
-    let file = store::upsert_file(db, folder, &path.to_string_lossy(), 4096, Some(5), &serde_json::json!({})).unwrap();
-    (file, path)
 }
 
 fn play(st: &AppState, db: &Db, file: i64) -> media_cmds::PlayStarted {
     let _adm = gate::admit_media(db, Duration::from_secs(5)).unwrap();
     media_cmds::play_local(st, db, file).unwrap()
-}
-
-fn names(events: &Mutex<Vec<(String, serde_json::Value)>>) -> Vec<String> {
-    events.lock().unwrap().iter().map(|(n, _)| n.clone()).collect()
 }
 
 /// mpv is started inside the app's window: with the host's handle
@@ -92,7 +75,7 @@ fn starting_another_video_ends_the_first_and_play_again_shows_the_page() {
     let db = st.db().unwrap();
     let lib = tmp.path().join("lib");
     let (w, file_a, path_a, _key) = local_episode(&db, &lib, 1);
-    let (file_b, path_b) = another_episode(&db, &lib);
+    let (file_b, path_b) = episode_file(&db, &lib, 5);
     play(&st, &db, file_a);
     let a_id = st.plays.all()[0].id;
     let a = testkit::mpv_for(&path_a.to_string_lossy());
@@ -206,22 +189,7 @@ fn watched_seconds_reach_the_plays_journal_entry() {
     play(&st, &db, file);
     let token = st.plays.all()[0].token.clone();
     let mpv = testkit::mpv_for(&path.to_string_lossy());
-    let pos = |t: f64| mpv.say(&format!(r#"{{"event":"property-change","name":"time-pos","data":{t}}}"#));
-    mpv.say(r#"{"event":"property-change","name":"duration","data":1400.0}"#);
-    pos(100.0);
-    pos(100.5);
-    pos(101.0); // 1.0 watched
-    mpv.say(r#"{"event":"property-change","name":"pause","data":true}"#);
-    pos(101.0);
-    mpv.say(r#"{"event":"property-change","name":"pause","data":false}"#);
-    pos(101.5); // 1.5
-                // a seek as mpv reports it: the target, then where it landed
-    mpv.say(r#"{"event":"seek"}"#);
-    pos(699.5); // a jump: nothing
-    mpv.say(r#"{"event":"playback-restart"}"#);
-    pos(700.0); // the landing: nothing
-    pos(700.5); // 2.0
-    pos(701.0); // 2.5
+    mpv.watch_with_pause_and_seek();
     mpv.say(r#"{"event":"property-change","name":"percent-pos","data":50.0}"#);
     // a Trakt write session holds the app: the end stays in the journal, where its total can be read
     let session = crate::fix4_tests::trakt_send(&st);

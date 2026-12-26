@@ -5,8 +5,7 @@
 
 use crate::db::{now, Db};
 use crate::fs_safe;
-use crate::model::EpisodeEvent;
-use crate::store::{add_event, update_shelf_after_progress, PlayEnd};
+use crate::store::{fingerprint, PlayEnd};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
@@ -572,9 +571,8 @@ pub fn bt_end_play(db: &Db, token: &str, percent: Option<f64>) -> Result<PlayEnd
         let Some(pct) = percent.filter(|p| *p >= crate::model::MIN_PROGRESS as f64) else {
             return Ok(PlayEnd::NotRecorded { reason: "進度不明或太少".into() });
         };
-        add_event(db, work_id, ep, EpisodeEvent::Progress(pct as f32), None)?;
-        update_shelf_after_progress(db, work_id)?;
-        Ok(PlayEnd::Recorded { work_id, episode: ep, watched: pct >= crate::model::WATCHED_THRESHOLD as f64 })
+        let watched = crate::sync::record_progress(db, work_id, ep, pct)?;
+        Ok(PlayEnd::Recorded { work_id, episode: ep, watched })
     })
 }
 
@@ -602,12 +600,6 @@ pub fn save_media_key(db: &Db, path: &str, key: &str) -> Result<()> {
         params![path, size, mtime, key],
     )?;
     Ok(())
-}
-
-fn fingerprint(path: &str) -> Option<(i64, String)> {
-    let md = std::fs::metadata(path).ok()?;
-    let mtime = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos().to_string();
-    Some((md.len() as i64, mtime))
 }
 
 pub fn media_key(hash: &str, size: u64) -> String {
@@ -694,7 +686,6 @@ pub fn danmaku(db: &Db, key: &str) -> Result<Option<DanmakuRow>> {
 
 /// Store what the source said about a file. The owner's offset and on/off
 /// switch survive a new match of the same file.
-#[allow(clippy::too_many_arguments)]
 pub fn save_danmaku_match(
     db: &Db,
     key: &str,

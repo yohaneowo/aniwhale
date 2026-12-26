@@ -14,7 +14,7 @@ type Fetch = (workId: number, episode: number, refresh: boolean) => Promise<Sour
 export function sourcesLoader(fetch: Fetch, show: (s: ShownSources | null) => void, fail: (error: unknown | null) => void) {
   let current = 0;
   return {
-    load(workId: number, episode: number, refresh = false): number {
+    load(workId: number, episode: number, refresh = false): void {
       const id = ++current;
       show(null);
       fail(null);
@@ -27,7 +27,6 @@ export function sourcesLoader(fetch: Fetch, show: (s: ShownSources | null) => vo
           if (id === current) fail(e);
         },
       );
-      return id;
     },
     /** The panel closed or the page moved to another work: drop whatever is still on the way. */
     cancel() {

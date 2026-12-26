@@ -1,28 +1,11 @@
 import { describe, expect, it } from "vitest";
+import { now as makeNow } from "@/lib/media-fixtures";
 import type { NowPlaying } from "@/lib/media-types";
 import { playStateLabel, playerLayout, sameRect, viewRect, viewSequence } from "@/lib/player-view";
 import { formatTime } from "@/lib/format";
 
-const now = (over: Partial<NowPlaying> = {}): NowPlaying => ({
-  id: 1,
-  title: "A 第 5 集",
-  source: "file",
-  media_key: null,
-  danmaku: "loading",
-  danmaku_note: null,
-  danmaku_loaded: false,
-  offset: 0,
-  shift: 0,
-  enabled: true,
-  shown: 0,
-  work_id: 7,
-  episode: 5,
-  paused: false,
-  position: 65,
-  duration: 1420,
-  fullscreen: false,
-  ...over,
-});
+const now = (over: Partial<NowPlaying> = {}) =>
+  makeNow({ source: "file", media_key: null, danmaku: "loading", danmaku_loaded: false, shown: 0, position: 65, duration: 1420, ...over });
 
 describe("playerLayout (phase 3a: the player inside the app)", () => {
   it("shows the video big on 正在播放, small on every other page, whole-window in full screen, not at all when nothing plays", () => {

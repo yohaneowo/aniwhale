@@ -81,13 +81,7 @@ export function WorkPage({
     api.workMedia(workId).then(setMedia).catch(() => undefined);
   };
   useEffect(load, [workId]);
-  // another work: nothing still on the way belongs here
-  useEffect(() => {
-    loader.cancel();
-    setOpenEp(null);
-  }, [workId, loader]);
 
-  const loadSources = (ep: number, refresh = false) => loader.load(workId, ep, refresh);
   const toggleSources = (ep: number) => {
     if (openEp === ep) {
       loader.cancel();
@@ -95,7 +89,7 @@ export function WorkPage({
       return;
     }
     setOpenEp(ep);
-    loadSources(ep);
+    loader.load(workId, ep);
   };
 
   const run = async (f: () => Promise<unknown>, ok?: string) => {
@@ -125,6 +119,7 @@ export function WorkPage({
       if (p.kind === "nothing_to_write") return `Trakt 上已經有了，不用寫。${p.notes.join(" ")}`;
       return p.reason;
     });
+  const pastPlans = d.plans.filter((p) => p.plan.status !== "pending");
   const pendingPlans = d.plans.filter((p) => p.plan.status === "pending");
 
   return (
@@ -336,7 +331,7 @@ export function WorkPage({
                             list={shown.list}
                             btEnabled={media?.bt_enabled ?? false}
                             locked={locked}
-                            onRefresh={() => loadSources(shown.episode, true)}
+                            onRefresh={() => loader.load(workId, shown.episode, true)}
                             onPlay={(c) =>
                               run(async () => {
                                 // the episode this list was asked for, nothing else
@@ -359,14 +354,12 @@ export function WorkPage({
         </CardContent>
       </Card>
 
-      {d.plans.filter((p) => p.plan.status !== "pending").length > 0 && (
+      {pastPlans.length > 0 && (
         <section className="flex flex-col gap-2">
           <h2 className="font-medium">這部作品的寫入紀錄</h2>
-          {d.plans
-            .filter((p) => p.plan.status !== "pending")
-            .map((v) => (
-              <PlanCard key={v.plan.id} view={v} liveWrite={liveWrite} />
-            ))}
+          {pastPlans.map((v) => (
+            <PlanCard key={v.plan.id} view={v} liveWrite={liveWrite} />
+          ))}
         </section>
       )}
     </div>

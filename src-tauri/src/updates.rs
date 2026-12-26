@@ -1,4 +1,4 @@
-//! App updates (tauri-plugin-updater, docs/installer-updater.md).
+//! App updates with tauri-plugin-updater.
 //!
 //! - After start-up the app asks the update URL (`plugins.updater.endpoints`,
 //!   given when the installer is built: the release repo's GitHub Releases)
@@ -23,7 +23,7 @@
 //! Manager): it first waits for the app's lock (`single.rs`, held by this
 //! process until it has ended), so no file is replaced while the app runs;
 //! if the lock is not free within its wait it installs nothing and the
-//! update is tried again at the next close or start (docs §1, §5).
+//! update is tried again at the next close or start.
 
 use crate::plays;
 use crate::state::AppState;
@@ -37,7 +37,7 @@ use tauri_plugin_updater::{Update, Updater, UpdaterExt};
 
 /// The 自動更新 switch (settings table): "1" on, "0" off, none = [`AUTO_DEFAULT`].
 pub const S_AUTO_UPDATE: &str = "auto_update";
-/// 自動更新 is on by default (docs/installer-updater.md §5): updates reach
+/// 自動更新 is on by default: updates reach
 /// people who never open 設定, and nothing is installed while they use the
 /// app; only when it closes, and never during a Trakt write or a play.
 pub const AUTO_DEFAULT: bool = true;
@@ -84,12 +84,15 @@ pub struct Available {
     pub version: String,
     pub notes: Option<String>,
     pub date: Option<String>,
+    #[serde(skip)]
+    signature: String,
 }
 
 impl From<&Update> for Available {
     fn from(u: &Update) -> Available {
         Available {
             version: u.version.clone(),
+            signature: u.signature.clone(),
             notes: u.body.clone().filter(|b| !b.trim().is_empty()),
             date: u.date.and_then(|d| d.format(&time::format_description::well_known::Rfc3339).ok()),
         }
@@ -98,7 +101,7 @@ impl From<&Update> for Available {
 
 impl Status {
     fn offer(&mut self, available: Option<Available>, downloaded: bool) {
-        if available.is_none() || self.available.as_ref().map(|a| &a.version) != available.as_ref().map(|a| &a.version) {
+        if !matches!((&self.available, &available), (Some(old), Some(new)) if old.version == new.version && old.signature == new.signature) {
             self.waiting = None;
         }
         self.checking = false;
@@ -112,6 +115,12 @@ impl Status {
 struct Ready {
     update: Update,
     file: PathBuf,
+}
+
+impl Ready {
+    fn matches(&self, offer: &Update) -> bool {
+        self.update.version == offer.version && self.update.signature == offer.signature
+    }
 }
 
 /// What is kept next to the downloaded installer: the server's answer it
@@ -278,10 +287,9 @@ fn updater<R: Runtime>(app: &AppHandle<R>, st: &AppState) -> Result<Updater, Str
 /// the app is gone: it has started the installer and ended itself, and the
 /// installer replaces the files once this process (and its lock) is gone
 /// (`restart`: the new version opens when it is done). Err: why not now.
-fn install<R: Runtime>(app: &AppHandle<R>, st: &AppState, update: &Update, bytes: &[u8], restart: bool) -> Result<(), String> {
+fn install(st: &AppState, update: &Update, bytes: &[u8], restart: bool) -> Result<(), String> {
     update.verify(bytes).map_err(|e| bad_package(&e))?;
     let admitted = admit(st, install_dir().as_deref())?;
-    let _ = app;
     // the plugin runs `flush` (on_before_exit), starts the installer and ends the process
     let r = update.clone().restart_after_install(restart).install(bytes);
     drop(admitted);
@@ -362,7 +370,7 @@ fn restore<R: Runtime>(app: &AppHandle<R>, st: &AppState, u: &Updates) {
     u.set(st, |s| s.offer(Some(Available::from(&ready.update)), true));
     drop(cached);
     if auto(st) {
-        if let Err(why) = install(app, st, &ready.update, &bytes, true) {
+        if let Err(why) = install(st, &ready.update, &bytes, true) {
             u.set(st, |s| s.waiting = Some(why));
         }
     }
@@ -393,7 +401,7 @@ async fn check_with(u: &Updates, st: &AppState, fetch: impl std::future::Future<
         Ok(Some(update)) => {
             let a = Available::from(&update);
             let mut cached = u.ready.lock().unwrap();
-            let same = cached.as_ref().is_some_and(|r| r.update.version == update.version && r.update.signature == update.signature);
+            let same = cached.as_ref().is_some_and(|r| r.matches(&update));
             if !same {
                 // a newer version than the one downloaded: that one is not installed
                 *cached = None;
@@ -431,12 +439,11 @@ async fn check_with(u: &Updates, st: &AppState, fetch: impl std::future::Future<
     }
 }
 
-/// Download what the last check found and check its signature. `keep`:
-/// kept on disk for the app's close (自動更新).
-async fn download<R: Runtime>(app: &AppHandle<R>, st: &AppState, keep: bool) -> Result<(Update, Vec<u8>), String> {
+/// Verify the offered package and cache it only if auto-update is still on.
+async fn download<R: Runtime>(app: &AppHandle<R>, st: &AppState) -> Result<(Update, Vec<u8>), String> {
     let u = app.state::<Updates>();
     let update = u.found.lock().unwrap().clone().ok_or("沒有可以安裝的新版本：請先檢查更新")?;
-    if let Some(r) = u.ready.lock().unwrap().clone().filter(|r| r.update.version == update.version) {
+    if let Some(r) = u.ready.lock().unwrap().clone().filter(|r| r.matches(&update)) {
         if let Ok(bytes) = std::fs::read(&r.file) {
             if r.update.verify(&bytes).is_ok() {
                 return Ok((r.update, bytes));
@@ -480,7 +487,7 @@ async fn download<R: Runtime>(app: &AppHandle<R>, st: &AppState, keep: bool) -> 
     };
     let mut cached = u.ready.lock().unwrap();
     let mut downloaded = false;
-    if keep && auto(st) {
+    if auto(st) {
         match save(&u.dir, &update, &bytes) {
             Ok(file) => {
                 *cached = Some(Ready { update: update.clone(), file });
@@ -501,7 +508,7 @@ fn spawn_download<R: Runtime>(app: AppHandle<R>, st: AppState) {
         let u = app.state::<Updates>();
         let _operation = u.operation.lock().await;
         if auto(&st) {
-            let _ = download(&app, &st, true).await;
+            let _ = download(&app, &st).await;
         }
     });
 }
@@ -513,9 +520,9 @@ pub async fn install_now<R: Runtime>(app: &AppHandle<R>, st: &AppState) -> Resul
     let _operation = u.operation.try_lock().map_err(|_| "正在檢查或下載更新，請稍後再試")?;
     // say why it waits before downloading anything
     drop(admit(st, install_dir().as_deref()).inspect_err(|why| u.set(st, |s| s.waiting = Some(why.clone())))?);
-    let (update, bytes) = download(app, st, true).await?;
+    let (update, bytes) = download(app, st).await?;
     u.set(st, |s| s.waiting = None);
-    install(app, st, &update, &bytes, true).inspect_err(|why| u.set(st, |s| s.waiting = Some(why.clone())))
+    install(st, &update, &bytes, true).inspect_err(|why| u.set(st, |s| s.waiting = Some(why.clone())))
 }
 
 /// The app closes (after every play was ended, `plays::end_all_at_exit`):
@@ -530,7 +537,7 @@ pub fn at_exit<R: Runtime>(app: &AppHandle<R>, st: &AppState, was_playing: bool)
     }
     let Some(ready) = u.ready.lock().unwrap().clone() else { return };
     let Ok(bytes) = std::fs::read(&ready.file) else { return };
-    let _ = install(app, st, &ready.update, &bytes, false);
+    let _ = install(st, &ready.update, &bytes, false);
 }
 
 // ------------------------------------------------------------ commands
@@ -596,7 +603,7 @@ mod tests {
         assert!(body("set_auto_update").contains("gate::ensure_idle(&db)"));
         assert!(body("update_install").contains("install_now("));
         assert!(body("install_now").contains("admit(st"));
-        let inst = src.split("\nfn install<").nth(1).unwrap().split("\n}\n").next().unwrap();
+        let inst = src.split("\nfn install(").nth(1).unwrap().split("\n}\n").next().unwrap();
         assert!(inst.find("admit(st").unwrap() < inst.find(".install(bytes)").unwrap());
     }
 
@@ -641,11 +648,16 @@ mod tests {
 
     #[test]
     fn install_blocker_belongs_only_to_the_current_release() {
-        let release = |version: &str| Some(Available { version: version.into(), notes: None, date: None });
-        let mut s = Status { waiting: Some(WAIT_PLAYER_OPEN.into()), available: release("2"), ..Default::default() };
-        s.offer(release("2"), true);
+        let release = |version: &str, signature: &str| Some(Available { version: version.into(), signature: signature.into(), notes: None, date: None });
+        let mut s = Status { waiting: Some(WAIT_PLAYER_OPEN.into()), available: release("2", "first"), ..Default::default() };
+        s.offer(release("2", "first"), true);
         assert_eq!(s.waiting.as_deref(), Some(WAIT_PLAYER_OPEN));
-        s.offer(release("3"), false);
+        s.offer(release("2", "first"), false);
+        assert_eq!(s.waiting.as_deref(), Some(WAIT_PLAYER_OPEN));
+        s.offer(release("2", "replacement"), false);
+        assert!(s.waiting.is_none() && !s.downloaded);
+        s.waiting = Some(WAIT_WRITING.into());
+        s.offer(release("3", "replacement"), false);
         assert!(s.waiting.is_none() && !s.downloaded);
         s.waiting = Some(WAIT_WRITING.into());
         s.offer(None, false);

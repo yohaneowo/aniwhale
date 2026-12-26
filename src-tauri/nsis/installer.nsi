@@ -1,5 +1,5 @@
 ; anime-desktop: tauri-bundler 2.10.6's installer.nsi with these changes, each
-; marked "anime-desktop:" (docs/installer-updater.md §1):
+; marked "anime-desktop:" below.
 ;   - the uninstaller keeps the user's data (no "delete the app data" check box);
 ;   - WebView2: only the bootstrapper put in the installer (verified by
 ;     tools/build.ps1), never downloaded while installing, run by its quoted path;
@@ -109,7 +109,7 @@ Var NoShortcutMode
 Var WixMode
 Var OldMainBinaryName
 
-; ---- anime-desktop: the app's lock (docs/installer-updater.md §1)
+; ---- anime-desktop: the app lock
 ;
 ; The app holds two named mutexes for its whole life (src-tauri/src/single.rs):
 ; this Windows user's Global\<identifier>.single-instance.<SID> (one per user,
@@ -725,13 +725,8 @@ Function PageLeaveReinstall
     ${Else}                    ; User chose to uninstall before reinstalling
       Goto reinst_uninstall
     ${EndIf}
-  ${ElseIf} $R0 = 1 ; Upgrading
-    ${If} $R1 = 1              ; User chose to uninstall
-      Goto reinst_uninstall
-    ${Else}
-      Goto reinst_done         ; User chose NOT to uninstall
-    ${EndIf}
-  ${ElseIf} $R0 = -1 ; Downgrading
+  ${ElseIf} $R0 = 1 ; Upgrading or downgrading
+  ${OrIf} $R0 = -1
     ${If} $R1 = 1              ; User chose to uninstall
       Goto reinst_uninstall
     ${Else}
@@ -797,7 +792,6 @@ Function PageLeaveReinstall
       ExecWait '$R1' $0
     ${Else}
       ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
-      ${IfThen} $UpdateMode = 1 ${|} StrCpy $R1 "$R1 /UPDATE" ${|} ; append /UPDATE
       ${IfThen} $PassiveMode = 1 ${|} StrCpy $R1 "$R1 /P" ${|} ; append /P
       StrCpy $R1 "$R1 /LOCKHELD" ; anime-desktop: this installer holds the app's lock for it
       StrCpy $R1 "$R1 _?=$4" ; append uninstall directory
@@ -886,9 +880,7 @@ FunctionEnd
 
 ; Uninstaller Pages
 ; 1. Confirm uninstall page
-; anime-desktop: no "Delete the application data" check box. Uninstalling
-; never removes the user's data (%APPDATA%\${BUNDLEID}: the database, the
-; play journal); see docs/installer-updater.md
+; anime-desktop: always preserve the database and play journal in %APPDATA%\${BUNDLEID}.
 !define MUI_PAGE_CUSTOMFUNCTION_PRE un.SkipIfPassive
 !insertmacro MUI_UNPAGE_CONFIRM
 
@@ -1125,7 +1117,7 @@ Section Install
   ; anime-desktop: no CheckIfAppIsRunning (it closed the app through the Restart
   ; Manager): the app's lock was taken in Section -AnimePrepare, so no app runs
 
-  ; Copy main executable
+  ; Remove main executable
   File "${MAINBINARYSRCPATH}"
 
   ; Copy resources
@@ -1380,13 +1372,6 @@ Section Uninstall
     DeleteRegKey HKCU "${UNINSTKEY}"
   !endif
 
-  ; Removes the Autostart entry for ${PRODUCTNAME} from the HKCU Run key if it exists.
-  ; This ensures the program does not launch automatically after uninstallation if it exists.
-  ; If it doesn't exist, it does nothing.
-  ; We do this when not updating (to preserve the registry value on updates)
-  ${If} $UpdateMode <> 1
-    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
-  ${EndIf}
 
   ; anime-desktop: the user's data is never removed here (no check box, see
   ; above). Only the updater's download cache goes, in NSIS_HOOK_POSTUNINSTALL

@@ -1,13 +1,10 @@
-//! Phase 3a fix 1 (the first review of 411682d, docs/phase3a-fix1.md): H1
-//! and H3 through the app's own code — the real BT engine (offline), the
-//! stand-in mpv (`crate::testkit`), the recording host
-//! (`crate::embed::tests::Recorder`) and a stand-in for Bangumi and Trakt
-//! that answers slowly. Nothing leaves the machine and no window opens.
-//! H2 and M4 are tested in `anime-core` (`db::tests`, `watch::tests`), H4 in
-//! `anime-core` (`player::tests`).
+//! Embedded playback with offline BT, a recording host, a stand-in mpv
+//! and delayed HTTP responses. No window opens. The database, watch and
+//! player unit tests live in `anime-core`.
 
 use crate::embed::tests::Recorder;
 use crate::media_cmds;
+use crate::osc_tests::Events;
 use crate::plays;
 use crate::state::AppState;
 use crate::testkit::{self, made_up_torrent, mpv_for, wait};
@@ -20,11 +17,9 @@ use std::io::{Read, Write};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-type Events = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
-
 /// The recording host attached (as the real app has its child window), and
 /// the events the app emits.
-fn attach(st: &AppState) -> (Arc<Recorder>, Events) {
+pub(crate) fn attach(st: &AppState) -> (Arc<Recorder>, Events) {
     let rec = Recorder::at(1.5);
     st.embed.attach(Box::new(rec.clone()));
     let events: Events = Arc::default();
@@ -68,7 +63,7 @@ fn h1_switching_to_another_episode_of_the_same_torrent_keeps_the_new_stream() {
     let st = testkit::app(tmp.path());
     let (_rec, _events) = attach(&st);
     let db = st.db().unwrap();
-    let w = store::upsert_work(&db, &NewWork { bgm_id: Some(7), name: "テスト".into(), eps: Some(12), ..Default::default() }).unwrap();
+    let w = testkit::work(&db);
     media::set_flag(&db, media::S_BT_ENABLED, true).unwrap();
     // a torrent of two episodes, its data complete in the cache (so a stream can answer without peers)
     let src = tmp.path().join("src");

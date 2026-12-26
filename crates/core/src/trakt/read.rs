@@ -72,8 +72,7 @@ impl Trakt {
     }
 
     pub fn lookup_tmdb(&self, tmdb_id: u64, kind: Kind) -> Result<Vec<Candidate>> {
-        let t = if kind == Kind::Movie { "movie" } else { "show" };
-        Ok(parse_search(&self.get(&format!("/search/tmdb/{tmdb_id}?type={t}&extended=full"), false)?).into_iter().filter(|c| c.kind == kind).collect())
+        Ok(parse_search(&self.get(&format!("/search/tmdb/{tmdb_id}?type={}&extended=full", kind.as_str()), false)?).into_iter().filter(|c| c.kind == kind).collect())
     }
 
     pub fn show_seasons(&self, show_id: u64) -> Result<Vec<Season>> {
@@ -283,17 +282,10 @@ mod tests {
     use super::*;
     use crate::http::{json_response, Method, Recorder};
     use crate::model::MapStatus;
-    use crate::secrets::{MemoryStore, SecretStore};
+    use crate::trakt::logged_in_client as logged_in;
     use serde_json::json;
     use std::collections::BTreeMap;
     use std::sync::Arc;
-
-    fn logged_in(http: Arc<Recorder>) -> Trakt {
-        let store = Arc::new(MemoryStore::default());
-        let tok = json!({"access_token": "AT", "refresh_token": "RT", "created_at": chrono::Utc::now().timestamp(), "expires_in": 7776000});
-        store.set(super::super::TOKEN_KEY, &tok.to_string()).unwrap();
-        Trakt::new(http, store, "cid", "").unpaced()
-    }
 
     #[test]
     fn movie_history_requires_an_array() {

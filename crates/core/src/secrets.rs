@@ -189,7 +189,6 @@ mod tests {
     fn fix1_h2_a_folders_service_name_is_stable_and_never_the_plain_base() {
         let a = service_for_folder("anime-desktop", Path::new(r"C:\Users\x\Test Data"));
         assert!(a.starts_with("anime-desktop.") && a.len() == "anime-desktop.".len() + 16, "{a}");
-        assert_ne!(a, "anime-desktop");
         for same in [r"c:\users\X\test data\", r"C:/Users/x/Test Data", r"\\?\C:\Users\x\Test Data", r"C:\Users\x\.\Test Data"] {
             assert_eq!(service_for_folder("anime-desktop", Path::new(same)), a, "{same}");
         }

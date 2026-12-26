@@ -1,81 +1,14 @@
-//! Review round 6 (`phase1-verify3-0bdc29e.md`): the show-rating origin.
-//! One fixed test per finding (H1, H5, new High 1–3). Each test uses only
-//! APIs that also exist at 0bdc29e, so the same file shows which fail there
-//! (docs/fix-round3.md §12). The model checker that looks for the next
-//! counterexample is `origin_model.rs`.
+//! Recovery from ambiguous replies, unverified origins and competing reads.
+//! See also the state-space checker in origin_model.rs.
 
 mod common;
 
 use anime_core::db::Db;
-use anime_core::http::{json_response, Http, Method, Recorder, Request, Response};
-use anime_core::model::{EpisodeEvent, Kind, ShowOrigin, TraktState, WriteOp};
-use anime_core::secrets::{MemoryStore, SecretStore};
+use anime_core::model::{Kind, ShowOrigin, TraktState, WriteOp};
 use anime_core::sync::{self, Prepared};
-use anime_core::trakt::{Trakt, TOKEN_KEY};
 use anime_core::{gate, store};
 use common::*;
-use serde_json::json;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-
-// ------------------------------------------------------------------ helpers
-
-/// What happens to the first POST that sets (or removes, `value` None) the
-/// show rating.
-#[derive(Clone, Copy)]
-enum Act {
-    /// Trakt answers this status and stores nothing
-    Fail(u16),
-    /// Trakt stores nothing and answers this status and body
-    Body(u16, &'static str),
-}
-
-struct OnShowRating {
-    fake: Arc<Fake>,
-    value: Option<u64>,
-    act: Act,
-    once: AtomicBool,
-}
-
-impl Http for OnShowRating {
-    fn send(&self, r: &Request) -> anyhow::Result<Response> {
-        let body = r.body.clone().unwrap_or_default();
-        let show_level = r.method == Method::Post && body["shows"][0].get("seasons").is_none() && body["shows"].is_array();
-        let hit = show_level
-            && match self.value {
-                Some(v) => r.url.ends_with("/sync/ratings") && body["shows"][0]["rating"].as_u64() == Some(v),
-                None => r.url.ends_with("/sync/ratings/remove"),
-            }
-            && self.once.swap(false, Ordering::SeqCst);
-        if !hit {
-            return Ok(self.fake.answer(r));
-        }
-        match self.act {
-            Act::Fail(code) => Ok(json_response(code, json!({"error": "fake"}))),
-            Act::Body(code, b) => Ok(Response { status: code, headers: vec![], body: b.into() }),
-        }
-    }
-}
-
-fn on_show_rating(w: &World, value: u64, act: Act) -> Trakt {
-    Trakt::new(Arc::new(OnShowRating { fake: w.fake.clone(), value: Some(value), act, once: AtomicBool::new(true) }), w.secrets.clone(), "cid", "").unpaced()
-}
-
-fn try_sync(db: &Db, t: &Trakt, work: i64) {
-    if let Prepared::Plan { plan } = sync::prepare_plan(db, t, work).unwrap() {
-        let _ = gate::confirm_live(db, t, plan.id, &plan.hash);
-    }
-}
-
-fn show_hold(db: &Db, show: u64) -> Option<store::Hold> {
-    store::holds(db).unwrap().into_iter().find(|h| h.item == "rating:show" && h.trakt_id == show)
-}
-
-fn release_show(db: &Db, show: u64) {
-    let h = show_hold(db, show).unwrap_or_else(|| panic!("show {show} has a show-rating hold"));
-    gate::release_hold(db, h.id).unwrap();
-}
 
 /// Every show-level rating the app sent (value; None = removed).
 fn show_rating_writes(w: &World, show: u64) -> Vec<Option<u64>> {
@@ -89,31 +22,7 @@ fn show_rating_writes(w: &World, show: u64) -> Vec<Option<u64>> {
         .collect()
 }
 
-fn show_rated_5(id: u64, seasons: u32) -> (World, i64) {
-    let w = world();
-    rated_show(&w, id, seasons, Some(5));
-    let work = w.work(id as i64, 12, "2019-01-06");
-    w.map(work, id, 1, 1);
-    live_on(&w.db);
-    show_rating_on(&w.db);
-    (w, work)
-}
-
-/// The next round after an origin was withdrawn: the owner sets 7 on the
-/// website, rates S1 9 in the app (the app's first real overwrite), then
-/// removes it. The restore must put back 7.
-fn next_round_restores_7(w: &World, work: i64, show: u64) {
-    w.fake.st.lock().unwrap().show_ratings.insert(show, 7);
-    rate(&w.db, work, Some(9));
-    try_sync(&w.db, &w.trakt, work);
-    assert_eq!(w.fake.show_rating(show), Some(9), "this round's first overwrite");
-    rate(&w.db, work, None);
-    try_sync(&w.db, &w.trakt, work);
-    assert_eq!(w.fake.show_rating(show), Some(7), "7 was there right before this round's first overwrite");
-}
-
-/// A database of this version with `rows` in it (fix 3: there is no older
-/// version to upgrade from; a test version's file is moved aside).
+/// Create a current-schema database with the supplied rows.
 fn database_with(rows: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("anime-desktop.sqlite3");
@@ -126,39 +35,19 @@ fn database_with(rows: &str) -> (tempfile::TempDir, PathBuf) {
 fn started(dir: tempfile::TempDir, path: PathBuf) -> World {
     let db = Db::open(&path).unwrap();
     gate::recover(&db).unwrap();
-    let fake = Arc::new(Fake::default());
-    fake.st.lock().unwrap().users.insert("AT".into(), (OWNER.into(), "owner".into()));
-    let f2 = fake.clone();
-    let http = Arc::new(Recorder::new(move |r| f2.answer(r)));
-    let net = Arc::new(Net { rec: http.clone(), lose: Mutex::new(vec![]) });
-    let secrets = Arc::new(MemoryStore::default());
-    secrets.set(TOKEN_KEY, &token("AT")).unwrap();
-    let trakt = Trakt::new(net.clone(), secrets.clone(), "cid", "").unpaced();
-    World { dir, path, db, http, net, fake, secrets, trakt }
+    world_with_db(dir, path, db)
 }
 
-fn ev(e: EpisodeEvent) -> String {
-    store::event_to_str(&e).replace('\'', "''")
-}
-
-/// Logged in as the owner, live writing and the show rating on, work 1
-/// mapped to S1 of `show`, with these in-app ratings in order.
-fn old_base(show: u64, ratings: &[u8]) -> String {
-    let mut s = format!(
+fn mapped_show_rows(show: u64) -> String {
+    format!(
         "INSERT INTO settings(key, value) VALUES ('trakt_account_id', '{OWNER}'), ('trakt_account_name', 'owner'),
              ('trakt_live_write', 'true'), ('trakt_write_show_rating', 'true');
          INSERT INTO works(id, bgm_id, name, air_date, platform, eps, added_at, updated_at)
              VALUES (1, {show}, '作品{show}', '2019-01-06', 'TV', 12, '2026-11-20T10:00:00Z', '2026-11-20T10:00:00Z');
          INSERT INTO mappings(work_id, status, kind, trakt_id, trakt_title, season, episode_start, source, updated_at)
              VALUES (1, 'manual', 'show', {show}, 'show {show}', 1, 1, 'manual', '2026-11-20T10:00:00Z');"
-    );
-    for (i, r) in ratings.iter().enumerate() {
-        s += &format!("INSERT INTO events(work_id, ep, event, at) VALUES (1, 1, '{}', '2026-11-2{}T10:00:00Z');", ev(EpisodeEvent::Rate(*r)), i);
-    }
-    s
+    )
 }
-
-// ------------------------------------------------------------------ H1
 
 // ------------------------------------------------------------------ H5
 
@@ -202,10 +91,8 @@ fn h5_a_2xx_that_counts_nothing_does_not_confirm_a_first_overwrite() {
     assert_eq!(w.fake.show_rating(953), Some(5), "Trakt stored nothing");
     release_show(&w.db, 953);
     assert_eq!(store::show_origin(&w.db, OWNER, 953).unwrap(), ShowOrigin::Unknown, "released: withdrawn");
-    next_round_restores_7(&w, work, 953);
+    next_round_restores_7(&w, &w.db, work, 953);
 }
-
-// ------------------------------------------------------------------ new High 1
 
 // ------------------------------------------------------------------ new High 2
 
@@ -214,7 +101,7 @@ fn h5_a_2xx_that_counts_nothing_does_not_confirm_a_first_overwrite() {
 fn unverified_5(show: u64) -> World {
     let (dir, path) = database_with(&format!(
         "{}INSERT INTO show_origins(account_id, show_id, state, value, recorded_at) VALUES ('{OWNER}', {show}, 'unverified', 5, '2026-11-21T10:00:02Z');",
-        old_base(show, &[])
+        mapped_show_rows(show)
     ));
     let w = started(dir, path);
     rated_show(&w, show, 1, Some(7));

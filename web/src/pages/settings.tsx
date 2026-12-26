@@ -41,7 +41,6 @@ export function SettingsPage({ onChange }: { onChange: () => void }) {
   };
   useEffect(load, []);
 
-  // true: it went through
   const run = async (f: () => Promise<unknown>, ok?: string) => {
     setBusy(true);
     setMsg(null);

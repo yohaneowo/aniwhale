@@ -3,43 +3,16 @@
 //! database. Nothing leaves the machine and no window opens.
 
 use crate::danmaku_recheck_tests::local_episode;
-use crate::embed::tests::Recorder;
 use crate::media_cmds;
+use crate::osc_tests::{app, episode_file, play};
 use crate::plays;
 use crate::state::AppState;
 use crate::stats_cmds;
 use crate::testkit::{self, wait};
 use anime_core::db::Db;
-use anime_core::gate;
 use anime_core::stats::{Range, Scope};
 use anime_core::store::{self, NewWork};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
-type Events = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
-
-fn app(dir: &std::path::Path) -> (AppState, Events) {
-    let st = testkit::app(dir);
-    st.embed.attach(Box::new(Recorder::at(1.0)));
-    let events: Events = Arc::default();
-    let e = events.clone();
-    st.set_events(move |name, payload| e.lock().unwrap().push((name.to_string(), payload)));
-    (st, events)
-}
-
-fn another_episode(db: &Db, dir: &std::path::Path) -> (i64, std::path::PathBuf) {
-    let w = store::upsert_work(db, &NewWork { bgm_id: Some(7), name: "テスト".into(), eps: Some(12), ..Default::default() }).unwrap();
-    let path = dir.join("[G] テスト - 05 [1080p].mkv");
-    std::fs::write(&path, vec![9u8; 4096]).unwrap();
-    let folder = store::add_folder(db, &dir.to_string_lossy(), Some(w)).unwrap();
-    let file = store::upsert_file(db, folder, &path.to_string_lossy(), 4096, Some(5), &serde_json::json!({})).unwrap();
-    (file, path)
-}
-
-fn play(st: &AppState, db: &Db, file: i64) -> media_cmds::PlayStarted {
-    let _adm = gate::admit_media(db, Duration::from_secs(5)).unwrap();
-    media_cmds::play_local(st, db, file).unwrap()
-}
+use std::sync::Arc;
 
 /// H3: every snapshot of what plays carries the version it was taken at
 /// (a `None` too); the version grows with every change under the lock and
@@ -53,7 +26,7 @@ fn h3_the_now_snapshot_is_versioned_and_the_end_carries_its_version() {
     let db = st.db().unwrap();
     let lib = tmp.path().join("lib");
     let (_w, file_a, path_a, _key) = local_episode(&db, &lib, 1);
-    let (file_b, _path_b) = another_episode(&db, &lib);
+    let (file_b, _path_b) = episode_file(&db, &lib, 5);
     // nothing plays: a None snapshot, versioned
     let s0 = st.now.lock().unwrap().snapshot();
     assert!(s0.now.is_none());
@@ -81,9 +54,6 @@ fn h3_the_now_snapshot_is_versioned_and_the_end_carries_its_version() {
     let s_b = st.now.lock().unwrap().snapshot();
     assert_eq!(s_b.now.as_ref().and_then(|n| n.episode), Some(5), "B plays");
     assert!(s_b.version > ended_version, "{} > {ended_version}", s_b.version);
-    // the review's order on the page: s_b (request 1) is applied, then s_a2 (request 2) arrives — older, dropped;
-    // then A's end — older than s_b too: B stays. What the page does with these numbers is web/src/lib/now-playing-sync.ts
-    assert!(s_a2.version < s_b.version && ended_version < s_b.version);
     // the app closes: the record is cleared once more, with a version of its own
     plays::end_all_at_exit(&st);
     let s_end = st.now.lock().unwrap().snapshot();

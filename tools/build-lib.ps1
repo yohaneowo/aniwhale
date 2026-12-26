@@ -1,6 +1,4 @@
-# Helpers of tools\build.ps1 (phase 3 OSC fix 2, review 2 H2): where the output goes, and how the
-# copy of the program (anime-desktop.exe with mpv-config\ beside it) is made. Dot-sourced by
-# build.ps1 and by the tests (src-tauri\src\osc_fix2_tests.rs).
+# Output validation and staging helpers shared with the build tests.
 #
 # The rule: an output folder that overlaps a source tree (the source mpv-config above all)
 # is refused before anything is built. The program copy is

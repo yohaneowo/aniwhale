@@ -373,7 +373,6 @@ export function TheaterBlock({
     const item = target && !("missing" in target) && target.item.id === reconfirm.id ? target.item : null;
     if (!item) return;
     const state = blockState(item);
-    // issue #52: read anew blocked — it says why, no reminder
     if (state.kind === "blocked") setError(BLOCK_TEXT.blocked);
     if (state.kind !== "playable") return;
     const source = pickSource(item, sourceId);

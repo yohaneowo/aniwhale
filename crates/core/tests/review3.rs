@@ -1,7 +1,4 @@
-//! Review round 3 (`phase1-review3-2c89a24.md`): one test per High (3H1–3H8)
-//! plus the Medium that loses a resume point (3M1). Every test uses only
-//! APIs that also exist at 2c89a24, so the same file proves the failure
-//! there (docs/fix-round3.md §3).
+//! Failed writes, rating recovery, ambiguous matches and resume points.
 
 mod common;
 
@@ -155,12 +152,7 @@ fn release(w: &World, item: &str) {
 /// overwrite records 7, and removing the season rating restores 7.
 #[test]
 fn h3_3_a_refused_first_overwrite_leaves_no_origin() {
-    let w = world();
-    rated_show(&w, 703, 1, Some(5));
-    let work = w.work(703, 12, "2019-01-06");
-    w.map(work, 703, 1, 1);
-    live_on(&w.db);
-    show_rating_on(&w.db);
+    let (w, work) = show_rated_5(703, 1);
     let t = refusing(&w, 703, 8);
     rate(&w.db, work, Some(8));
     let p = prepare(&w.db, &t, work);
@@ -179,12 +171,7 @@ fn h3_3_a_refused_first_overwrite_leaves_no_origin() {
 /// kept, and once the owner releases the item the restore goes through.
 #[test]
 fn h3_3_a_refused_restore_keeps_the_origin() {
-    let w = world();
-    rated_show(&w, 704, 1, Some(5));
-    let work = w.work(704, 12, "2019-01-06");
-    w.map(work, 704, 1, 1);
-    live_on(&w.db);
-    show_rating_on(&w.db);
+    let (w, work) = show_rated_5(704, 1);
     let t = refusing(&w, 704, 5);
     rate(&w.db, work, Some(8));
     try_sync(&w, &t, work);
@@ -204,12 +191,7 @@ fn h3_3_a_refused_restore_keeps_the_origin() {
 /// Trakt has at that time (6), not the stale 5.
 #[test]
 fn h3_3_a_restore_confirmed_by_a_later_read_back_forgets_the_origin() {
-    let w = world();
-    rated_show(&w, 706, 1, Some(5));
-    let work = w.work(706, 12, "2019-01-06");
-    w.map(work, 706, 1, 1);
-    live_on(&w.db);
-    show_rating_on(&w.db);
+    let (w, work) = show_rated_5(706, 1);
     rate(&w.db, work, Some(8));
     try_sync(&w, &w.trakt, work);
     assert_eq!(w.fake.show_rating(706), Some(8));
@@ -234,12 +216,7 @@ fn h3_3_a_restore_confirmed_by_a_later_read_back_forgets_the_origin() {
 /// entry cannot be written, nothing was sent and no origin is left behind.
 #[test]
 fn h3_3_an_origin_is_only_kept_with_its_journal_entry() {
-    let w = world();
-    rated_show(&w, 705, 1, Some(5));
-    let work = w.work(705, 12, "2019-01-06");
-    w.map(work, 705, 1, 1);
-    live_on(&w.db);
-    show_rating_on(&w.db);
+    let (w, work) = show_rated_5(705, 1);
     rate(&w.db, work, Some(8));
     let p = prepare(&w.db, &w.trakt, work);
     w.db.conn

@@ -1,5 +1,4 @@
-//! The rules around the engine (owner 2026-11-27), in one place, owned by
-//! one controller (phase 2A fix 1):
+//! The controller enforces these rules for the BT engine:
 //! * BT is off unless the owner switched it on: no session, no DHT, no port
 //!   until then, and switching it off stops everything at once;
 //! * a torrent runs only while its episode plays: when playback ends it is
@@ -36,9 +35,6 @@ pub const EXITING: &str = "app 正在關閉，BT 不再開始任何工作";
 
 struct State<B> {
     engine: Option<Arc<B>>,
-    /// bumped whenever BT is switched off or the app closes: every permit
-    /// given before is void
-    epoch: u64,
     exiting: bool,
 }
 
@@ -51,7 +47,6 @@ pub struct Bt<B: Backend> {
 /// was on. Void once BT is switched off or the app closes.
 pub struct Permit<B: Backend> {
     engine: Arc<B>,
-    epoch: u64,
 }
 
 impl<B: Backend> Permit<B> {
@@ -66,7 +61,7 @@ impl<B: Backend> Bt<B> {
     /// `make` starts an engine; only [`Bt::admit`] calls it, and only while
     /// the stored switch says on.
     pub fn new(make: impl Fn() -> Result<B> + Send + Sync + 'static) -> Self {
-        Bt { make: Box::new(make), state: Mutex::new(State { engine: None, epoch: 0, exiting: false }) }
+        Bt { make: Box::new(make), state: Mutex::new(State { engine: None, exiting: false }) }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State<B>> {
@@ -74,7 +69,6 @@ impl<B: Backend> Bt<B> {
     }
 
     fn revoke(st: &mut State<B>) {
-        st.epoch += 1;
         if let Some(e) = st.engine.take() {
             e.close();
         }
@@ -120,11 +114,12 @@ impl<B: Backend> Bt<B> {
                 e
             }
         };
-        Ok(Permit { engine, epoch: st.epoch })
+        Ok(Permit { engine })
     }
 
     fn holds(st: &State<B>, p: &Permit<B>) -> bool {
-        !st.exiting && st.epoch == p.epoch && st.engine.as_ref().is_some_and(|e| Arc::ptr_eq(e, &p.engine))
+        // A permit keeps the old allocation alive. Each restart creates a fresh Arc.
+        !st.exiting && st.engine.as_ref().is_some_and(|e| Arc::ptr_eq(e, &p.engine))
     }
 
     /// Does the permit still hold (BT not switched off, app not closing)?

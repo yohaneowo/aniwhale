@@ -230,9 +230,7 @@ fn normalize_hash(h: &str) -> Option<String> {
     }
     if h.len() == 32 {
         let bytes = base32_decode(h)?;
-        if bytes.len() == 20 {
-            return Some(bytes.iter().map(|b| format!("{b:02x}")).collect());
-        }
+        return Some(bytes.iter().map(|b| format!("{b:02x}")).collect());
     }
     None
 }

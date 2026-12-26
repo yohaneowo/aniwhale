@@ -427,7 +427,7 @@ mod tests {
     use super::*;
     use crate::http::{json_response, Recorder};
     use crate::mapping::Episode;
-    use crate::secrets::{MemoryStore, SecretStore};
+    use crate::secrets::MemoryStore;
     use chrono::TimeZone;
     use std::sync::Arc;
 
@@ -477,9 +477,6 @@ mod tests {
         let db = Db::open(&path)?;
         let id = store::upsert_work(&db, &store::NewWork::default())?;
         store::set_account(&db, Some(("a", "Alice")))?;
-        let secrets = Arc::new(MemoryStore::default());
-        let token = json!({"access_token":"AT", "refresh_token":"RT", "created_at":Utc::now().timestamp(), "expires_in":7776000});
-        secrets.set(crate::trakt::TOKEN_KEY, &token.to_string())?;
         let http = Arc::new(Recorder::new(move |r| {
             if r.url.contains("/history/movies/") {
                 store::set_account(&Db::open(&path).unwrap(), Some(("b", "Bob"))).unwrap();
@@ -487,7 +484,7 @@ mod tests {
             }
             json_response(200, json!([]))
         }));
-        let trakt = Trakt::new(http, secrets, "cid", "").unpaced();
+        let trakt = crate::trakt::logged_in_client(http);
         let mapping = set_manual_mapping(&db, &trakt, id, Kind::Movie, 1, "movie", 1, 1)?;
         let target = Target { kind: Kind::Movie, trakt_id: 1, title: "movie".into() };
         let plan = store::insert_plan(&db, id, &target, &Plan::default(), mapping.version, "a")?;
@@ -512,7 +509,7 @@ mod tests {
     #[test]
     fn ended_show_with_undated_last_episode_is_finished() {
         let s = season(1, &[(1, Some("2020-01-01T00:00:00Z")), (2, Some("2020-01-08T00:00:00Z")), (3, None)]);
-        let f = season_facts(&[s.clone()], Some("ended"), 1, 1, Some(3), Utc::now());
+        let f = season_facts(std::slice::from_ref(&s), Some("ended"), 1, 1, Some(3), Utc::now());
         assert_eq!(f.status, AirStatus::Finished);
         assert_eq!(f.trakt_aired, Some(BTreeSet::from([1, 2, 3])));
         // same list, no closing evidence: unknown, only dated episodes count
@@ -525,12 +522,12 @@ mod tests {
     fn airing_show_only_counts_aired_episodes() {
         let now = Utc.with_ymd_and_hms(2026, 11, 27, 0, 0, 0).unwrap();
         let s = season(1, &[(1, Some("2026-10-05T15:00:00Z")), (2, Some("2026-10-12T15:00:00Z")), (3, Some("2026-12-20T15:00:00Z"))]);
-        let f = season_facts(&[s.clone()], None, 1, 1, Some(12), now);
+        let f = season_facts(std::slice::from_ref(&s), None, 1, 1, Some(12), now);
         assert_eq!(f.status, AirStatus::Airing);
         assert_eq!(f.trakt_aired, Some(BTreeSet::from([1, 2])));
         // Trakt lists only aired episodes so far, the latest one this month: airing
         let s2 = season(1, &[(1, Some("2026-11-09T15:00:00Z")), (2, Some("2026-11-16T15:00:00Z"))]);
-        assert_eq!(season_facts(&[s2.clone()], None, 1, 1, Some(12), now).status, AirStatus::Airing);
+        assert_eq!(season_facts(std::slice::from_ref(&s2), None, 1, 1, Some(12), now).status, AirStatus::Airing);
         // unknown Bangumi count
         assert_eq!(season_facts(&[s], None, 1, 1, None, now).status, AirStatus::Airing);
         // ...but nothing aired lately and nothing to come: no evidence of airing (2H9)
@@ -542,7 +539,7 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 11, 27, 0, 0, 0).unwrap();
         let s1 = season(1, &[(1, Some("2019-01-01T00:00:00Z")), (2, Some("2019-01-08T00:00:00Z"))]);
         // Bangumi 3, Trakt 2, show ended: finished → exception 2 / ADR row 4 decide
-        let f = season_facts(&[s1.clone()], Some("ended"), 1, 1, Some(3), now);
+        let f = season_facts(std::slice::from_ref(&s1), Some("ended"), 1, 1, Some(3), now);
         assert_eq!(f.status, AirStatus::Finished, "a real count mismatch goes to exception 2 / ADR row 4");
         // a later season that already aired also closes S1
         let s2 = season(2, &[(1, Some("2020-01-01T00:00:00Z"))]);

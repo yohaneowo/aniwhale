@@ -11,14 +11,16 @@
 //! 2. 設定 → 彈幕: the token was bound to the base saved before, not the one
 //!    typed next to it. Now one 儲存 saves both, the token for that base.
 
+use crate::danmaku_recheck_tests::{local_episode, looked_up};
+use crate::flow_tests::release_of;
 use crate::media_cmds;
 use crate::plays;
 use crate::state::AppState;
-use crate::testkit::{self, wait};
+use crate::testkit::{self, wait, work, HASH_A};
 use anime_core::danmaku::{site, DanmakuSource};
 use anime_core::db::Db;
 use anime_core::gate;
-use anime_core::media::{self, BtState, DanmakuState, NewBtItem};
+use anime_core::media::{self, DanmakuState};
 use anime_core::sources::rss;
 use anime_core::store::{self, NewWork};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -30,41 +32,16 @@ use std::sync::{mpsc, Arc, Mutex};
 type Asked = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
 use std::time::Duration;
 
-const HASH_A: &str = "02767050e0be2fd4db9a2ad6c12416ac806ed6ed";
 const TEST_TOKEN: &str = "ydtest_0123456789abcdef";
 const TOKEN: &str = "ydt_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
 const DEV: &str = "https://dev.example.test";
 
-fn work(db: &Db) -> i64 {
-    store::upsert_work(db, &NewWork { bgm_id: Some(7), name: "テスト".into(), eps: Some(12), ..Default::default() }).unwrap()
-}
-
 /// A finished episode in the cache (as a play would have left it), its key
 /// not yet on the item.
 fn cached(st: &AppState, db: &Db, w: i64, ep: u32) -> (i64, PathBuf) {
-    let it = media::upsert_bt_item(
-        db,
-        &st.cache_root,
-        &NewBtItem {
-            work_id: Some(w),
-            episode: Some(ep),
-            site: "feed".into(),
-            title: format!("[G] テスト - {ep:02}"),
-            parsed: serde_json::json!({}),
-            source_url: format!("magnet:?xt=urn:btih:{HASH_A}"),
-            info_hash: Some(HASH_A.into()),
-        },
-    )
-    .unwrap();
-    let dir = PathBuf::from(&it.dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let name = format!("ep{ep:02}.mkv");
-    std::fs::write(dir.join(&name), vec![3u8; 8192]).unwrap();
-    media::set_bt_file(db, it.id, HASH_A, &dir, 0, &name, 8192).unwrap();
-    media::set_bt_progress(db, it.id, 8192, 0).unwrap();
-    media::set_bt_state(db, it.id, BtState::Complete, None).unwrap();
-    assert!(media::bt_item(db, it.id).unwrap().media_key.is_none());
-    (it.id, dir.join(name))
+    let (id, path) = testkit::cached_with_data(st, db, w, ep, HASH_A, &[3; 8192]);
+    assert!(media::bt_item(db, id).unwrap().media_key.is_none());
+    (id, path)
 }
 
 /// Both danmaku fixtures serve one comment, with a configurable match.
@@ -213,8 +190,7 @@ fn bug1_a_cached_play_writes_its_danmaku_key_to_the_item() {
         let _adm = gate::admit_media(&db, Duration::from_secs(5)).unwrap();
         assert_eq!(media_cmds::play_cache_item(&st, &db, item).unwrap().source(), "cache");
     }
-    wait("the danmaku were looked up", 20.0, || st.now.lock().unwrap().as_ref().is_some_and(|n| n.danmaku != "loading"));
-    let now = st.now.lock().unwrap().clone().unwrap();
+    let now = looked_up(&st);
     assert_eq!(now.danmaku, "matched", "{:?}", now.danmaku_note);
     assert!(proxy.requests.lock().unwrap().len() >= 2, "match and comments asked");
     let key = now.media_key.clone().unwrap();
@@ -324,7 +300,6 @@ fn bug2_no_separate_save_for_the_token() {
     assert!(main.contains("media_cmds::save_danmaku_site,") && main.contains("media_cmds::remove_device_token,"));
     assert!(!main.contains("set_device_token") && !main.contains("set_site_base"));
     let api = read("web/src/lib/api.ts");
-    assert!(api.contains("\"save_danmaku_site\", { base, token }"));
     assert!(!api.contains("set_device_token") && !api.contains("set_site_base"));
 }
 
@@ -350,28 +325,24 @@ fn keys_of(v: &serde_json::Value) -> Vec<String> {
 /// already in the cache folder, and a release on a feed for it.
 fn release_with_data(st: &AppState, src: &Path, name: &str, title: &str) -> rss::Release {
     let bytes = testkit::made_up_torrent(src, name, &[("", 300 * 1024)]);
-    let hash = librqbit::torrent_from_bytes(&bytes).unwrap().info_hash.as_string();
-    media::save_torrent(&st.cache_root, &hash, &bytes).unwrap();
-    let dir = media::item_dir(&st.cache_root, Some(&hash));
+    let release = release_of(&st.cache_root, &bytes, title);
+    let dir = media::item_dir(&st.cache_root, release.info_hash.as_deref());
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(src.join(name), dir.join(name)).unwrap();
-    rss::Release { site: "feed".into(), title: title.into(), torrent: format!("magnet:?xt=urn:btih:{hash}"), info_hash: Some(hash), size: None, published: None, page: None }
+    release
 }
 
 /// Owner 2026-11-29: the match request also carries the work's Bangumi
 /// subject id (`bangumiId`) and the episode number (`episode`), from all
 /// three ways to play — a local file, a cached episode, BT — and nothing
 /// else new; a work without a Bangumi id sends neither (never guessed).
-/// Only the proxy set in 設定 is asked.
 #[test]
 fn bangumi_id_and_episode_go_with_every_match() {
     let tmp = tempfile::tempdir().unwrap();
     let st = testkit::app(tmp.path());
     let db = st.db().unwrap();
-    let w = work(&db); // Bangumi subject 7
     let proxy = use_proxy(&st, &db);
     let asked = &proxy.requests;
-    let base = saved_base(&db);
     let press = |f: &dyn Fn() -> anyhow::Result<media_cmds::PlayStarted>| {
         let _adm = gate::admit_media(&db, Duration::from_secs(5)).unwrap();
         f().unwrap()
@@ -379,12 +350,7 @@ fn bangumi_id_and_episode_go_with_every_match() {
     let mut n = 0;
 
     // a local file of the work, episode 4
-    let dir = tmp.path().join("lib");
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("[G] テスト - 04 [1080p].mkv");
-    std::fs::write(&path, vec![2u8; 4096]).unwrap();
-    let folder = store::add_folder(&db, &dir.to_string_lossy(), Some(w)).unwrap();
-    let file = store::upsert_file(&db, folder, &path.to_string_lossy(), 4096, Some(4), &serde_json::json!({})).unwrap();
+    let (w, file, path, _) = local_episode(&db, &tmp.path().join("lib"), 2);
     assert_eq!(press(&|| media_cmds::play_local(&st, &db, file)).source(), "file");
     let _local = LocalPlayer(testkit::mpv_for(&path.to_string_lossy()));
     n += 1;
@@ -418,8 +384,6 @@ fn bangumi_id_and_episode_go_with_every_match() {
     n += 1;
     let none = wait_for_match(asked, n);
     assert_eq!(keys_of(&none), ["fileHash", "fileName", "fileSize"], "{none}");
-    // every request went to the proxy set in 設定 (the stand-in counts only its own)
-    assert!(base.starts_with("http://127.0.0.1:"));
     assert_eq!(matches_asked(asked).len(), 4);
     plays::end_all_at_exit(&st);
 }

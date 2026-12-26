@@ -5,11 +5,8 @@
 //! (`CON`, `COM1.txt`), a stream (`a:b`), a trailing dot or space (dropped
 //! when the file is opened) or a reparse point (junction, symlink) can each
 //! put a file somewhere else. Every component is checked against all of
-//! them. The cache folder itself is used only while nothing in it is a link
-//! ([`check_tree`], phase 2A fix 2): no reparse point and no hard link at any
-//! level, and (fix 3, R3-04) no reparse point on the way to it from the
-//! disk's root ([`check_ancestors`]); its folders are made one level at a
-//! time where nothing is yet ([`make_dirs`]).
+//! them. [`check_tree`] rejects links in the cache and [`check_ancestors`]
+//! checks the path leading to it. [`make_dirs`] creates one level at a time.
 
 use anyhow::{bail, Context, Result};
 use std::path::{Component, Path, PathBuf};
@@ -202,15 +199,10 @@ pub fn make_dirs(p: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Review H04 (phase 2A fix 2, owner 2026-11-28): the cache is used only if
-/// the cache root and every level below it hold no link of any kind — no
-/// junction, symlink or other reparse point, and no file with a second name
-/// (a hard link). Fix 3 (R3-04): nor any level above it, from the disk's
-/// root ([`check_ancestors`]). One found: nothing in the cache is used, the
-/// owner is told where it is. A root that does not exist yet is fine (it is
-/// made fresh, [`make_dirs`]). Nothing a torrent names can make a link (its
-/// names are checked, link entries refused), so a link here was put there by
-/// something else.
+/// Refuse the whole cache and report the offending path if a reparse point
+/// occurs above, at or below the root, or a cached file has a hard link.
+/// Even with safe torrent names, an existing link can redirect writes outside
+/// the cache. A missing root is fine because [`make_dirs`] will create it.
 pub fn check_tree(root: &Path) -> Result<()> {
     check_ancestors(root)?;
     fn walk(dir: &Path, depth: usize) -> Result<()> {

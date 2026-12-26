@@ -994,12 +994,6 @@ mod tests {
         assert_eq!(site::origin(&http.requests()[0].url).as_deref(), Some("https://admin.other.example:443"));
     }
 
-    /// Fix 1, H1: a site without a fixed pair sends its token to its custom
-    /// admin only once a login bound it to that very admin; the admin
-    /// changed afterwards gets nothing until the owner logs in again.
-    /// Right before anything leaves, the request's scheme, host and port
-    /// are compared with the pair's. Fix 2: the binding names the token set
-    /// too; a token saved anew (another set) is not bound.
     #[test]
     fn fix1_h1_a_custom_admin_gets_the_token_only_once_bound_to_it() {
         let http = Arc::new(Recorder::new(|_| envelope(json!({"stage": null, "at": null}))));
@@ -1071,13 +1065,6 @@ mod tests {
         assert_eq!(Binding::parse(r#"{"admin_origin": "https://admin-a.example:443", "token_set": ""}"#), None);
     }
 
-    /// Fix 2, H1: a client is a snapshot of the credential it was made
-    /// with. A token saved to the shared store afterwards (another member's,
-    /// bound by a login to another admin) is never what an older client
-    /// sends: the old client still carries the token it was made with, to
-    /// the admin that token was bound to. Two threads, the order controlled:
-    /// the old client's first request is held at the stand-in until the
-    /// swap is done, then its next request is checked.
     #[test]
     fn fix2_h1_a_client_sends_the_token_it_was_made_with_never_one_saved_later() {
         use std::sync::{mpsc, Mutex};
@@ -1085,7 +1072,7 @@ mod tests {
         let site = "https://other.example";
         let secrets = Arc::new(MemoryStore::default());
         site::store_token(secrets.as_ref(), site, TOKEN).unwrap();
-        // Only the first request waits for the credential swap.
+        // Hold the old client's first request across the credential swap, then check its next request.
         let (left_tx, left) = mpsc::channel();
         let (swapped_tx, swapped) = mpsc::channel();
         let first = Mutex::new(Some(swapped));
@@ -1134,10 +1121,6 @@ mod tests {
         assert_eq!(http.requests().len(), 2, "nothing of B's went to admin-a");
     }
 
-    /// Fix 1, H3: `GET /me` names the member, the Trakt linked on the
-    /// website and the device; an admin without it answers 404 (not
-    /// supported yet); an answer without a member id is no identity. Fix 2:
-    /// the Trakt account is compared by its uuid alone, never by a name.
     #[test]
     fn fix1_h3_me_names_the_member_and_the_trakt_linked_on_the_website() {
         let http = Arc::new(Recorder::new(|_| {

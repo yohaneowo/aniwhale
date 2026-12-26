@@ -52,15 +52,11 @@ function call<T>(cmd: string, args?: Record<string, unknown>) {
   return invoker<T>(cmd, args);
 }
 
-/** For command groups kept in their own module (phase 3c: lib/member.ts); the same invoker. */
-export function invokeCommand<T>(cmd: string, args?: Record<string, unknown>) {
-  return call<T>(cmd, args);
-}
+export { call as invokeCommand };
 
 export const api = {
   appStatus: () => call<AppStatus>("app_status"),
   appInfo: () => call<AppInfo>("app_info"),
-  // fix 4: removes every Credential Manager entry of the app (Trakt, device and test tokens); returns how many
   settings: () => call<Settings>("settings_get"),
   setSetting: (key: "trakt_client_id" | "trakt_redirect_uri" | "mpv_path", value: string) => call<void>("settings_set", { key, value }),
   setLiveWrite: (enabled: boolean) => call<boolean>("set_live_write", { enabled }),
@@ -144,7 +140,6 @@ export const api = {
     call<DanmakuRecheckRow | null>("danmaku_recheck", { mediaKey, workId, episode }),
   workMedia: (workId: number) => call<WorkMedia>("work_media", { workId }),
   shelfMedia: () => call<Record<string, ShelfMedia>>("shelf_media"),
-  // ---- phase 3a: the player inside the app's window
   // where the page's video area is (null: none on the page, the player's window hides); seq orders the requests
   playerView: (rect: ViewRect | null, seq: number) => call<boolean>("player_view", { rect, seq }),
   // 停止播放: mpv quits, the play ends as when mpv was closed (progress recorded)

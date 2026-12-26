@@ -52,7 +52,6 @@ describe("media settings", () => {
   it("a saved token is shown by its first characters only", () => {
     const html = render(settings({ device_token: "ydt_0123", danmaku_source: { state: "ready", name: "網站的彈幕代理" } }));
     expect(html).toContain("ydt_0123…（綁在 https://yohaneowo.com，已存在 Windows 認證管理員）");
-    // R3-10: the token belongs to this site only
     expect(html).toContain("只會送到 https://yohaneowo.com");
     expect(html).toContain("移除 token");
   });
@@ -73,7 +72,6 @@ describe("media settings", () => {
     expect(buttons).not.toContain("儲存 token");
     expect(buttons).not.toContain("儲存網址");
     expect(buttons.filter((b) => b === "儲存")).toHaveLength(1);
-    // the site field and the token field come before that one 儲存
     const save = html.indexOf(">儲存</button>");
     expect(html.indexOf('value="https://dev.example.test"')).toBeGreaterThan(-1);
     expect(html.indexOf('value="https://dev.example.test"')).toBeLessThan(save);

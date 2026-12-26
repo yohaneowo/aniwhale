@@ -1,6 +1,4 @@
-//! Phase 2A fix 4 (the e33d368 check), anime-core: R3-10. Only what
-//! e33d368 already had is used here, so this same file runs on e33d368 too
-//! (docs/phase2a-fix4.md §5: there, it fails).
+//! A local HTTP proxy must never receive a website token.
 
 use anime_core::danmaku::site::{self, SiteProxy};
 use anime_core::danmaku::{DanmakuSource, MatchQuery};
@@ -38,7 +36,6 @@ fn fix4_r3_10_plain_http_never_carries_a_token_the_website_issued() {
         let _ = p.match_file(&q());
         let _ = p.comments("1");
         let carried: Vec<String> = http.requests().iter().filter(|r| r.headers.iter().any(|(_, v)| v.contains(WEBSITE))).map(|r| r.url.clone()).collect();
-        println!("{{\"website_entry\":{website_entry},\"pasted_for_http\":{},\"requests_with_the_websites_token\":{carried:?}}}", pasted.is_ok());
         assert!(pasted.is_err(), "the website's token was taken for plain http (website entry: {website_entry})");
         assert!(carried.is_empty(), "sent over plain http: {carried:?} (website entry: {website_entry})");
         assert!(http.requests().iter().all(|r| !r.url.starts_with("http://") || r.headers.iter().all(|(k, _)| k != "Authorization")), "no other token either");

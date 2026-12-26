@@ -92,8 +92,7 @@ impl Server {
 
     /// The URL mpv plays (the name is only for display).
     pub fn url(&self, torrent: usize, file: usize, name: &str) -> String {
-        let safe: String =
-            name.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c.to_string() } else { "_".into() }).collect::<String>().chars().take(80).collect();
+        let safe: String = name.chars().take(80).map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
         format!("http://{}/{}/{torrent}/{file}/{safe}", self.addr, self.token)
     }
 

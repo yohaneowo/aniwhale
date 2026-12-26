@@ -6,14 +6,10 @@
 //! episode that premiered that day (±3 days), or a season that premiered within
 //! 45 days with the same episode count. Constants are unchanged.
 //!
-//! [`resolve`] is the pipeline the owner approved: the date matcher decides; a
-//! table (Fribb / bangumi-data) only supplies a candidate; whenever the two
-//! disagree, or the date result sits on a known weak spot (prototype report §5),
-//! the mapping waits for a person (`uncertain`) and cannot write (R7).
-//! Owner decision 2026-11-27: any doubt goes to a person — more than one date
-//! candidate (across works or within one), a table candidate that cannot be
-//! verified, a movie matched by its year only. The table never picks between
-//! date candidates (review 2H7).
+//! `sync::compute_mapping` combines date and table evidence with [`resolve_table`]
+//! and checks for incomplete lookups. Ambiguity, disagreement, incomplete
+//! checks and known weak spots require human review before writing (R7).
+//! A year-only movie match needs table corroboration of the same film.
 
 use crate::model::{Kind, MapStatus};
 use anyhow::Result;
@@ -470,10 +466,7 @@ pub fn date_match<C: Catalog + ?Sized>(catalog: &C, s: &Subject, log: &mut Match
         };
         log.checked.push((c.clone(), reason.clone()));
         if sure != Sure::No && want.is_none_or(|w| w == c.kind) {
-            let same = |q: &Placement| q.kind == p.kind && q.id == p.id && q.season == p.season && q.episode_start == p.episode_start;
-            if !confident_hits.iter().any(|(q, _)| same(q)) {
-                confident_hits.push((p.clone(), reason.clone()));
-            }
+            confident_hits.push((p.clone(), reason.clone()));
             several |= sure == Sure::Several;
         }
         if fallback.is_none() {

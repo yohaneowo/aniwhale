@@ -1,4 +1,4 @@
-//! BT for anime-desktop (phase 2A): librqbit as a library, a local HTTP
+//! BT for anime-desktop: librqbit as a library, a local HTTP
 //! Range server for mpv, and the owner's rules — off until switched on,
 //! upload capped at 100 KiB/s, a torrent leaves the session when its
 //! episode stops playing, everything stops when the app closes.

@@ -11,7 +11,6 @@ type Flag = "bt_enabled" | "auto_source" | "danmaku_enabled";
 /** The website (an empty base). */
 const DEFAULT_SITE = "https://yohaneowo.com";
 
-/** 設定 → BT 與選源, and 彈幕. */
 export function MediaCards({
   s,
   locked,

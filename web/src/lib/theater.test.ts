@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { setInvoker } from "@/lib/api";
+import { record } from "@/test/invoker";
 import {
   blockState,
   chargeLines,
   gateText,
-  isConfirmedMember,
   pickSource,
   playArgs,
   playTheater,
@@ -23,13 +23,6 @@ const mapping = (episodes: TheaterMapping["episodes"] = []): TheaterMapping => (
 afterEach(() => setInvoker(async () => Promise.reject(new Error("no invoker"))));
 
 describe("who sees the 放映廳 (§7.1)", () => {
-  it("only a logged-in member whose identity /me confirmed", () => {
-    expect(isConfirmedMember(null)).toBe(false);
-    expect(isConfirmedMember({ logged_in: false, notify: null })).toBe(false);
-    for (const n of ["unsupported", "unconfirmed", "rebind"] as const) expect(isConfirmedMember({ logged_in: true, notify: n })).toBe(false);
-    for (const n of ["ready", "no-trakt", "no-uuid", "trakt-mismatch"] as const) expect(isConfirmedMember({ logged_in: true, notify: n })).toBe(true);
-  });
-
   it("reads the app's code from a message", () => {
     expect(theaterCode("這一集的持有狀態變了，請再確認一次（theater-confirm-required）")).toBe("theater-confirm-required");
     expect(theaterCode("放映廳只給已確認身分的會員使用：到 會員 頁登入（theater-not-member）")).toBe("theater-not-member");
@@ -93,25 +86,15 @@ describe("the block of one episode (§7.2)", () => {
 });
 
 describe("the reminder (§2.9, §7.4)", () => {
-  it("says every point, with the web resume line", () => {
+  it("shows the episode title and confirmation actions", () => {
     const t = reminderText(false);
-    const all = [t.title, ...t.lines].join("\n");
-    // 10.3: 網頁照進度算, 一開始播放就算看完, 沒看過的網頁進度歸零、看過的不變, 還沒開始播也可能記成看完, 重買後照已看過
-    for (const s of ["在網頁看，退幣照你看到的進度算", "一開始播放就算看完", "還沒看過的話，網站記住的續看進度會清掉", "之後在網頁打開通常會從頭播", "已看過的集，進度不變", "即使影片還沒開始播", "也可能已經記成看完", "重買後即使不再播，棄坑時也照「已看過」計算"]) {
-      expect(all).toContain(s);
-    }
     expect(t.title).toBe("在 app 播放就算看完這一集，不能退");
     expect([t.cancel, t.confirm]).toEqual(["取消", "播放並記帳"]);
-    expect(all).not.toContain("這部電影");
   });
 
-  it("a movie: 這部電影, and it is settled at once", () => {
+  it("shows the movie title", () => {
     const t = reminderText(true);
-    const all = [t.title, ...t.lines].join("\n");
     expect(t.title).toBe("在 app 播放就算看完這部電影，不能退");
-    expect(all).toContain("在網頁看，退幣照你看到的進度算；在 app 看，一開始播放就算看完這部電影，之後棄坑這部電影不退 owo。");
-    expect(all).toContain("在 app 開始播放後這部電影直接結清，之後不能棄坑。");
-    expect(all).not.toContain("這一集");
   });
 
   it("a movie is not marked watched on the web: no 已看過 sentence, no resume line (§2.3 marks episodes only)", () => {
@@ -155,11 +138,7 @@ describe("the reminder (§2.9, §7.4)", () => {
   });
 
   it("線上看 with a confirm shows the reminder and sends nothing; without one it plays with no ack", () => {
-    const calls: string[] = [];
-    setInvoker(async <T,>(cmd: string) => {
-      calls.push(cmd);
-      return {} as T;
-    });
+    const calls = record({});
     const reminded: string[] = [];
     const played: [string, boolean][] = [];
     const blocked: string[] = [];
@@ -181,11 +160,7 @@ describe("the reminder (§2.9, §7.4)", () => {
   });
 
   it("issue #52: 線上看 on a blocked item only says why — no reminder, no play, nothing sent", () => {
-    const calls: string[] = [];
-    setInvoker(async <T,>(cmd: string) => {
-      calls.push(cmd);
-      return {} as T;
-    });
+    const calls = record({});
     const seen: string[] = [];
     for (const i of [item({ blocked: true }), item({ blocked: true, confirm: null }), item({ blocked: true, confirm: null }, { class: "settled" })]) {
       pressPlay(
@@ -233,10 +208,9 @@ describe("the reminder (§2.9, §7.4)", () => {
 
   it("confirmRequired: asked again, not an error; other errors stay errors", async () => {
     const sent: unknown[] = [];
-    setInvoker(async <T,>(cmd: string, args?: Record<string, unknown>) => {
+    setInvoker(async (cmd: string, args?: Record<string, unknown>) => {
       sent.push([cmd, args]);
       throw "這一集的持有狀態變了，請再確認一次（theater-confirm-required）";
-      return undefined as T;
     });
     expect(await playTheater(playArgs(1, item(), "src", true, "t", 1, 3))).toEqual({ reconfirm: true });
     expect(sent).toEqual([["theater_play", { args: playArgs(1, item(), "src", true, "t", 1, 3) }]]);

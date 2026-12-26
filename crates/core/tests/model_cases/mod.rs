@@ -1,6 +1,5 @@
 //! Runs labelled model fixtures: the planner's answer for each case, then a
 //! second run on the simulated result (which must want nothing).
-#![allow(dead_code)]
 
 use anime_core::model::*;
 use serde_json::{json, Value};
@@ -13,7 +12,7 @@ pub struct Case {
     pub bgm: Option<BgmState>,
     pub local: Vec<LocalEvent>,
     pub origin: ShowOrigin,
-    pub expected: Option<Vec<WriteOp>>,
+    pub expected: Vec<WriteOp>,
     pub expected_origin: Option<ShowOrigin>,
 }
 
@@ -38,6 +37,8 @@ pub fn parse_case(c: &Value) -> Case {
             m[k] = v.clone();
         }
     }
+    let mut expected: Vec<WriteOp> = serde_json::from_value(c["expected"].clone()).expect("expected");
+    expected.sort();
     Case {
         id: c["id"].clone(),
         desc: c.get("desc").and_then(|d| d.as_str()).unwrap_or("").to_string(),
@@ -46,11 +47,7 @@ pub fn parse_case(c: &Value) -> Case {
         bgm: c.get("bgm").map(|b| serde_json::from_value(b.clone()).expect("bgm")),
         local: serde_json::from_value(c.get("local").cloned().unwrap_or(json!([]))).expect("local"),
         origin: origin_from(c.get("book")),
-        expected: c.get("expected").map(|e| {
-            let mut v: Vec<WriteOp> = serde_json::from_value(e.clone()).expect("expected");
-            v.sort();
-            v
-        }),
+        expected,
         expected_origin: c.get("expected_book").map(|b| origin_from(Some(b))),
     }
 }
@@ -76,7 +73,7 @@ pub fn run(cases: &[Case]) -> Summary {
         s.run1_ops += p1.ops.len();
         // the origin the write session records once run 1 is written (ADR §3)
         let origin1 = origin_after(c.origin, &c.trakt, c.mapping.season, &p1.ops);
-        let ok = c.expected.as_ref().is_some_and(|e| *e == p1.ops) && c.expected_origin.map_or(true, |o| o == origin1);
+        let ok = c.expected == p1.ops && c.expected_origin.is_none_or(|o| o == origin1);
         if ok {
             s.matched += 1;
         } else {

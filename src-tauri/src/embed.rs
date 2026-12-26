@@ -1,4 +1,4 @@
-//! Phase 3a (owner 2026-11-29): the player inside the app's window.
+//! The player inside the app's window.
 //!
 //! The app makes one child window of its main window (the *host*), black,
 //! and mpv is started with `--wid` on it ([`anime_core::player::PlayRequest::wid`]):

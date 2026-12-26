@@ -1,18 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { api, setInvoker } from "@/lib/api";
+import { record } from "@/test/invoker";
 import { memberApi } from "@/lib/member";
 import { theaterApi } from "@/lib/theater";
-
-type Call = { cmd: string; args?: Record<string, unknown> };
-
-function record(answer: unknown = null) {
-  const calls: Call[] = [];
-  setInvoker(async <T,>(cmd: string, args?: Record<string, unknown>) => {
-    calls.push({ cmd, args });
-    return answer as T;
-  });
-  return calls;
-}
 
 afterEach(() => setInvoker(async () => Promise.reject(new Error("no invoker"))));
 
@@ -52,7 +42,7 @@ describe("api", () => {
   });
 
   it("uses camelCase argument names (Tauri maps them to snake_case)", async () => {
-    const calls = record();
+    const calls = record(null);
     await api.addFolder("D:\\anime", 5);
     await api.setManualMapping(1, "show", 42, "T", 1, 13);
     expect(calls[0].args).toEqual({ path: "D:\\anime", workId: 5 });
@@ -78,7 +68,7 @@ describe("api", () => {
   });
 
   it("phase 2A commands and their argument names", async () => {
-    const calls = record();
+    const calls = record(null);
     const release = { site: "站A", title: "t", torrent: "magnet:?xt=urn:btih:" + "a".repeat(40), info_hash: "a".repeat(40), size: null, published: null, page: null };
     await api.findSources(7, 3);
     await api.btPlay(7, 3, release);

@@ -71,8 +71,7 @@ pub fn next_state(s: EpisodeState, e: EpisodeEvent) -> EpisodeState {
         (_, E::AddWant) => s,
         (S::None | S::Want | S::Watching, E::Progress(p)) if p >= WATCHED_THRESHOLD => S::Watched,
         (S::None | S::Want | S::Watching, E::Progress(p)) if p >= MIN_PROGRESS => S::Watching,
-        (S::None | S::Want | S::Watching, E::Progress(_)) => s,
-        (S::Watched | S::Rated, E::Progress(_)) => s,
+        (_, E::Progress(_)) => s,
         (S::Rated, E::MarkWatched) => S::Rated,
         (_, E::MarkWatched) => S::Watched,
         (S::Watched | S::Rated, E::Rate(n)) if (1..=10).contains(&n) => S::Rated,
@@ -212,22 +211,23 @@ impl Mapping {
     pub fn unit_cut(&self) -> UnitCut {
         let mut cut = UnitCut::default();
         // a movie is one unit; an airing season is written episode by episode as Trakt lists them (E1): no cut by counts
-        let air = self.air();
         if self.kind == Kind::Movie {
             return cut;
         }
-        let unit = self.target_eps.or(self.unit_eps).unwrap_or(0);
-        let Some(last) = self.episode_start.checked_add(unit.saturating_sub(1)).filter(|_| self.episode_start != 0) else {
+        let unit = self.target_eps.or(self.unit_eps);
+        // Even an airing show needs a valid starting episode and a representable range.
+        let offset = unit.unwrap_or(1).saturating_sub(1);
+        let Some(last) = self.episode_start.checked_add(offset).filter(|_| self.episode_start != 0) else {
             cut.refused = Some("Trakt 集數範圍無效，不寫入".into());
             return cut;
         };
-        if air == Air::Airing {
+        if self.air() == Air::Airing {
             return cut;
         }
-        if air == Air::Unknown && self.target_eps.or(self.unit_eps).is_none() {
+        let Some(unit) = unit else {
             cut.refused = Some("播出狀態不明、Bangumi 也沒有集數：無法核對放不放得進 Trakt 這一季，不寫入".into());
             return cut;
-        }
+        };
         let Some(ts) = self.trakt_season_eps else {
             cut.refused = Some("讀不到 Trakt 這一季的集數，無法確認放得進去，不寫入（ADR §2 第 4 列）".into());
             return cut;
@@ -989,7 +989,7 @@ mod tests {
 
     #[test]
     fn atoms_round_trip() {
-        let ops = vec![WriteOp::AddHistory { season: 1, episodes: vec![3, 1, 2], watched_at: BTreeMap::from([(2, "t".into())]) }, WriteOp::SetShowRating { value: 8 }];
+        let ops = [WriteOp::AddHistory { season: 1, episodes: vec![3, 1, 2], watched_at: BTreeMap::from([(2, "t".into())]) }, WriteOp::SetShowRating { value: 8 }];
         let atoms: Vec<Atom> = ops.iter().flat_map(|o| o.atoms()).collect();
         assert_eq!(atoms.len(), 4);
         let back = ops_from_atoms(&atoms);

@@ -249,13 +249,11 @@ fn local_swarm_start_up_time_with_mpv() {
         // a cold engine and an empty folder every time
         let root = work.path().join(format!("leech-{run}"));
         let e = Engine::start(local(&root, APP_UPLOAD_LIMIT)).unwrap();
-        let t0 = Instant::now();
         let meta = e.inspect(&Source::Torrent(torrent_bytes()), &[], Duration::from_secs(10)).unwrap();
         let id = e.add(&meta, &root.join(TOS_HASH), 0, &[seed_addr]).unwrap();
         let url = e.stream_url(id, 0).unwrap();
         let m = Mpv::start(&mpv, &url);
         let played = m.wait_playing(Duration::from_secs(60));
-        let total = t0.elapsed().as_secs_f64();
         let st = e.stats(id).unwrap();
         e.stop(id).unwrap();
         e.close_all();
@@ -268,7 +266,6 @@ fn local_swarm_start_up_time_with_mpv() {
             st.uploaded_bytes,
             !root.exists()
         );
-        let _ = total;
         times.push(played.expect("mpv started playing"));
     }
     times.sort_by(f64::total_cmp);
@@ -276,9 +273,6 @@ fn local_swarm_start_up_time_with_mpv() {
     assert!(times[2] <= 8.0, "median start-up within the prototype's 8 s bar");
     seed.close_all();
 }
-
-// The upload cap on a real connection: tests/upload_cap.rs (made-up data on
-// 127.0.0.1, every run; it replaced the by-hand swarm measure, fix 2).
 
 // ------------------------------------------------------------ H04 (always runs, offline)
 

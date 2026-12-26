@@ -158,13 +158,9 @@ pub fn release_hold(db: &Db, id: i64) -> Result<()> {
 
 // ------------------------------------------------------------ the write session
 
-fn lock_file(db: &Db) -> Result<File> {
-    Ok(OpenOptions::new().create(true).truncate(false).write(true).open(db.lock_path())?)
-}
-
 /// The session's OS lock if nobody holds it (released when dropped).
 fn try_lock(db: &Db) -> Result<Option<File>> {
-    let f = lock_file(db)?;
+    let f = OpenOptions::new().create(true).truncate(false).write(true).open(db.lock_path())?;
     match f.try_lock() {
         Ok(()) => Ok(Some(f)),
         Err(TryLockError::WouldBlock) => Ok(None),
@@ -488,7 +484,6 @@ fn send(db: &Db, trakt: &Trakt, plan: &StoredPlan, account: &str) -> Result<Outc
 /// journal's outcome and the request's holds are one transaction too:
 /// either all are written or the journal stays `sending` and [`recover`]
 /// holds the items (review 3H1), the origin still waiting on them.
-#[allow(clippy::too_many_arguments)]
 fn post(db: &Db, trakt: &Trakt, plan: &StoredPlan, account: &str, b: &Body, items: &[Atom], run: &mut Run, show: Option<(u64, Step)>) -> Result<()> {
     if aborted(db)? {
         run.stop = Some(Stop::Aborted);

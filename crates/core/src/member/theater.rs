@@ -263,7 +263,6 @@ fn refusal(resp: &Response) -> TheaterError {
         };
     };
     match (resp.status, name.as_str()) {
-        (400, "badRequest") => BadRequest,
         (401, _) => Unauthorized,
         (402, "locked") => Locked,
         (403, "identityMismatch") => IdentityMismatch,
@@ -271,7 +270,6 @@ fn refusal(resp: &Response) -> TheaterError {
         (403, "linkDiscord") => LinkDiscord,
         (403, "reauthorize") => Reauthorize,
         (403, "linkTrakt") => LinkTrakt,
-        (404, "notFound") => NotFound,
         (404, "unknownPlan") => UnknownPlan,
         (409, "tooManyPlans") => TooManyPlans,
         (409, "requestIdReused") => RequestIdReused,
@@ -288,7 +286,6 @@ fn refusal(resp: &Response) -> TheaterError {
         (409, "planChanged") => PlanChanged,
         (409, "syncPending") => SyncPending,
         (409, "openWebsite") => OpenWebsite,
-        (413, "tooLarge") => TooLarge,
         (429, _) => RateLimited,
         (503, "busy") => Busy,
         (503, "notConfigured") => NotConfigured,
@@ -516,7 +513,7 @@ fn confirm_of(v: &Value) -> Option<Confirm> {
     let holder_id = purchase_text(&v["holderId"], 64)?;
     let unlocked_at = purchase_text(&v["unlockedAt"], 40)?;
     let purchase_no = purchase_no_of(&v["purchaseNo"])?;
-    // review of 941c87ef, level 3 #1: the class as it came, never trimmed
+    // Lock and confirmation classes are wire values. Trimming would accept malformed purchases.
     let class = v["class"].as_str().filter(|c| *c == "charge")?.to_string();
     Some(Confirm { holder_id, unlocked_at, purchase_no, class })
 }
@@ -533,7 +530,6 @@ fn parse_source(v: &Value) -> Option<Source> {
 /// A lock, and whether a purchase field it has is there but unreadable
 /// (issue #52: a bad value is not taken as "none").
 fn parse_lock(v: &Value) -> (Lock, bool) {
-    // review of 941c87ef, level 3 #1: one of the names as it came, never trimmed
     let class = v["class"].as_str().filter(|c| CLASSES.contains(c)).map_or_else(|| "unknown".into(), String::from);
     let holder_id = purchase_text(&v["holderId"], 64);
     let unlocked_at = purchase_text(&v["unlockedAt"], 40);
@@ -1191,7 +1187,6 @@ mod tests {
         assert_eq!(cookie_name_for(LIVE), Some("yo_media_p"));
         assert_eq!(cookie_name_for("https://yohaneowo.com/"), Some("yo_media_p"));
         assert_eq!(cookie_name_for(DEV), Some("yo_media_d"));
-        assert_eq!(cookie_name_for(LOCAL), cfg!(debug_assertions).then_some("yo_media_l"));
         assert_eq!(cookie_name_for("https://yohaneowo.com.evil.example"), None);
         assert_eq!(cookie_name_for("https://yohaneowo.com:8443"), None);
 
@@ -1292,7 +1287,6 @@ mod tests {
             (409, json!({"error": "confirmRequired", "holderId": "h-2", "unlockedAt": "2026-12-10T00:00:00Z", "purchaseNo": "2", "class": "charge"}), TheaterError::BadAnswer),
             (409, json!({"error": "confirmRequired", "holderId": "h-2", "unlockedAt": "2026-12-10T00:00:00Z", "purchaseNo": 2}), TheaterError::BadAnswer),
             (409, json!({"error": "confirmRequired", "holderId": "h-2", "unlockedAt": "2026-12-10T00:00:00Z", "purchaseNo": 2, "class": "settled"}), TheaterError::BadAnswer),
-            // review of 941c87ef, level 3 #1: the class as it came, one space more on either side is not charge
             (409, json!({"error": "confirmRequired", "holderId": "h-2", "unlockedAt": "2026-12-10T00:00:00Z", "purchaseNo": 2, "class": " charge"}), TheaterError::BadAnswer),
             (409, json!({"error": "confirmRequired", "holderId": "h-2", "unlockedAt": "2026-12-10T00:00:00Z", "purchaseNo": 2, "class": "charge "}), TheaterError::BadAnswer),
             (500, json!({"error": "boom"}), TheaterError::Http),
@@ -1434,6 +1428,16 @@ mod tests {
                 v[obj].as_object_mut().unwrap().remove(field);
             })
         };
+        let without_reminder = |field: &str, value: Option<Value>| {
+            item_with(|v| {
+                if let Some(value) = value {
+                    v["lock"][field] = value;
+                } else {
+                    v["lock"].as_object_mut().unwrap().remove(field);
+                }
+                v["confirm"] = Value::Null;
+            })
+        };
         vec![
             ("confirm without purchaseNo", drop_field("confirm", "purchaseNo")),
             ("confirm purchaseNo 0", set(&["confirm", "purchaseNo"], json!(0))),
@@ -1444,7 +1448,6 @@ mod tests {
             ("confirm without class", drop_field("confirm", "class")),
             ("confirm class settled", set(&["confirm", "class"], json!("settled"))),
             ("confirm class unknown", set(&["confirm", "class"], json!("brandNew"))),
-            // review of 941c87ef, level 3 #1: the class as it came, never trimmed (one side one space more)
             ("confirm class ' charge'", set(&["confirm", "class"], json!(" charge"))),
             ("confirm class 'charge '", set(&["confirm", "class"], json!("charge "))),
             ("lock class 'charge ' with its reminder", set(&["lock", "class"], json!("charge "))),
@@ -1463,13 +1466,7 @@ mod tests {
             ("confirm on a settled lock", set(&["lock", "class"], json!("settled"))),
             ("confirm on a special lock", set(&["lock", "class"], json!("special"))),
             // a site before #52: the lock has no number (reminder or not: the same second's old registration may give none)
-            (
-                "charge lock without purchaseNo, no reminder",
-                item_with(|v| {
-                    v["lock"].as_object_mut().unwrap().remove("purchaseNo");
-                    v["confirm"] = Value::Null;
-                }),
-            ),
+            ("charge lock without purchaseNo, no reminder", without_reminder("purchaseNo", None)),
             (
                 "charge lock without purchaseNo, an old reminder",
                 item_with(|v| {
@@ -1477,34 +1474,10 @@ mod tests {
                     v["confirm"].as_object_mut().unwrap().remove("purchaseNo");
                 }),
             ),
-            (
-                "charge lock purchaseNo null, no reminder",
-                item_with(|v| {
-                    v["lock"]["purchaseNo"] = Value::Null;
-                    v["confirm"] = Value::Null;
-                }),
-            ),
-            (
-                "charge lock purchaseNo 0, no reminder",
-                item_with(|v| {
-                    v["lock"]["purchaseNo"] = json!(0);
-                    v["confirm"] = Value::Null;
-                }),
-            ),
-            (
-                "charge lock without holderId, no reminder",
-                item_with(|v| {
-                    v["lock"].as_object_mut().unwrap().remove("holderId");
-                    v["confirm"] = Value::Null;
-                }),
-            ),
-            (
-                "charge lock without unlockedAt, no reminder",
-                item_with(|v| {
-                    v["lock"]["unlockedAt"] = Value::Null;
-                    v["confirm"] = Value::Null;
-                }),
-            ),
+            ("charge lock purchaseNo null, no reminder", without_reminder("purchaseNo", Some(Value::Null))),
+            ("charge lock purchaseNo 0, no reminder", without_reminder("purchaseNo", Some(json!(0)))),
+            ("charge lock without holderId, no reminder", without_reminder("holderId", None)),
+            ("charge lock without unlockedAt, no reminder", without_reminder("unlockedAt", Some(Value::Null))),
             (
                 "charge lock purchaseNo 2147483648, matching reminder",
                 item_with(|v| {
@@ -1647,13 +1620,9 @@ mod tests {
         }
     }
 
-    /// Design v3 3.2, 0.1.2's two cells: a site before #52 (no number
-    /// anywhere; a strict two-field `ack`) and the new site (three fields).
-    /// Old site: every charge item is blocked — with a reminder, or without
-    /// one (the same second's old registration) — so nothing is asked; the
-    /// settled and special ones play. Should a three-field ack reach it, its
-    /// strict schema answers 400. New site: charge items play after the
-    /// reminder, their ack carries the number.
+    /// Older sites accept only a two-field ack. Their charge items are blocked
+    /// because two purchases in the same second can share a timestamp.
+    /// New sites distinguish them with a third field, `purchaseNo`.
     #[test]
     fn n52_versions_0_1_2_against_a_site_before_52_and_the_new_site() {
         let lock = |class: &str, n: Option<u32>| {

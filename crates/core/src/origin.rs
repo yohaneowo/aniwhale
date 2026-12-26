@@ -1,9 +1,8 @@
 //! The show-rating origin (ADR §3 `anime_show_rating_origin`): the show
 //! rating Trakt had right before the app first overwrote it, put back when
 //! the last season rating is removed in the app. This module is the only
-//! place that creates, confirms, withdraws or forgets it (review rounds 4–6).
-//! The invariants it keeps are in docs/fix-round3.md §12.1; the model
-//! checker `tests/origin_model.rs` checks them after every step.
+//! place that creates, confirms, withdraws or forgets it.
+//! `tests/origin_model.rs` checks the invariants after each transition.
 //!
 //! Per Trakt account and show the origin is one row of `show_origins`. A
 //! waiting origin belongs to exactly one request: `pending` says what it
@@ -276,27 +275,17 @@ pub fn on_answer(db: &Db, account: &str, show_id: u64, request_id: &str, a: Opti
 
 /// In the transaction that ends the `rating:show` hold of `request_id`
 /// because a read-back taken after the request shows it
-/// (`store::resolve_holds`): the request was applied.
+/// (`store::resolve_holds`). The request was applied regardless of
+/// which season ratings the read-back shows.
 pub fn on_read_back(db: &Db, account: &str, show_id: u64, request_id: &str) -> Result<()> {
-    let to = match waits_on(db, account, show_id, request_id)? {
-        None => return Ok(()),
-        Some(Pending::Overwrite) => To::Confirmed,
-        // whatever season ratings the read-back shows (4H2)
-        Some(Pending::Restore) => To::Forgotten,
-    };
-    move_to(db, account, show_id, request_id, to)
+    on_answer(db, account, show_id, request_id, Some(Answer::Applied))
 }
 
 /// In the transaction that ends the `rating:show` hold of `request_id`
 /// because the owner checked Trakt and found it is not there
 /// (`store::release_hold`): the request was not applied.
 pub fn on_release(db: &Db, account: &str, show_id: u64, request_id: &str) -> Result<()> {
-    let to = match waits_on(db, account, show_id, request_id)? {
-        None => return Ok(()),
-        Some(Pending::Overwrite) => To::Forgotten,
-        Some(Pending::Restore) => To::Confirmed,
-    };
-    move_to(db, account, show_id, request_id, to)
+    on_answer(db, account, show_id, request_id, Some(Answer::NotApplied))
 }
 
 /// A waiting origin whose request is neither held nor still out cannot be

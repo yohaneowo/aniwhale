@@ -27,22 +27,24 @@ use tauri::{AppHandle, State};
 
 type R<T> = Result<T, String>;
 
-fn err(e: anyhow::Error) -> String {
+pub(crate) fn err(e: anyhow::Error) -> String {
     format!("{e:#}")
 }
 
 macro_rules! db {
     ($s:expr) => {
-        $s.db().map_err(err)?
+        $s.db().map_err($crate::commands::err)?
     };
 }
 
 /// Refuse while a write session runs (owner decision 2026-11-27).
 macro_rules! idle {
     ($db:expr) => {
-        gate::ensure_idle(&$db).map_err(err)?
+        ::anime_core::gate::ensure_idle(&$db).map_err($crate::commands::err)?
     };
 }
+
+pub(crate) use {db, idle};
 
 // ------------------------------------------------------------ app & settings
 
@@ -661,18 +663,12 @@ pub fn confirm_plan_live(state: State<AppState>, plan_id: i64, hash: String) -> 
     let db = db!(state);
     idle!(db);
     let trakt = state.trakt(&db).map_err(err)?;
-    // phase 3c fix 2 (H3): whose the notifications of this write will be is
-    // fixed now, before the write starts — the member confirmed, the Trakt
-    // account, the token set — as one snapshot under the credentials lock;
-    // whatever changes while Trakt is written does not move them
+    // Fix the member and Trakt account under the credentials lock before the write.
     let snapshot = crate::member_cmds::write_snapshot(&state, &db).unwrap_or(None);
     let r = gate::confirm_live(&db, &trakt, plan_id, &hash).map_err(err);
     // plays that ended while it ran waited in the journal (H06)
     plays::apply_pending(&state);
-    // phase 3c: a member tells the server what Trakt took (display and
-    // statistics only; queued and retried, never part of the write). Fix 1
-    // (H3): queued here and now, not by a later thread, and only when the
-    // gate ran (an error before it sent nothing)
+    // Queue confirmed episodes synchronously. A gate error means nothing was sent.
     if r.is_ok() {
         crate::member_cmds::after_live_write(&state, &db, plan_id, snapshot);
     }

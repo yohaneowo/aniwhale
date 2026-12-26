@@ -74,3 +74,6 @@ network earlier, inside the cap.
 
 Regression tests are in `src/piece_tracker.rs` and `src/torrent_state/streaming.rs`.
 The public streaming API and session upload limits are unchanged.
+
+The upload queue uses bounded atomic increments. Rejected requests never
+publish a count above either limit to concurrent observers.

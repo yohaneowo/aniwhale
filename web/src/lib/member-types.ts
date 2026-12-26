@@ -122,8 +122,6 @@ export type PickCard = {
   owo_reward: number;
 };
 
-export type PickProgress = { stage: string | null; at: string | null };
-
 export type CalendarItem = {
   airs_at: string;
   is_anime: boolean;

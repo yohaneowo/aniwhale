@@ -39,10 +39,8 @@ impl Shelf {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Work {
     pub id: i64,
-    /// phase 3a fix 1 (M4): the identity that is never reused — `bgm:<id>`
-    /// for a work from Bangumi, `local:<random>` for one without — given
-    /// when the row is made (`crate::db::WORK_UID_SQL`); `watch_time` keeps
-    /// this, not the row id
+    /// Stable identity for watch history, assigned on insertion by [`crate::db::WORK_UID_SQL`].
+    /// Re-adding a Bangumi subject restores its history. Local works get fresh IDs.
     #[serde(default)]
     pub uid: String,
     pub bgm_id: Option<i64>,
@@ -113,8 +111,7 @@ pub fn works(db: &Db) -> Result<Vec<Work>> {
     Ok(rows)
 }
 
-/// Remove a work. Its mapping version is remembered, so a work that later
-/// gets the same id never gets a version a page of this one showed (3H6).
+/// Preserve the mapping version high-water mark when deleting a work.
 pub fn delete_work(db: &Db, id: i64) -> Result<()> {
     db.immediate(|| {
         if let Some(v) = mapping_version(db, id)? {
@@ -166,14 +163,8 @@ pub fn events(db: &Db, work_id: i64) -> Result<Vec<LocalEvent>> {
 /// Episode numbers whose local state reached Watched.
 pub fn watched_episodes(db: &Db, work_id: i64) -> Result<BTreeSet<u32>> {
     use crate::model::{next_state, EpisodeState};
-    let mut state = std::collections::BTreeMap::new();
-    for e in events(db, work_id)? {
-        if matches!(e.event, EpisodeEvent::Progress(_) | EpisodeEvent::MarkWatched) {
-            let s = state.get(&e.ep).copied().unwrap_or(EpisodeState::None);
-            state.insert(e.ep, next_state(s, e.event));
-        }
-    }
-    Ok(state.into_iter().filter(|(_, s)| matches!(s, EpisodeState::Watched | EpisodeState::Rated)).map(|(e, _)| e).collect())
+    // A single qualifying event is enough, and later rewatches cannot undo it.
+    Ok(events(db, work_id)?.into_iter().filter(|e| next_state(EpisodeState::None, e.event) == EpisodeState::Watched).map(|e| e.ep).collect())
 }
 
 /// The latest in-app rating of the work (None = never rated or removed).
@@ -223,10 +214,8 @@ pub struct MappingRow {
     pub reasons: Vec<String>,
     pub candidates: serde_json::Value,
     pub updated_at: String,
-    /// Bumped on every changed decision (auto match, manual pick, confirm,
-    /// skip). Season facts read from Trakt are only stored while it is
-    /// unchanged, and a plan is only sent for the version it was computed for
-    /// (review H3).
+    /// Each changed mapping decision invalidates season reads and plans
+    /// computed for the previous version.
     #[serde(default)]
     pub version: i64,
     /// "airing" | "finished" | "unknown" (from the last season refresh)
@@ -252,10 +241,8 @@ fn mapping_seq(db: &Db) -> Result<i64> {
     Ok(db.setting(S_MAPPING_SEQ)?.and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
-/// Mapping versions are never handed out twice, across all works: SQLite
-/// gives a new work the id of a deleted one, and a page still showing the
-/// deleted work's mapping must not be able to confirm the new work's
-/// mapping with its version (review 3H6).
+/// SQLite may reuse deleted work IDs. Never reuse mapping versions,
+/// so an old page cannot confirm a replacement work's mapping.
 fn next_mapping_version(db: &Db, cur: i64) -> Result<i64> {
     let max: i64 = db.conn.query_row("SELECT COALESCE(MAX(version), 0) FROM mappings", [], |r| r.get(0))?;
     let v = cur.max(max).max(mapping_seq(db)?) + 1;
@@ -436,11 +423,8 @@ pub const S_ACCOUNT_NAME: &str = "trakt_account_name";
 /// Write the show rating to Trakt (owner decision 2026-11-27: optional, off).
 pub const S_SHOW_RATING: &str = "trakt_write_show_rating";
 
-/// Phase 3b fix 1 (H1): grows by one on every login and logout
-/// ([`set_account`]). A long read of the account's data (the statistics)
-/// remembers the generation it started in and stops as soon as it changes:
-/// what it read was then asked with another login's token, or for an
-/// account that is no longer the one logged in.
+/// [`set_account`] advances this on every logout and login, even to the
+/// same account, so outstanding reads cannot commit across logins.
 pub const S_LOGIN_GENERATION: &str = "trakt_login_generation";
 
 pub fn account_id(db: &Db) -> Result<Option<String>> {
@@ -471,7 +455,6 @@ pub fn set_account(db: &Db, who: Option<(&str, &str)>) -> Result<usize> {
                 db.delete_setting(S_ACCOUNT_NAME)?;
             }
         }
-        // 3b fix 1 (H1): every login and logout is a new generation
         db.set_setting(S_LOGIN_GENERATION, &(login_generation(db)? + 1).to_string())?;
         Ok(db.conn.execute(
             "UPDATE write_plans SET status = 'superseded', decided_at = ?1, result_json = ?2
@@ -495,9 +478,7 @@ pub fn show_rating_owed(db: &Db, account: &str, show_id: u64) -> Result<bool> {
     Ok(db.conn.query_row("SELECT 1 FROM show_rating_owed WHERE account_id = ?1 AND show_id = ?2", params![account, show_id as i64], |_| Ok(())).optional()?.is_some())
 }
 
-/// The debt's marks: one row per read-back that confirmed a season rating
-/// the app wrote (migration 6; before it one row, its mark replaced, 6
-/// new High 3), so a read can tell which of them it speaks for (5H4).
+/// Each confirmed season-rating change adds a separate debt mark.
 fn show_rating_owed_marks(db: &Db, account: &str, show_id: u64) -> Result<Vec<String>> {
     let mut st = db.conn.prepare("SELECT mark FROM show_rating_owed WHERE account_id = ?1 AND show_id = ?2 ORDER BY rowid")?;
     let rows = st.query_map(params![account, show_id as i64], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
@@ -512,12 +493,8 @@ fn owe_show_rating(db: &Db, account: &str, show_id: u64) -> Result<String> {
     Ok(mark)
 }
 
-/// The show rating on Trakt already is what R5 wants, as `before`'s read
-/// shows it: the debt ends as far as that read can speak for it — the rows
-/// that were there before the read, and the ones the read itself made. A
-/// row another read-back added meanwhile (its read may be newer and show
-/// what this one did not) stays, so the work it owes is never lost (5H4, 6
-/// new High 3). Returns whether every row is gone.
+/// When the show rating matches the mean, clear the captured debt and any
+/// marks this read itself created. Return true if no other debt remains.
 pub fn end_show_rating_debt(db: &Db, account: &str, show_id: u64, before: &BeforeRead) -> Result<bool> {
     let made = before.made.borrow();
     for mark in before.owed_marks.iter().chain(made.iter()) {
@@ -526,10 +503,9 @@ pub fn end_show_rating_debt(db: &Db, account: &str, show_id: u64, before: &Befor
     Ok(!show_rating_owed(db, account, show_id)?)
 }
 
-/// What one read-back can speak for (5H4): the account's holds on a Trakt
-/// entry and the show rating's debt, as they were right before the read.
-/// Take it with [`before_read`] right before reading Trakt, and hand the
-/// same one to everything that uses that read.
+/// Capture holds and debt marks with [`before_read`] immediately before
+/// reading Trakt. Reuse this snapshot for every operation on that response
+/// so it cannot settle requests or debt added while the read was in flight.
 #[derive(Debug, Default)]
 pub struct BeforeRead {
     pub holds: Vec<Hold>,
@@ -546,13 +522,9 @@ pub fn before_read(db: &Db, account: &str, kind: Kind, trakt_id: u64) -> Result<
     })
 }
 
-// ------------------------------------------------------------ reconcile holds (owner decision 2, 2026-11-27)
-
-/// A Trakt item the app sent and has not yet seen in a read-back: `sent`
-/// (Trakt answered 2xx) or `unknown` (no clear answer). It is not written
-/// again until a read-back shows it or the owner releases it. A hold is one
-/// request's (`request_id`); its `id` is never reused nor pointed at another
-/// request (migration 5), so the id a page shows names that request (5H3).
+/// A sent item awaiting confirmation (`sent` for 2xx, `unknown` for an
+/// unclear answer). Block retries until read-back or owner release.
+/// A hold ID always identifies the same request, even on a stale page.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Hold {
     pub id: i64,
@@ -633,16 +605,10 @@ pub fn release_hold(db: &Db, id: i64) -> Result<bool> {
     })
 }
 
-/// A read-back (`t`, for mapping `m`) that shows a held item ends its hold.
-/// `before` is what that read can speak for ([`before_read`], taken right
-/// before the read): only the holds that existed then, and only while each
-/// still waits on the same request, can be ended by `t` — a read-back says
-/// nothing about a request sent after it (5H4). A season rating confirmed
-/// this way is a change the app made: the show rating now owes the mean
-/// (R5). A show rating confirmed this way settles the origin that waits on
-/// its request, in the same transaction as the hold
-/// ([`crate::origin::on_read_back`]). Holds under no account are only
-/// released by the owner.
+/// Resolve confirmed holds only while they still name the captured request.
+/// Accountless holds require owner release. Confirming a season rating adds
+/// debt for the show mean. Confirming a show rating settles its origin in
+/// the same transaction as removing the hold ([`crate::origin::on_read_back`]).
 pub fn resolve_holds(db: &Db, account: &str, m: &Mapping, t: &TraktState, before: &BeforeRead) -> Result<usize> {
     let mut n = 0;
     for h in &before.holds {
@@ -1109,8 +1075,6 @@ pub fn folder_views(db: &Db) -> Result<Vec<FolderView>> {
     Ok(out)
 }
 
-// ------------------------------------------------------------ play sessions (review 2H10, 2H11)
-
 /// What mpv reports back is bound to what was started: a session row that
 /// goes away with the file, its folder or its work (foreign keys), plus the
 /// path and a fingerprint of the file taken at the start.
@@ -1121,7 +1085,7 @@ pub struct PlayStart {
     pub work_id: Option<i64>,
 }
 
-fn fingerprint(path: &str) -> Option<(i64, String)> {
+pub(crate) fn fingerprint(path: &str) -> Option<(i64, String)> {
     let md = std::fs::metadata(path).ok()?;
     let mtime = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos().to_string();
     Some((md.len() as i64, mtime))
@@ -1158,17 +1122,13 @@ pub fn save_play_progress(db: &Db, token: &str, position: f64, duration: Option<
     Ok(n == 1)
 }
 
-/// What mpv last reported for a play (phase 2A fix 2: kept in the play
-/// journal while it plays, [`crate::journal`], and given to SQLite once at
-/// the end).
+/// Last mpv sample, kept in [`crate::journal`] until the play ends and SQLite records it once.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Sample {
     pub position: Option<f64>,
     pub duration: Option<f64>,
     pub percent: Option<f64>,
-    /// phase 3a: seconds of the video actually played in this play (paused
-    /// time and seeks not counted, `crate::player::Progress::watched_sec`);
-    /// older journal entries have none (0)
+    /// Seconds played, excluding pauses and seeks. Older journal entries default to zero.
     #[serde(default)]
     pub watched_sec: f64,
 }
@@ -1177,7 +1137,7 @@ pub struct Sample {
 /// and the episode event in one transaction (once per session).
 pub fn end_play_with(db: &Db, token: &str, s: &Sample) -> Result<PlayEnd> {
     db.immediate(|| {
-        // phase 3a: the seconds watched, while the session row still says what played
+        // Record watched time while the session still identifies the file.
         crate::watch::record_file_play(db, token, s)?;
         let outcome = finish_file(db, token, s)?;
         db.conn.execute("DELETE FROM play_sessions WHERE token = ?1", [token])?;
@@ -1190,15 +1150,14 @@ pub fn end_play_with(db: &Db, token: &str, s: &Sample) -> Result<PlayEnd> {
 pub enum PlayEnd {
     /// a progress event for this work's episode
     Recorded { work_id: i64, episode: u32, watched: bool },
-    /// nothing to record: no work, no episode number (2H10), too little progress
+    /// No work, episode number or sufficient progress. A resume point may still be saved.
     NotRecorded { reason: String },
-    /// not the work / file that was started any more (2H11)
+    /// The original work or file changed during playback.
     Discarded { reason: String },
 }
 
-/// mpv closed. Only a file with an episode number counts as that episode
-/// (2H10), and only if the work, the folder binding and the file are the
-/// ones the session started with (2H11). One transaction.
+/// Record an episode only if its number is known and the original work,
+/// folder binding and file still match the session.
 pub fn end_play(db: &Db, token: &str, percent: Option<f64>) -> Result<PlayEnd> {
     end_play_with(db, token, &Sample { percent, ..Default::default() })
 }
@@ -1230,9 +1189,8 @@ fn finish_file(db: &Db, token: &str, s: &Sample) -> Result<PlayEnd> {
     let Some(pct) = s.percent.filter(|p| *p >= crate::model::MIN_PROGRESS as f64) else {
         return Ok(PlayEnd::NotRecorded { reason: "進度不明或太少".into() });
     };
-    add_event(db, work_id, ep, EpisodeEvent::Progress(pct as f32), None)?;
-    update_shelf_after_progress(db, work_id)?;
-    Ok(PlayEnd::Recorded { work_id, episode: ep, watched: pct >= crate::model::WATCHED_THRESHOLD as f64 })
+    let watched = crate::sync::record_progress(db, work_id, ep, pct)?;
+    Ok(PlayEnd::Recorded { work_id, episode: ep, watched })
 }
 
 #[cfg(test)]
@@ -1282,6 +1240,17 @@ mod tests {
         assert_eq!(watched_episodes(&db, id).unwrap(), BTreeSet::from([1, 2]));
     }
 
+    #[test]
+    fn watched_episodes_survive_rewatches_but_ratings_alone_do_not_count() -> Result<()> {
+        let (db, id) = db_with_work();
+        add_event(&db, id, 1, EpisodeEvent::MarkWatched, None)?;
+        add_event(&db, id, 1, EpisodeEvent::Progress(10.0), None)?;
+        add_event(&db, id, 2, EpisodeEvent::Rate(9), None)?;
+        add_event(&db, id, 2, EpisodeEvent::Unrate, None)?;
+        assert_eq!(watched_episodes(&db, id)?, BTreeSet::from([1]));
+        Ok(())
+    }
+
     fn map_show(db: &Db, id: i64, trakt_id: u64) -> i64 {
         save_mapping(
             db,
@@ -1309,13 +1278,23 @@ mod tests {
         mapping_version(db, id).unwrap().unwrap()
     }
 
+    fn watchlist_plan() -> (Target, Plan) {
+        let target = Target { kind: Kind::Show, trakt_id: 9, title: "x".into() };
+        let plan = Plan { ops: vec![WriteOp::AddWatchlist { season: 1 }], ..Default::default() };
+        (target, plan)
+    }
+
+    fn pending_watchlist() -> (Db, i64, i64, Target, Plan, i64) {
+        let (db, id) = db_with_work();
+        let (target, plan) = watchlist_plan();
+        let version = map_show(&db, id, target.trakt_id);
+        let pending = insert_plan(&db, id, &target, &plan, version, "uuid-me").unwrap();
+        (db, id, version, target, plan, pending)
+    }
+
     #[test]
     fn new_plan_supersedes_pending_one() {
-        let (db, id) = db_with_work();
-        let v = map_show(&db, id, 9);
-        let t = Target { kind: Kind::Show, trakt_id: 9, title: "x".into() };
-        let p = Plan { ops: vec![WriteOp::AddWatchlist { season: 1 }], ..Default::default() };
-        let a = insert_plan(&db, id, &t, &p, v, "uuid-me").unwrap();
+        let (db, id, v, t, p, a) = pending_watchlist();
         let b = insert_plan(&db, id, &t, &p, v, "uuid-me").unwrap();
         assert_eq!(get_plan(&db, a).unwrap().status, "superseded");
         assert_eq!(get_plan(&db, b).unwrap().status, "pending");
@@ -1361,11 +1340,7 @@ mod tests {
 
     #[test]
     fn logging_in_as_someone_else_voids_pending_diffs() {
-        let (db, id) = db_with_work();
-        let v = map_show(&db, id, 9);
-        let t = Target { kind: Kind::Show, trakt_id: 9, title: "x".into() };
-        let p = Plan { ops: vec![WriteOp::AddWatchlist { season: 1 }], ..Default::default() };
-        let a = insert_plan(&db, id, &t, &p, v, "uuid-me").unwrap();
+        let (db, id, v, t, p, a) = pending_watchlist();
         assert_eq!(set_account(&db, Some(("uuid-me", "me renamed"))).unwrap(), 0, "same account: the diff stays");
         assert_eq!(get_plan(&db, a).unwrap().status, "pending");
         assert_eq!(set_account(&db, Some(("uuid-b", "b"))).unwrap(), 1);
@@ -1379,11 +1354,7 @@ mod tests {
 
     #[test]
     fn mapping_versions_guard_season_facts_and_plans() {
-        let (db, id) = db_with_work();
-        let v = map_show(&db, id, 9);
-        let t = Target { kind: Kind::Show, trakt_id: 9, title: "x".into() };
-        let p = Plan { ops: vec![WriteOp::AddWatchlist { season: 1 }], ..Default::default() };
-        let plan = insert_plan(&db, id, &t, &p, v, "uuid-me").unwrap();
+        let (db, id, v, t, p, plan) = pending_watchlist();
         // the owner picks another show: version moves on, the pending plan is void
         let v2 = map_show(&db, id, 10);
         assert_eq!(v2, v + 1);
@@ -1400,11 +1371,7 @@ mod tests {
 
     #[test]
     fn pending_plans_are_found_behind_many_newer_ones() {
-        let (db, id) = db_with_work();
-        let v = map_show(&db, id, 9);
-        let t = Target { kind: Kind::Show, trakt_id: 9, title: "x".into() };
-        let p = Plan { ops: vec![WriteOp::AddWatchlist { season: 1 }], ..Default::default() };
-        let first = insert_plan(&db, id, &t, &p, v, "uuid-me").unwrap();
+        let (db, _, _, t, p, first) = pending_watchlist();
         let other = upsert_work(&db, &NewWork { bgm_id: Some(101), name: "b".into(), ..Default::default() }).unwrap();
         let vo = map_show(&db, other, 11);
         for _ in 0..30 {
@@ -1420,8 +1387,7 @@ mod tests {
     #[test]
     fn the_pending_list_has_no_cut_off() {
         let (db, _) = db_with_work();
-        let t = Target { kind: Kind::Show, trakt_id: 9, title: "x".into() };
-        let p = Plan { ops: vec![WriteOp::AddWatchlist { season: 1 }], ..Default::default() };
+        let (t, p) = watchlist_plan();
         let mut ids = vec![];
         for i in 0..201 {
             let w = upsert_work(&db, &NewWork { bgm_id: Some(1000 + i), name: format!("w{i}"), ..Default::default() }).unwrap();
@@ -1438,8 +1404,7 @@ mod tests {
         let (db, first) = db_with_work();
         let second = upsert_work(&db, &NewWork { name: "second".into(), ..Default::default() })?;
         let version = map_show(&db, first, 9);
-        let target = Target { kind: Kind::Show, trakt_id: 9, title: "x".into() };
-        let plan = Plan { ops: vec![WriteOp::AddWatchlist { season: 1 }], ..Default::default() };
+        let (target, plan) = watchlist_plan();
         insert_plan(&db, first, &target, &plan, version, "uuid-me")?;
         add_event(&db, first, 1, EpisodeEvent::MarkWatched, None)?;
         let a = add_folder(&db, "a", Some(first))?;

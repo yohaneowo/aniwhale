@@ -25,6 +25,7 @@
 //!   cached files belong to their torrent and file, not to a link, and are
 //!   never removed while anything plays from them (H07).
 
+use crate::commands::{db, err, idle};
 use crate::embed::ViewRect;
 use crate::plays::{self, Active, Cause, Key, Starting, Taken};
 use crate::state::{AppState, NowPlaying, NowSnapshot, S_MPV};
@@ -48,23 +49,6 @@ use std::time::Duration;
 use tauri::State;
 
 type R<T> = Result<T, String>;
-
-fn err(e: anyhow::Error) -> String {
-    format!("{e:#}")
-}
-
-macro_rules! db {
-    ($s:expr) => {
-        $s.db().map_err(err)?
-    };
-}
-
-/// Refused while a write session runs (settings that only write the database).
-macro_rules! idle {
-    ($db:expr) => {
-        gate::ensure_idle(&$db).map_err(err)?
-    };
-}
 
 /// The media admission, held to the end of the command (H08): refused while
 /// a write session runs, and no session starts until it is dropped.
@@ -324,7 +308,6 @@ pub fn apply_style(st: &AppState, db: &Db, style: Style) -> anyhow::Result<Style
 pub fn set_style_value_of(st: &AppState, key: &str, value: &str) -> anyhow::Result<Style> {
     let db = st.db()?;
     let _adm = gate::admit_media(&db, ADMISSION_WAIT)?;
-    gate::ensure_idle(&db)?;
     let mut s = style_of(&db)?;
     let v: f64 = value.trim().parse().with_context(|| format!("不是數字：{value}"))?;
     match key {
@@ -544,7 +527,7 @@ pub fn play_release(st: &AppState, db: &Db, work_id: i64, episode: u32, release:
         bail!("這個連結不是 magnet，也不在你加的來源的網站上：不播放");
     }
     // fix 5: one play of a source at a time (pressed again: its window to the front)
-    let mut starting = match item_of_release(db, work_id, episode, release)? {
+    let starting = match item_of_release(db, work_id, episode, release)? {
         Some(id) => match start_play(st, Key::Item(id)) {
             Ok(s) => Some(s),
             Err(r) => return r,
@@ -562,15 +545,6 @@ pub fn play_release(st: &AppState, db: &Db, work_id: i64, episode: u32, release:
         bail!("下載到的種子和列表上的不是同一個，不播放");
     }
     let file = pick_file(&meta.files, Some(episode))?;
-    // a source seen for the first time: taken now, before it is bound (fix 5)
-    if starting.is_none() {
-        if let Some(id) = item_of_release(db, work_id, episode, release)? {
-            match start_play(st, Key::Item(id)) {
-                Ok(s) => starting = Some(s),
-                Err(r) => return r,
-            }
-        }
-    }
     // checked: now the release is this episode's item, with this file
     let item = db.immediate(|| {
         let parsed = serde_json::to_value(anime_core::parse::parse(&release.title)).unwrap_or_default();
@@ -646,22 +620,14 @@ pub(crate) fn finished_file(cache_root: &Path, item: &BtItem) -> Option<PathBuf>
 /// session after everything else was ended (phase 3a fix 1, H1).
 pub const TORRENT_STILL_THERE: &str = "這個種子還在 BT session 裡（另一個播放還在用它，或上一個播放的種子沒有離開），這次不播放";
 
-/// Start a BT play (under the caller's admission). The play session row
-/// (the lease on the item's files) comes before the torrent is added;
-/// adding is a step of the BT controller, refused if BT was switched off
-/// since the permit was given. Anything failing after the torrent was added
-/// stops it again (the seeding guard) and ends the lease.
-///
-/// Phase 3a fix 1 (review H1): whatever else plays is ended *before* this
-/// play's torrent is added, and the torrent is then seen to be out of the
-/// session. The other play may stream from this very torrent (another
-/// episode of a multi-episode torrent, or two unfinished cache items of
-/// it): [`Engine::add`] would hand back that play's torrent — with its file
-/// selection, not this episode's — and that play's end would take the
-/// torrent out of the session under the new play, leaving mpv a dead URL.
-/// So: metadata, episode and file checked (by the callers), the lease
-/// taken, then the other play ended and its torrent gone, and only then
-/// this play's `add`, guard and URL.
+fn play_request(st: &AppState, mpv: PathBuf, file: PathBuf, url: Option<String>, start: Option<f64>, title: &str) -> PlayRequest {
+    PlayRequest { mpv, file, url, start, title: title.to_owned(), extra_args: vec![], contain: true, wid: st.embed.wid(), config_dir: crate::osc::config_dir() }
+}
+
+/// Under admission, take the validated item's lease before switching.
+/// Remove the old torrent before adding this one. Otherwise the engine
+/// could reuse another episode's file selection and invalidate the new
+/// URL when that play ends. The seeding guard stops a failed start.
 fn start_bt(st: &AppState, db: &Db, mpv: PathBuf, permit: Permit<Engine>, item: BtItem, meta: Meta, file: TorrentFile) -> anyhow::Result<PlayStarted> {
     let dir = PathBuf::from(&item.dir);
     anime_core::fs_safe::inside(&st.cache_root, &dir)?;
@@ -689,17 +655,7 @@ fn start_bt(st: &AppState, db: &Db, mpv: PathBuf, permit: Permit<Engine>, item: 
     let start = player::resume_position(item.position_sec, item.duration_sec, item.percent);
     let title = title_of(db, &item);
     // the player ends with the app, a crash included (R3-07)
-    let req = PlayRequest {
-        mpv,
-        file: PathBuf::new(),
-        url: Some(url),
-        start,
-        title: title.clone(),
-        extra_args: vec![],
-        contain: true,
-        wid: st.embed.wid(),
-        config_dir: crate::osc::config_dir(),
-    };
+    let req = play_request(st, mpv, PathBuf::new(), Some(url), start, &title);
     let session = st.spawn_player(&req).map_err(cancel)?;
     // Leave the previous state and error intact until startup succeeds.
     let started = if session.player.contained() {
@@ -737,17 +693,7 @@ fn play_cached(st: &AppState, db: &Db, mpv: PathBuf, item: BtItem, path: PathBuf
     let start = player::resume_position(item.position_sec, item.duration_sec, item.percent);
     let title = title_of(db, &item);
     // the player ends with the app, a crash included: never a player on a cached file without its lease (R3-07)
-    let req = PlayRequest {
-        mpv,
-        file: path.clone(),
-        url: None,
-        start,
-        title: title.clone(),
-        extra_args: vec![],
-        contain: true,
-        wid: st.embed.wid(),
-        config_dir: crate::osc::config_dir(),
-    };
+    let req = play_request(st, mpv, path.clone(), None, start, &title);
     // phase 3a: one video area — whatever else plays ends first
     switch_away(st, Key::Item(item.id)).inspect_err(|_| {
         let _ = media::bt_cancel_play(db, &token);
@@ -794,17 +740,7 @@ pub fn play_local(st: &AppState, db: &Db, file_id: i64) -> anyhow::Result<PlaySt
     };
     let start = player::resume_position(file.position_sec, file.duration_sec, file.percent);
     // phase 3a: inside the app's window, and in the app's job object like every player (it has no window of its own to stay open in)
-    let req = PlayRequest {
-        mpv,
-        file: PathBuf::from(&file.path),
-        url: None,
-        start,
-        title: title.clone(),
-        extra_args: vec![],
-        contain: true,
-        wid: st.embed.wid(),
-        config_dir: crate::osc::config_dir(),
-    };
+    let req = play_request(st, mpv, PathBuf::from(&file.path), None, start, &title);
     // one video area — whatever else plays ends first
     switch_away(st, Key::File(file_id)).inspect_err(|_| {
         let _ = store::end_play(db, &play.token, None);
@@ -835,18 +771,7 @@ pub fn play_local(st: &AppState, db: &Db, file_id: i64) -> anyhow::Result<PlaySt
 pub fn follow_play(st: AppState, a: Arc<Active>, session: Session) {
     // phase 3 OSC: what the control bar asks for comes down the same
     // connection; checked and queued for this play's one worker (fix 1, H1)
-    let bar = crate::osc::Bar::new(&st, a.id);
-    let result = player::follow_messages(
-        &session,
-        Duration::ZERO,
-        |p| {
-            a.sample(&st, p);
-            on_progress(&st, a.id, p);
-        },
-        |m| {
-            bar.on_message(m);
-        },
-    );
+    let (bar, result) = follow_messages(&st, &a, &session);
     // the play is over: the bar closes first (fix 2, review 2 H1: under the
     // queue's lock, so its worker cannot miss it), the play ends, and then
     // the worker is seen to be gone (its request in hand may be the switch
@@ -856,6 +781,22 @@ pub fn follow_play(st: AppState, a: Arc<Active>, session: Session) {
         st.emit("playback-ended", ev);
     }
     bar.end(crate::osc::WORKER_END_WAIT);
+}
+
+fn follow_messages(st: &AppState, a: &Active, session: &Session) -> (crate::osc::Bar, anyhow::Result<Progress>) {
+    let bar = crate::osc::Bar::new(st, a.id);
+    let result = player::follow_messages(
+        session,
+        Duration::ZERO,
+        |p| {
+            a.sample(st, p);
+            on_progress(st, a.id, p);
+        },
+        |m| {
+            bar.on_message(m);
+        },
+    );
+    (bar, result)
 }
 
 fn follow_bt(st: AppState, a: Arc<Active>, session: Session, engine: Arc<Engine>, tid: usize) {
@@ -876,18 +817,7 @@ fn follow_bt(st: AppState, a: Arc<Active>, session: Session, engine: Arc<Engine>
             }
         }
     });
-    let bar = crate::osc::Bar::new(&st, a.id);
-    let result = player::follow_messages(
-        &session,
-        Duration::ZERO,
-        |p| {
-            a.sample(&st, p);
-            on_progress(&st, a.id, p);
-        },
-        |m| {
-            bar.on_message(m);
-        },
-    );
+    let (bar, result) = follow_messages(&st, &a, &session);
     // the bar closes first (fix 2, review 2 H1), its worker is seen gone last
     bar.close();
     // the started file is over: no more seeding, before anything else (H02),
@@ -977,9 +907,6 @@ pub enum DanmakuInput {
     },
 }
 
-/// The danmaku source for a video's key: the website's proxy saved now —
-/// or, for a 放映廳 video (`theater-…`), its current play's own source
-/// (review H2: another member's token never asks for it).
 /// The source and the match request for a video known by its row (review 2
 /// H2): a theater video — only while this member's play of it is current,
 /// with that play's own snapshot, name, size and episode (never what the
@@ -989,7 +916,7 @@ fn query_for(st: &AppState, db: &Db, row: &DanmakuRow, bangumi_episode: Option<(
     if is_theater_key(&row.media_key) {
         let p = crate::theater::danmaku_play_for(st, &row.media_key)?;
         // review 2 L2: the play's title (`<作品> 第 N 集`), not a file name: sent as it is
-        let q = MatchQuery { file_name: p.name, file_hash: p.hash, file_size: p.size, duration: 0, bangumi_episode: bangumi_episode_of(db, p.work_id, p.episode) };
+        let q = MatchQuery { file_name: p.name, file_hash: p.hash, file_size: p.size, duration: 0, bangumi_episode: self::bangumi_episode(db, p.work_id, p.episode) };
         return Ok((p.src, q));
     }
     Ok((Arc::new(st.danmaku(db)?), stored_query(row, bangumi_episode)))
@@ -997,10 +924,6 @@ fn query_for(st: &AppState, db: &Db, row: &DanmakuRow, bangumi_episode: Option<(
 
 fn is_theater_key(media_key: &str) -> bool {
     media_key.starts_with("theater-")
-}
-
-fn bangumi_episode_of(db: &Db, work_id: Option<i64>, episode: Option<u32>) -> Option<(u64, u32)> {
-    bangumi_episode(db, work_id, episode)
 }
 
 pub fn begin_now(st: &AppState, id: u64, title: &str, source: &'static str, pipe: &str, work_id: Option<i64>, episode: Option<u32>) {
@@ -1044,8 +967,7 @@ pub fn end_now(st: &AppState, id: u64) -> Option<u64> {
     }
     **g = None;
     let version = g.version();
-    drop(g);
-    // phase 3a: the video is over, the window comes back from full screen
+    // Keep the reset ordered with begin_now, which reads the window state.
     if st.embed.set_fullscreen(false) {
         st.emit("player-fullscreen", false);
     }
@@ -1143,17 +1065,24 @@ pub fn player_fullscreen(state: State<AppState>, on: bool) -> R<bool> {
 
 /// [`player_fullscreen`].
 pub fn player_fullscreen_of(st: &AppState, on: bool) -> bool {
-    let pipe = st.now.lock().unwrap().as_ref().map(|n| n.pipe.clone());
-    if let Some(pipe) = pipe {
-        let _ = player::ipc_command(&pipe, serde_json::json!(["set_property", "fullscreen", on]), Duration::from_millis(500));
-    }
-    if st.embed.set_fullscreen(on) {
-        if let Some(n) = st.now.lock().unwrap().as_mut() {
+    fullscreen_with(st, on, |pipe| {
+        let _ = player::ipc_command(pipe, serde_json::json!(["set_property", "fullscreen", on]), Duration::from_millis(500));
+    })
+}
+
+fn fullscreen_with(st: &AppState, on: bool, send: impl FnOnce(&str)) -> bool {
+    let current = st.now.lock().unwrap().as_ref().map(|n| (n.id, n.pipe.clone()));
+    if let Some((id, pipe)) = current {
+        send(&pipe);
+        // IPC can outlive this play. Only its own window may follow the reply.
+        st.with_now(id, |n| {
             n.fullscreen = on;
-        }
-        st.emit("player-fullscreen", on);
+            if st.embed.set_fullscreen(on) {
+                st.emit("player-fullscreen", on);
+            }
+        });
     }
-    on
+    st.embed.is_fullscreen()
 }
 
 pub fn next_play_id() -> u64 {
@@ -1397,7 +1326,6 @@ pub fn danmaku_set_offset_of(state: &AppState, id: u64, theater_gen: Option<u64>
 pub fn danmaku_toggle_of(st: &AppState, id: u64) -> anyhow::Result<()> {
     let db = st.db()?;
     let _adm = gate::admit_media(&db, ADMISSION_WAIT)?;
-    gate::ensure_idle(&db)?;
     {
         let mut g = st.now.lock().unwrap();
         let n = g.as_mut().filter(|n| n.id == id).context("這次播放已經結束")?;
@@ -1445,21 +1373,13 @@ pub fn danmaku_set_enabled_of(state: &AppState, id: u64, theater_gen: Option<u64
 #[tauri::command(async)]
 pub fn danmaku_pick(state: State<AppState>, media_key: String, episode_id: String) -> R<Option<DanmakuRow>> {
     let db = db!(state);
-    let _adm = admit!(db);
-    idle!(db);
-    pick_admitted(&state, &db, &media_key, &episode_id)
+    danmaku_pick_of(&state, &db, &media_key, &episode_id)
 }
 
-/// [`danmaku_pick`] as the button presses it (tests): the admission, then the same steps.
-#[cfg(test)]
 pub fn danmaku_pick_of(state: &AppState, db: &Db, media_key: &str, episode_id: &str) -> R<Option<DanmakuRow>> {
     let _adm = admit!(db);
     idle!(db);
-    pick_admitted(state, db, media_key, episode_id)
-}
 
-/// [`danmaku_pick`] once the caller holds the media admission.
-fn pick_admitted(state: &AppState, db: &Db, media_key: &str, episode_id: &str) -> R<Option<DanmakuRow>> {
     // review 2 H2: a theater video's candidate is picked only by the member
     // whose play of it is current — checked before anything is changed
     if is_theater_key(media_key) {
@@ -1488,9 +1408,7 @@ fn stored_query(row: &DanmakuRow, bangumi_episode: Option<(u64, u32)>) -> MatchQ
 fn show_playing(state: &AppState, db: &Db, p: &danmaku::Prepared) -> anyhow::Result<()> {
     let Some(n) = state.now.lock().unwrap().clone().filter(|n| n.media_key.as_deref() == Some(p.media_key.as_str())) else { return Ok(()) };
     let row = media::danmaku(db, &p.media_key)?;
-    if p.ass.is_some() {
-        danmaku::write_ass(p)?;
-    }
+    danmaku::write_ass(p)?;
     state.with_now(n.id, |x| {
         x.danmaku = p.state.as_str().into();
         x.danmaku_note = p.note.clone();
@@ -1533,21 +1451,13 @@ fn show_playing(state: &AppState, db: &Db, p: &danmaku::Prepared) -> anyhow::Res
 #[tauri::command(async)]
 pub fn danmaku_recheck(state: State<AppState>, media_key: String, work_id: Option<i64>, episode: Option<u32>) -> R<Option<DanmakuRow>> {
     let db = db!(state);
-    let _adm = admit!(db);
-    idle!(db);
-    recheck_admitted(&state, &db, &media_key, work_id, episode)
+    danmaku_recheck_of(&state, &db, &media_key, work_id, episode)
 }
 
-/// [`danmaku_recheck`] as the button presses it (tests): the admission, then the same steps.
-#[cfg(test)]
 pub fn danmaku_recheck_of(state: &AppState, db: &Db, media_key: &str, work_id: Option<i64>, episode: Option<u32>) -> R<Option<DanmakuRow>> {
     let _adm = admit!(db);
     idle!(db);
-    recheck_admitted(state, db, media_key, work_id, episode)
-}
 
-/// [`danmaku_recheck`] once the caller holds the media admission and no write session runs.
-fn recheck_admitted(state: &AppState, db: &Db, media_key: &str, work_id: Option<i64>, episode: Option<u32>) -> R<Option<DanmakuRow>> {
     let row = media::danmaku(db, media_key).map_err(err)?.ok_or("這個影片還沒有彈幕資料（先播放一次）")?;
     let playing = state.now.lock().unwrap().as_ref().filter(|n| n.media_key.as_deref() == Some(media_key)).and_then(|n| n.bangumi_episode);
     let last = danmaku::last_sent(db, media_key).map_err(err)?.and_then(|s| Some((s.bangumi_id?, s.episode?)));
@@ -1760,7 +1670,12 @@ mod tests {
                 tx.send(value).unwrap();
             }
         });
-        begin_now(&st, 2, "B", "file", "", None, None);
+        begin_now(&st, 1, "A", "file", "pipe-A", None, None);
+        assert!(!fullscreen_with(&st, true, |pipe| {
+            assert_eq!(pipe, "pipe-A");
+            begin_now(&st, 2, "B", "file", "", None, None);
+        }));
+        assert!(!st.now.lock().unwrap().as_ref().unwrap().fullscreen);
         let mut p = Progress::default();
         p.fullscreen = Some(true);
         on_progress(&st, 1, &p);

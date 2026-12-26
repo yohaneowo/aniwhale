@@ -162,11 +162,9 @@ impl Opener for RqbitOpener {
         let session = self.0.clone();
         Box::pin(async move {
             let h = session.get(TorrentIdOrHash::Id(torrent)).context("這個種子已經不在了")?;
-            let (len, name) = h.with_metadata(|m| {
-                let fi = m.file_infos.get(file);
-                (fi.map(|f| f.len), fi.map(|f| f.relative_filename.to_string_lossy().to_string()))
-            })?;
-            let (Some(len), Some(name)) = (len, name) else { bail!("沒有第 {file} 個檔案") };
+            let (len, name) = h
+                .with_metadata(|m| m.file_infos.get(file).map(|f| (f.len, f.relative_filename.to_string_lossy().into_owned())))?
+                .ok_or_else(|| anyhow::anyhow!("沒有第 {file} 個檔案"))?;
             let stream = h.stream(file).await?;
             Ok(Opened { reader: Box::new(stream), len, name })
         })

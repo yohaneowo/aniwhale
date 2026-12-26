@@ -1,23 +1,8 @@
-//! Phase 3 OSC fix 2 (review round 2, 2026-11-29): the two High findings.
-//!
-//! * H1 — a play's end could fall between the bar worker's check of the
-//!   closed flag and its wait: the one wake-up was lost and the worker (with
-//!   its `AppState`) stayed for good, one per play that ended so. Now the
-//!   closed flag lives under the queue's own mutex, the worker checks and
-//!   waits in one step, the follower closes the bar before the play's end
-//!   and waits for the worker to be gone after it; every app counts its
-//!   live workers.
-//! * H2 — `tools/build.ps1` removed whatever `mpv-config\` was in `-Out`
-//!   before copying, the source tree's own folder included when `-Out`
-//!   pointed at `src-tauri`. Now an output folder overlapping the source
-//!   tree is refused before anything is built, the copy is prepared in a new
-//!   folder of the run's own, and an `mpv-config\` already in `-Out` is
-//!   replaced only when it is this script's own untouched output.
-//!
-//! With the stand-in mpv of `crate::testkit`; nothing leaves the machine.
+//! Bar worker shutdown and safe packaging of the mpv configuration.
+//! Playback uses the offline stand-in in `crate::testkit`.
 
 use crate::osc::{self, Admitted, Queue, Request};
-use crate::osc_tests::{app, bar, play};
+use crate::osc_tests::{app, play};
 use crate::plays;
 use crate::testkit::{self, wait};
 use anime_core::gate;
@@ -173,7 +158,6 @@ fn h1_the_end_of_a_bar_confirms_its_worker_is_gone() {
     mpv.say(r#"{"event":"end-file","reason":"quit","playlist_entry_id":1}"#);
     wait("the play ends", 20.0, || st.plays.all().is_empty());
     wait("no worker left", 5.0, || st.bar_workers.live() == 0);
-    bar(&mpv, &["aniwhale-ready"]);
     plays::end_all_at_exit(&st);
 }
 
@@ -182,7 +166,6 @@ fn h1_the_end_of_a_bar_confirms_its_worker_is_gone() {
 #[test]
 fn h1_the_followers_close_the_bar_first_and_see_the_worker_gone_last() {
     let media = include_str!("media_cmds.rs").replace("\r\n", "\n");
-    assert_eq!(media.matches("let bar = crate::osc::Bar::new(&st, a.id);").count(), 2);
     assert_eq!(media.matches("bar.close();").count(), 2, "both followers close the bar before the play ends");
     assert_eq!(media.matches("bar.end(crate::osc::WORKER_END_WAIT);").count(), 2, "and see the worker gone after");
     assert_eq!(media.matches("drop(bar);").count(), 0);

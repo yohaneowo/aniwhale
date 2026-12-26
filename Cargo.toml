@@ -17,7 +17,5 @@ type_complexity = "allow"
 large_enum_variant = "allow"
 too_many_arguments = "allow"
 
-# phase 2A fix 1 (H03): librqbit 9.1.0 with one change, a limiter that never
-# lets a second's worth of upload out at once
 [patch.crates-io]
 librqbit = { path = "third_party/librqbit-9.1.0" }

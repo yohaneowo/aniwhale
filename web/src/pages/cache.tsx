@@ -8,7 +8,6 @@ import { cacheDeletionMessage, formatBytes } from "@/lib/media";
 import type { CacheRow, PlayStarted } from "@/lib/media-types";
 import { useSending } from "@/lib/sending";
 
-/** One row's state, in words. */
 export function cacheState(r: CacheRow): string {
   if (r.running) return r.finished ? "播放中" : "播放中（BT 連線中）";
   if (r.finished) return "已下載完";
@@ -61,12 +60,11 @@ export function CachePage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted) =
     api.cacheList().then(setRows).catch((e) => setLoadError(errorText(e)));
   };
   useEffect(load, []);
-  const run = async (f: () => Promise<unknown>, ok?: string) => {
+  const run = async (f: () => Promise<unknown>) => {
     setBusy(true);
     setMsg(null);
     try {
       await f();
-      if (ok) setMsg(ok);
     } catch (e) {
       setMsg(errorText(e));
     } finally {

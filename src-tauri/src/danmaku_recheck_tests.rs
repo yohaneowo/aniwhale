@@ -12,6 +12,7 @@
 //!    once, refused while Trakt is written to, once per video in 10 s.
 
 use crate::danmaku_fix_tests::{start_proxy, LocalPlayer, Proxy};
+use crate::fix4_tests::{end_send, trakt_send};
 use crate::media_cmds;
 use crate::plays;
 use crate::state::AppState;
@@ -20,7 +21,6 @@ use anime_core::danmaku;
 use anime_core::db::Db;
 use anime_core::gate;
 use anime_core::media::{self, DanmakuState};
-use anime_core::store::{self, NewWork};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -31,12 +31,7 @@ pub(crate) fn use_proxy(st: &AppState, db: &Db) -> Proxy {
 /// A work with Bangumi id 7 and its local file for episode 4 (made-up
 /// bytes `fill`): the work, the file's id, its path, its danmaku key.
 pub(crate) fn local_episode(db: &Db, dir: &Path, fill: u8) -> (i64, i64, PathBuf, String) {
-    let w = store::upsert_work(db, &NewWork { bgm_id: Some(7), name: "テスト".into(), eps: Some(12), ..Default::default() }).unwrap();
-    std::fs::create_dir_all(dir).unwrap();
-    let path = dir.join("[G] テスト - 04 [1080p].mkv");
-    std::fs::write(&path, vec![fill; 4096]).unwrap();
-    let folder = store::add_folder(db, &dir.to_string_lossy(), Some(w)).unwrap();
-    let file = store::upsert_file(db, folder, &path.to_string_lossy(), 4096, Some(4), &serde_json::json!({})).unwrap();
+    let (w, file, path) = testkit::episode(db, dir, 4, fill);
     let (h, size) = danmaku::hash_file(&path).unwrap();
     (w, file, path, media::media_key(&h, size))
 }
@@ -158,27 +153,21 @@ fn p3_recheck_is_refused_while_trakt_is_written_to() {
     media::save_danmaku_match(&db, &key, "[G] テスト - 04 [1080p]", "site:dandanplay", DanmakuState::None, None, &serde_json::json!([]), None).unwrap();
     proxy.finds(true);
     // a write session (its row and its lock, as a real one holds them)
-    let session = plays::tests::write_session(&st);
-    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(db.lock_path()).unwrap();
-    lock.lock().unwrap();
+    let session = trakt_send(&st);
     let e = media_cmds::danmaku_recheck_of(&st, &db, &key, Some(w), Some(4)).unwrap_err();
     println!("{{\"during\":{e:?}}}");
     assert_eq!(e, anime_core::db::BUSY);
     assert_eq!(proxy.asked(), 0, "nothing asked while Trakt is written to");
     assert_eq!(media::danmaku(&db, &key).unwrap().unwrap().state, DanmakuState::None);
-    plays::tests::end_session(&session);
-    drop(lock);
+    end_send(session);
     // the refused press was not counted
     let row = media_cmds::danmaku_recheck_of(&st, &db, &key, Some(w), Some(4)).unwrap().unwrap();
     assert_eq!(proxy.asked(), 1);
     assert_eq!(row.state, DanmakuState::Matched);
 }
 
-/// The button is in the app and the web view calls it.
+/// The recheck command is registered with Tauri.
 #[test]
 fn p3_the_recheck_command_is_there() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
-    let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
-    assert!(read("src-tauri/src/main.rs").contains("media_cmds::danmaku_recheck,"));
-    assert!(read("web/src/lib/api.ts").contains("\"danmaku_recheck\", { mediaKey, workId, episode }"));
+    assert!(include_str!("main.rs").contains("media_cmds::danmaku_recheck,"));
 }

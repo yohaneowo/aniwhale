@@ -9,10 +9,6 @@ import type { Page } from "@/lib/nav";
 
 export type PlayerLayout = "page" | "mini" | "fullscreen" | "none";
 
-/**
- * Where the video shows for this page and state. Full screen wins (the window is full-screen
- * for the video); otherwise the 正在播放 page shows it big, every other page small.
- */
 export function playerLayout(now: NowPlaying | null, page: Page, fullscreen: boolean): PlayerLayout {
   if (!now) return "none";
   if (fullscreen) return "fullscreen";

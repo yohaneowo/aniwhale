@@ -350,21 +350,9 @@ mod tests {
         assert_eq!(first.episode_number, Some(5));
         assert_eq!(first.group.as_deref(), Some("LoliHouse"));
         assert_eq!(first.resolution, Some(1080));
-        // every this-episode one comes before the rest of the work, which comes before other names
-        let ranks: Vec<u8> = l
-            .candidates
-            .iter()
-            .map(|c| {
-                if c.this_episode {
-                    0
-                } else if c.same_work {
-                    1
-                } else {
-                    2
-                }
-            })
-            .collect();
-        assert!(ranks.windows(2).all(|w| w[0] <= w[1]), "{ranks:?} {titles:#?}");
+        // ANi's 蓮 and the work's 莲 remain distinct after normalization.
+        let tiers: Vec<_> = l.candidates.iter().map(|c| (c.this_episode, c.same_work)).collect();
+        assert_eq!(tiers, [(true, true), (false, true), (false, true), (false, false), (false, false), (false, false)], "{titles:#?}");
         // the season-1 title and the spin-off are not this work
         for c in &l.candidates {
             if c.release.title.contains("外传") || !c.release.title.contains("第二季") && !c.release.title.contains("2nd") {

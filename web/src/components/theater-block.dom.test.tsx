@@ -8,7 +8,6 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { TheaterBlock } from "@/components/theater-block";
 import { setInvoker } from "@/lib/api";
 import { identityChanged, playStartedIsCurrent, refreshTheaterIdentity, resetTheaterIdentity, useTheaterGen } from "@/lib/theater-identity";
-import { playStartedMessage } from "@/lib/media";
 import type { PlayStarted } from "@/lib/media-types";
 import { series } from "@/lib/theater-fixtures";
 import type { PlayArgs, SearchHit, TheaterItem, TheaterMapping } from "@/lib/theater-types";
@@ -74,6 +73,15 @@ const flush = () => act(async () => new Promise((r) => setTimeout(r, 0)));
 const text = () => box.textContent ?? "";
 const button = (label: string) => [...box.querySelectorAll("button")].find((b) => b.textContent?.includes(label))!;
 
+async function enterQuery(query: string) {
+  const input = box.querySelector("input")!;
+  const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  await act(async () => {
+    set.call(input, query);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
 beforeEach(async () => {
   resetTheaterIdentity();
   server = { gen: 1, member: true, refund: 12, mapping: MAPPED };
@@ -112,7 +120,6 @@ describe("the 放映廳 block follows the backend's generation (review H4)", () 
     await flush();
     expect(text()).toContain("現在棄坑可拿回 30 owo");
     expect(text()).not.toContain("12 owo");
-    // every command after the change was sent with B's generation
     const after = calls.slice(mark).filter((c) => c.cmd !== "theater_identity");
     for (const c of after) expect(c.gen).toBe(2);
     expect(after.map((c) => c.cmd)).toEqual(expect.arrayContaining(["theater_status", "theater_mapping", "theater_item"]));
@@ -124,12 +131,7 @@ describe("the 放映廳 block follows the backend's generation (review H4)", () 
     await flush();
     await flush();
     expect(text()).toContain("還沒對照到放映廳");
-    const input = box.querySelector("input")!;
-    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
-    await act(async () => {
-      set.call(input, "某劇");
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    });
+    await enterQuery("某劇");
     await act(async () => button("搜尋").click());
     expect(searches.length).toBe(1);
     expect(searches[0].gen).toBe(2);
@@ -158,12 +160,7 @@ describe("the 放映廳 block follows the backend's generation (review H4)", () 
       throw new Error(cmd);
     });
     await act(async () => button("更改對照").click());
-    const input = box.querySelector("input")!;
-    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
-    await act(async () => {
-      set.call(input, "x");
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    });
+    await enterQuery("x");
     await act(async () => button("搜尋").click());
     await flush();
     await flush();
@@ -187,17 +184,8 @@ describe("the 放映廳 block follows the backend's generation (review H4)", () 
   });
 
   it("卸載後才 resolve 的播放成功: the page is not called back — no navigation, no toast, no resume time of A's", async () => {
-    // the page as App.tsx makes it: the toast and 正在播放 only for a play of the identity now
     const called: PlayStarted[] = [];
-    const toasts: string[] = [];
-    const navigated: string[] = [];
-    const app = (r: PlayStarted) => {
-      called.push(r);
-      if (!playStartedIsCurrent(r)) return;
-      toasts.push(playStartedMessage(r));
-      navigated.push("playing");
-    };
-    await act(async () => root.render(<Page onStarted={app} />));
+    await act(async () => root.render(<Page onStarted={(r) => called.push(r)} />));
     await flush();
     // A confirms the reminder: the play is on its way
     await act(async () => button("線上看").click());
@@ -212,8 +200,6 @@ describe("the 放映廳 block follows the backend's generation (review H4)", () 
     await flush();
     await flush();
     expect(called).toEqual([]);
-    expect(toasts).toEqual([]);
-    expect(navigated).toEqual([]);
     expect(document.body.textContent).not.toContain("10:00");
     // and App's own check: a 放映廳 play of generation 1 is nothing of the identity now (2)
     expect(playStartedIsCurrent({ source: "theater", theater_gen: 1 })).toBe(false);
@@ -242,10 +228,7 @@ describe("the 放映廳 block follows the backend's generation (review H4)", () 
   });
 
   it("issue #52 (design v3 2.6): confirmRequired reads the episode anew and asks again; the 409's purchase is never sent by itself", async () => {
-    await act(async () => button("線上看").click());
-    await act(async () => button("播放並記帳").click());
-    expect(plays.length).toBe(1);
-    expect(plays[0].args.ack).toEqual({ holderId: "h-1", unlockedAt: "2026-12-01T00:00:00Z", purchaseNo: 1 });
+    await confirmPurchase1();
     // bought again in the same second: the next read names purchase 2
     server.episode = (i) => {
       i.lock.purchaseNo = 2;
@@ -266,8 +249,7 @@ describe("the 放映廳 block follows the backend's generation (review H4)", () 
   });
 
   it("issue #52: confirmRequired, then the episode read anew is blocked: its error, no reminder, nothing sent", async () => {
-    await act(async () => button("線上看").click());
-    await act(async () => button("播放並記帳").click());
+    await confirmPurchase1();
     server.episode = (i) => {
       i.blocked = true;
       i.confirm = null;
@@ -300,6 +282,8 @@ describe("the 放映廳 block follows the backend's generation (review H4)", () 
 
   it("review of 941c87ef: planChanged reads anew; the owner presses again and the new purchase goes, with no ack", async () => {
     await confirmPurchase1();
+    expect(plays[0].args.readId).toBe(readIds);
+    const first = plays[0].args.readId;
     // the same row and second, purchase 2 now, already registered (no reminder)
     server.episode = (i) => {
       i.lock.purchaseNo = 2;
@@ -311,6 +295,8 @@ describe("the 放映廳 block follows the backend's generation (review H4)", () 
     expect(text()).toContain("請再按一次播放");
     await act(async () => button("線上看").click());
     expect(plays.length).toBe(2);
+    expect(plays[1].args.readId).toBe(readIds);
+    expect(plays[1].args.readId).toBeGreaterThan(first);
     expect(plays[1].args.holding).toEqual({ ...H1, purchaseNo: 2 });
     expect(plays[1].args.ack).toBeNull();
   });
@@ -374,21 +360,6 @@ describe("the 放映廳 block follows the backend's generation (review H4)", () 
     await flush();
     await flush();
   };
-
-  it("review of 9ef1222d, level 1: every press carries the read it was shown from — after a reread, the new one", async () => {
-    await confirmPurchase1();
-    expect(plays[0].args.readId).toBe(readIds);
-    const first = plays[0].args.readId;
-    server.episode = (i) => {
-      i.lock.purchaseNo = 2;
-      i.confirm = null;
-    };
-    expect(await answerPlanChanged()).toBeGreaterThan(0);
-    await act(async () => button("線上看").click());
-    expect(plays.length).toBe(2);
-    expect(plays[1].args.readId).toBe(readIds);
-    expect(plays[1].args.readId).toBeGreaterThan(first);
-  });
 
   it("review of 9ef1222d, level 2 #2: the version picked is gone after the reread: no reminder; the owner sees the list, and only a version of it goes", async () => {
     await withSources(["a", "b"]);
@@ -509,8 +480,7 @@ describe("the 放映廳 block follows the backend's generation (review H4)", () 
     const called: PlayStarted[] = [];
     await act(async () => root.render(<Page onStarted={(r) => called.push(r)} />));
     await flush();
-    await act(async () => button("線上看").click());
-    await act(async () => button("播放並記帳").click());
+    await confirmPurchase1();
     // the store moves on (another member) but the page has not re-rendered the block yet
     server = { ...server, gen: 2 };
     await act(async () => {

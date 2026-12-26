@@ -1,8 +1,4 @@
-//! Review round 2 (GPT 6.2 Sol, `phase1-review2-adda081.md`): one test per
-//! High finding (2H1–2H11) and the Mediums that could lose progress (2M1,
-//! 2M3; 2M2 and 2M4 are in `store.rs` / `library.rs`). Each scenario is the
-//! reviewer's repro asserting what must happen; the same scenarios written
-//! against adda081's API fail there (docs/fix-round2.md §4 has the output).
+//! Write cancellation, account changes, ambiguous mappings and progress recovery.
 
 mod common;
 
@@ -208,10 +204,7 @@ fn h2_4_a_season_rating_trakt_did_not_take_never_leads_to_a_show_rating() {
     let other = w.other();
     w.fake.hook("/sync/ratings/shows", Method::Get, move || assert!(gate::abort(&other).unwrap()));
     assert!(matches!(confirm_live(&w.db, &w.trakt, &p).unwrap(), Outcome::Cancelled { .. }));
-    match sync::prepare_plan(&w.db, &w.trakt, s2).unwrap() {
-        Prepared::Plan { plan } => panic!("nothing was written, nothing is owed: {:?}", plan.ops),
-        _ => {}
-    }
+    assert!(matches!(sync::prepare_plan(&w.db, &w.trakt, s2).unwrap(), Prepared::NothingToWrite { .. }), "nothing was written, nothing is owed");
     assert_eq!(w.show_rating_posts(), 0);
     assert_eq!(w.fake.show_rating(304), Some(5));
 }
@@ -245,8 +238,6 @@ fn h2_5_a_season_rating_not_yet_visible_holds_back_the_show_rating() {
     assert_eq!(w.fake.show_rating(305), Some(9));
 }
 
-// ------------------------------------------------------------------ 2H6
-
 // ------------------------------------------------------------------ 2H7
 
 /// 2H7: two different shows both premiere around the date (ambiguous); the
@@ -260,6 +251,7 @@ fn h2_7_the_table_never_settles_an_ambiguous_date_match() {
         seasons: HashMap::from([(61, vec![season_of(1, weekly("2026-07-07", 12))]), (62, vec![season_of(1, weekly("2026-07-08", 12))])]),
     };
     let v = mapping::date_match(&cat, &s, &mut MatchLog::default()).unwrap();
+    assert!(!matches!(v, DateVerdict::Auto { .. }), "two shows pass the date check: {v:?}");
     let h = TableHint { kind: Kind::Show, id: 62, season: Some(1), source: "Fribb".into() };
     let checked = mapping::check(&cat, &right, s.date.as_deref().and_then(mapping::parse_date), s.eps, true).unwrap().unwrap();
     let r = mapping::resolve("TV", &v, Some(&h), Some(&checked));

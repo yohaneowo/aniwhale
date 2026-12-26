@@ -1000,16 +1000,8 @@ mod tests {
         // dropped: the port closes
         let port = play.proxy.port();
         drop(play);
-        assert!(wait(|| {
-            match TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), Duration::from_millis(500)) {
-                Err(_) => true,
-                Ok(mut c) => {
-                    let _ = c.set_read_timeout(Some(Duration::from_millis(500)));
-                    let mut b = [0u8; 1];
-                    matches!(c.read(&mut b), Ok(0) | Err(_))
-                }
-            }
-        }));
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        assert!(wait(|| TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)));
     }
 
     #[test]
@@ -1084,8 +1076,7 @@ mod tests {
     fn d3_when_mpv_goes_away_the_upstream_answer_is_dropped_and_nothing_is_fetched_ahead() {
         let fake = Fake::new(SIZE, 16 * 1024);
         let play = start(&fake, || true);
-        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, play.proxy.port())).unwrap();
-        write!(s, "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nRange: bytes=0-\r\n\r\n", path(&play.proxy), play.proxy.port()).unwrap();
+        let mut s = ask_open(&play.proxy, "0-");
         let mut buf = vec![0u8; 200_000];
         s.read_exact(&mut buf).unwrap();
         // mpv reads slowly: the proxy does not run ahead to the next piece
@@ -1406,9 +1397,7 @@ mod tests {
     fn d3_a_redirect_from_the_edge_stops_the_play_through_the_real_upstream() {
         let (port, _heads, t) = stand_in(vec!["HTTP/1.1 302 Found\r\nLocation: https://evil.example/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()]);
         let url = format!("http://127.0.0.1:{port}/Videos/0123456789abcdef0123456789abcdef/stream");
-        let stops = Arc::new(Mutex::new(vec![]));
-        let s = stops.clone();
-        let proxy = TheaterProxy::start(Media::new(&url, COOKIE, 100, "mp4"), Arc::new(UreqUpstream::default()), || true, move |w| s.lock().unwrap().push(w)).unwrap();
+        let proxy = TheaterProxy::start(Media::new(&url, COOKIE, 100, "mp4"), Arc::new(UreqUpstream::default()), || true, |_| {}).unwrap();
         let (h, _) = get(&proxy, "");
         assert!(!h.starts_with("HTTP/1.1 2"), "{h}");
         assert!(wait(|| proxy.stopped().is_some()));

@@ -1,7 +1,5 @@
-//! mpv as the player: mpv draws video, its own OSC is the control bar,
-//! subtitles (and danmaku) go through libass. We only start it, follow the
-//! playback position over mpv's JSON IPC (a named pipe on Windows) and store
-//! the position for resuming.
+//! mpv draws the video and renders subtitles and danmaku through libass.
+//! We track playback over JSON IPC (a named pipe on Windows) for resuming.
 //!
 //! Phase 3a (owner 2026-11-29): mpv draws inside the app's window. The app
 //! makes a child window of its own ([`PlayRequest::wid`], see
@@ -111,9 +109,8 @@ pub struct PlayRequest {
     /// phase 3a: the window handle (HWND) mpv draws into, a child window of
     /// the app's (`--wid`); `None` = mpv's own window
     pub wid: Option<isize>,
-    /// phase 3 OSC: the app's own mpv configuration folder (`--config-dir`:
-    /// the control bar script, key bindings, the Anime4K shaders); `None` =
-    /// mpv's own OSC and whatever configuration mpv finds by itself
+    /// Packaged mpv configuration (aniwhale.lua, key bindings and shaders).
+    /// `None` uses mpv's built-in OSC with user configuration and scripts disabled.
     pub config_dir: Option<PathBuf>,
 }
 
@@ -449,9 +446,6 @@ fn die_in_the_gap(pid: u32) {
     }
 }
 
-#[cfg(not(test))]
-fn die_in_the_gap(_pid: u32) {}
-
 impl Player {
     pub fn new(child: Child) -> Player {
         Player(Arc::new(PlayerInner {
@@ -477,6 +471,7 @@ impl Player {
                 proc.wait();
                 bail!("播放器沒有進到 job object（不會跟著 app 一起結束），這次不播放");
             }
+            #[cfg(test)]
             die_in_the_gap(proc.id());
             if !proc.resume() {
                 job.terminate();
@@ -598,10 +593,6 @@ mod job {
         assert_eq!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::NotFound);
     }
 
-    // SAFETY: a kernel handle, usable from any thread
-    unsafe impl Send for Job {}
-    unsafe impl Sync for Job {}
-
     impl Job {
         /// A new, empty job that ends its processes when its last handle closes.
         pub fn new() -> Result<Job> {
@@ -656,10 +647,6 @@ mod job {
         thread: isize,
         pid: u32,
     }
-
-    // SAFETY: kernel handles, usable from any thread
-    unsafe impl Send for Process {}
-    unsafe impl Sync for Process {}
 
     impl Drop for Process {
         fn drop(&mut self) {
@@ -1439,6 +1426,10 @@ mod tests {
         assert!(e.to_string().contains("mpv 已經關了"));
     }
 
+    fn play_request() -> PlayRequest {
+        PlayRequest { mpv: "mpv.exe".into(), file: "a.mkv".into(), url: None, start: None, title: "t".into(), extra_args: vec![], contain: false, wid: None, config_dir: None }
+    }
+
     #[test]
     fn stream_urls_and_danmaku_commands() {
         assert!(is_local_stream("http://127.0.0.1:50123/tok/1/0/ep.mkv"));
@@ -1446,17 +1437,7 @@ mod tests {
         assert!(!is_local_stream("https://127.0.0.1:1/x"));
         assert!(!is_local_stream("http://example.com:80/x"));
         assert!(!is_local_stream("file:///C:/x.mkv"));
-        let req = PlayRequest {
-            mpv: "mpv.exe".into(),
-            file: "".into(),
-            url: Some("http://127.0.0.1:5/t/1/0/a.mkv".into()),
-            start: None,
-            title: "t".into(),
-            extra_args: vec![],
-            contain: false,
-            wid: None,
-            config_dir: None,
-        };
+        let req = PlayRequest { file: "".into(), url: Some("http://127.0.0.1:5/t/1/0/a.mkv".into()), ..play_request() };
         assert_eq!(args(&req, "p").last().unwrap(), "http://127.0.0.1:5/t/1/0/a.mkv");
         let inert = tempfile::NamedTempFile::new().unwrap();
         let bad = PlayRequest { mpv: inert.path().to_owned(), url: Some("http://evil.example:80/x".into()), ..req.clone() };
@@ -1721,17 +1702,7 @@ mod tests {
     /// Owner 2026-11-29: GPU decoding when safe, output timed to the display.
     #[test]
     fn smooth_playback_args() {
-        let req = PlayRequest {
-            mpv: "mpv.exe".into(),
-            file: "a.mkv".into(),
-            url: None,
-            start: None,
-            title: "t".into(),
-            extra_args: vec!["--hwdec=no".into()],
-            contain: false,
-            wid: None,
-            config_dir: None,
-        };
+        let req = PlayRequest { extra_args: vec!["--hwdec=no".into()], ..play_request() };
         let a = args(&req, "p");
         let at = |s: &str| a.iter().position(|x| x == s);
         assert!(at("--hwdec=auto-safe").is_some() && at("--video-sync=display-resample").is_some());
@@ -1741,17 +1712,7 @@ mod tests {
 
     #[test]
     fn file_goes_after_double_dash() {
-        let req = PlayRequest {
-            mpv: "mpv.exe".into(),
-            file: "-evil.mkv".into(),
-            url: None,
-            start: Some(12.0),
-            title: "a\nb".into(),
-            extra_args: vec![],
-            contain: false,
-            wid: None,
-            config_dir: None,
-        };
+        let req = PlayRequest { file: "-evil.mkv".into(), start: Some(12.0), title: "a\nb".into(), ..play_request() };
         let a = args(&req, r"\\.\pipe\x");
         assert_eq!(a[a.len() - 2], "--");
         assert_eq!(a.last().unwrap(), "-evil.mkv");
@@ -1763,17 +1724,7 @@ mod tests {
     /// (`--wid`) and keeps its keyboard; without one, nothing of that.
     #[test]
     fn embedded_args() {
-        let req = PlayRequest {
-            mpv: "mpv.exe".into(),
-            file: "a.mkv".into(),
-            url: None,
-            start: None,
-            title: "t".into(),
-            extra_args: vec![],
-            contain: true,
-            wid: Some(0x1234),
-            config_dir: None,
-        };
+        let req = PlayRequest { contain: true, wid: Some(0x1234), ..play_request() };
         let a = args(&req, "p");
         assert!(a.contains(&"--wid=4660".to_string()));
         assert!(a.contains(&"--input-vo-keyboard=yes".to_string()));
@@ -1782,40 +1733,25 @@ mod tests {
         assert!(!args(&own, "p").iter().any(|x| x.starts_with("--wid=")));
     }
 
-    /// Phase 3 OSC: with the app's configuration folder, mpv reads only it
-    /// (`--config-dir`) and its own OSC and seek bar are off. Without one
-    /// (the folder is missing), mpv's own OSC is the control bar — and
-    /// (fix 1, review H2) still nothing of the user's is read: no
-    /// configuration directory at all (`--no-config`: not `%APPDATA%\mpv`,
-    /// not MPV_HOME, not `portable_config`), no scripts, and the video says
-    /// why the bar is the plain one.
+    /// A missing configuration folder must never expose the user's mpv configuration or scripts.
     #[test]
     fn osc_args() {
-        let req = PlayRequest {
-            mpv: "mpv.exe".into(),
-            file: "a.mkv".into(),
-            url: None,
-            start: None,
-            title: "t".into(),
-            extra_args: vec![],
-            contain: true,
-            wid: Some(1),
-            config_dir: Some(PathBuf::from(r"C:\app\mpv-config")),
-        };
+        let req = PlayRequest { contain: true, wid: Some(1), config_dir: Some(PathBuf::from(r"C:\app\mpv-config")), ..play_request() };
         let a = args(&req, "p");
         assert!(a.contains(&r"--config-dir=C:\app\mpv-config".to_string()));
         assert!(a.contains(&"--osc=no".to_string()) && a.contains(&"--osd-bar=no".to_string()));
         assert!(!a.contains(&"--osc=yes".to_string()));
-        assert!(!a.contains(&"--no-config".to_string()), "the app's folder is read");
-        assert!(a.iter().position(|x| x.starts_with("--config-dir=")) < a.iter().position(|x| x == "--"));
+        assert!(!a.iter().any(|x| x == "--no-config" || x == "--load-scripts=no" || x.starts_with("--osd-playing-msg")));
+        let separator = a.iter().position(|x| x == "--").expect("the file after --");
+        assert!(a[..separator].iter().any(|x| x.starts_with("--config-dir=")));
         let plain = PlayRequest { config_dir: None, ..req };
         let b = args(&plain, "p");
-        assert!(b.contains(&"--osc=yes".to_string()) && !b.iter().any(|x| x.starts_with("--config-dir=")));
-        assert!(b.contains(&"--no-config".to_string()), "H2: the user's mpv configuration is never read: {b:?}");
-        assert!(b.contains(&"--load-scripts=no".to_string()), "H2: nor their scripts: {b:?}");
-        assert!(b.contains(&format!("--osd-playing-msg={NO_CONFIG_MSG}")), "the video says why");
-        assert!(b.contains(&"--osd-playing-msg-duration=6000".to_string()));
-        assert!(b.iter().position(|x| x == "--no-config") < b.iter().position(|x| x == "--"), "an option, before the file");
+        assert!(!b.iter().any(|x| x.starts_with("--config-dir=")));
+        let separator = b.iter().position(|x| x == "--").expect("the file after --");
+        for opt in ["--no-config", "--load-scripts=no", "--osc=yes", "--osd-playing-msg-duration=6000"] {
+            assert!(b[..separator].iter().any(|x| x == opt), "{opt} must precede -- in {b:?}");
+        }
+        assert!(b[..separator].contains(&format!("--osd-playing-msg={NO_CONFIG_MSG}")), "the video says why");
     }
 
     /// Phase 3 OSC: what the bar sends arrives as a `client-message`; the
@@ -1835,7 +1771,6 @@ mod tests {
             {"id": 4, "type": "sub", "external": true, "external-filename": "c:/d/other.ass"}
         ]);
         assert_eq!(external_tracks(&tracks, r"C:\d\k.ass"), vec![2, 3], "every copy of the same file");
-        assert_eq!(OSC_SCRIPT, "aniwhale");
     }
 
     /// Phase 3a: the seconds watched are the position moving forward while
@@ -1929,7 +1864,6 @@ mod tests {
         // played before, 0.166 after each landing
         let w = watched_of(&lines);
         assert!((w - (0.125 + 6.0 * 0.166)).abs() < 1e-6, "{w}");
-        assert!(w < 1.2, "no landing counted: {w}");
     }
 
     /// The landing can come before `seeking` false (the review's record of

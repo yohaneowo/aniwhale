@@ -340,33 +340,15 @@ pub enum Refresh {
     SessionChanged,
 }
 
-/// Phase 3b fix 1 (H1), made structural in fix 2: one read of the account's
-/// data belongs to one login.
+/// One batch of account reads belongs to one login. Login and logout update
+/// the credentials, account and generation under the database's IMMEDIATE
+/// write lock. [`Session::open`] renews outside that lock, then reads all three
+/// together under it and pins the token on the client for the entire batch,
+/// even if it crosses the renewal threshold.
 ///
-/// A login or logout writes the account id, the login generation
-/// ([`store::login_generation`]) and the credential store *inside one
-/// IMMEDIATE transaction* of the database (`trakt_login`, `trakt_logout`:
-/// `db.immediate(|| { store::set_account(..); keep_token / logout })`), so
-/// the database's write lock is the one lock both sides share:
-/// * the session opens by reading the account id, the generation **and the
-///   token** inside its own IMMEDIATE transaction ([`Session::open`]): no
-///   login can be half written while it looks, so the three always belong
-///   together (before fix 2 the token was read beside, not inside, and a
-///   login whose credential was saved but whose row was not yet committed
-///   handed B's token to A's session);
-/// * the token read there is **pinned** on the client
-///   ([`Trakt::pin_token`]): every GET of the batch sends that one token and
-///   never reads the shared store again (before fix 2 a token crossing its
-///   renewal threshold half-way made the client re-read the store, where
-///   another login's token could be by then);
-/// * every request still checks the session first (a switch mid-batch stops
-///   the read at once), and the two writes — the check time and the
-///   snapshot — each check the session **inside the same IMMEDIATE
-///   transaction** that writes ([`Session::write`]): a login or logout can
-///   only land before the check (and fail it) or after the commit (and find
-///   the snapshot under the account that read it). Before fix 2 the check
-///   and the write were two statements, and a logout committing between them
-///   left a snapshot under an account no longer logged in.
+/// Statistics requests check the session before each request. [`Session::write`]
+/// checks the login and saves the results in the same IMMEDIATE transaction,
+/// so a login change cannot slip between the check and the write.
 pub struct Session {
     pub account: String,
     pub generation: i64,
@@ -420,10 +402,7 @@ impl Session {
         Ok(())
     }
 
-    /// Run `write` in an IMMEDIATE transaction of the database after checking
-    /// the session inside it (3b fix 2, H1): a login or logout, which writes
-    /// in its own IMMEDIATE transaction, either committed before (the check
-    /// fails, nothing is written) or waits until this commits.
+    /// Commit the write only if the login still matches, holding the lock through commit.
     pub fn write<T>(&self, db: &Db, write: impl FnOnce() -> Result<T>) -> Result<T> {
         db.immediate(|| {
             self.check(db)?;
@@ -689,6 +668,22 @@ pub struct ResumeRow {
     pub source: ResumeSource,
 }
 
+fn resume_row(r: &rusqlite::Row<'_>, source: impl FnOnce(i64) -> ResumeSource) -> rusqlite::Result<ResumeRow> {
+    let name: Option<String> = r.get(7)?;
+    let name_cn: Option<String> = r.get(8)?;
+    let path: String = r.get(9)?;
+    Ok(ResumeRow {
+        work_id: r.get(6)?,
+        title: title_of(name, name_cn, &path),
+        episode: r.get(5)?,
+        position_sec: r.get(1)?,
+        duration_sec: r.get(2)?,
+        percent: r.get(3)?,
+        updated_at: r.get(4)?,
+        source: source(r.get(0)?),
+    })
+}
+
 /// The plays stopped part-way (between [`RESUME_MIN_PERCENT`] and the
 /// watched threshold), newest first, one per work and episode, at most
 /// `limit`: local files and cached episodes.
@@ -699,42 +694,14 @@ pub fn resume_points(db: &Db, limit: usize) -> Result<Vec<ResumeRow>> {
          FROM playback p JOIN files f ON f.id = p.file_id JOIN folders fo ON fo.id = f.folder_id LEFT JOIN works w ON w.id = fo.work_id
          WHERE p.percent IS NOT NULL AND p.percent >= ?1 AND p.percent < ?2",
     )?;
-    let files = st.query_map(params![RESUME_MIN_PERCENT, WATCHED_THRESHOLD as f64], |r| {
-        let name: Option<String> = r.get(7)?;
-        let name_cn: Option<String> = r.get(8)?;
-        let path: String = r.get(9)?;
-        Ok(ResumeRow {
-            work_id: r.get(6)?,
-            title: title_of(name, name_cn, &path),
-            episode: r.get(5)?,
-            position_sec: r.get(1)?,
-            duration_sec: r.get(2)?,
-            percent: r.get(3)?,
-            updated_at: r.get(4)?,
-            source: ResumeSource::File { file_id: r.get(0)? },
-        })
-    })?;
+    let files = st.query_map(params![RESUME_MIN_PERCENT, WATCHED_THRESHOLD as f64], |r| resume_row(r, |file_id| ResumeSource::File { file_id }))?;
     rows.extend(files.collect::<rusqlite::Result<Vec<_>>>()?);
     let mut st = db.conn.prepare(
         "SELECT i.id, i.position_sec, i.duration_sec, i.percent, i.updated_at, i.episode, i.work_id, w.name, w.name_cn, COALESCE(i.file_name, i.title)
          FROM bt_items i LEFT JOIN works w ON w.id = i.work_id
          WHERE i.percent IS NOT NULL AND i.percent >= ?1 AND i.percent < ?2 AND i.position_sec IS NOT NULL",
     )?;
-    let items = st.query_map(params![RESUME_MIN_PERCENT, WATCHED_THRESHOLD as f64], |r| {
-        let name: Option<String> = r.get(7)?;
-        let name_cn: Option<String> = r.get(8)?;
-        let path: String = r.get(9)?;
-        Ok(ResumeRow {
-            work_id: r.get(6)?,
-            title: title_of(name, name_cn, &path),
-            episode: r.get(5)?,
-            position_sec: r.get(1)?,
-            duration_sec: r.get(2)?,
-            percent: r.get(3)?,
-            updated_at: r.get(4)?,
-            source: ResumeSource::Cache { item_id: r.get(0)? },
-        })
-    })?;
+    let items = st.query_map(params![RESUME_MIN_PERCENT, WATCHED_THRESHOLD as f64], |r| resume_row(r, |item_id| ResumeSource::Cache { item_id }))?;
     rows.extend(items.collect::<rusqlite::Result<Vec<_>>>()?);
     rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     let mut seen = HashSet::new();
@@ -879,8 +846,7 @@ pub fn dashboard<Tz: TimeZone>(range: Range, scope: Scope, inp: Inputs<'_, Tz>) 
     let now_utc = inp.now.to_utc();
     let bounds = range.bounds(inp.now.clone());
     let previous = range.previous(inp.now.clone());
-    let empty = vec![];
-    let history = inp.snapshot.map(|s| s.history.as_slice()).unwrap_or(&empty);
+    let history = inp.snapshot.map(|s| s.history.as_slice()).unwrap_or_default();
 
     // the plays in scope, oldest first (ties by id), with the works and episodes a shelf play is of
     let mut plays: Vec<(&HistoryItem, Vec<Hit>)> = history
@@ -1016,7 +982,7 @@ pub fn dashboard<Tz: TimeZone>(range: Range, scope: Scope, inp: Inputs<'_, Tz>) 
 
     // the ratings in scope and in the range
     let mut counts = [0u32; 10];
-    for r in inp.snapshot.map(|s| s.ratings.as_slice()).unwrap_or(&empty_ratings()) {
+    for r in inp.snapshot.map(|s| s.ratings.as_slice()).unwrap_or_default() {
         let in_scope = match scope {
             Scope::AllTrakt => true,
             Scope::Shelf => inp.works.iter().any(|w| w.mapping.as_ref().is_some_and(|m| m.rates(&r.key))),
@@ -1058,10 +1024,6 @@ pub fn dashboard<Tz: TimeZone>(range: Range, scope: Scope, inp: Inputs<'_, Tz>) 
         stalled,
         ratings: Ratings { counts, total, enough: total as usize >= RATINGS_ENOUGH },
     }
-}
-
-fn empty_ratings() -> Vec<RatingItem> {
-    vec![]
 }
 
 /// Bucket boundaries of a range, in the owner's zone: days of the week,
@@ -1118,8 +1080,8 @@ pub fn moviehub_url(site_base: &str) -> String {
 mod tests {
     use super::*;
     use crate::http::{json_response, Method, Recorder};
-    use crate::secrets::{MemoryStore, SecretStore};
     use crate::store::{MappingRow, NewWork};
+    use crate::trakt::logged_in_client;
     use serde_json::json;
     use std::sync::Arc;
 
@@ -1268,16 +1230,8 @@ mod tests {
     #[test]
     fn distinct_episodes_with_rewatches_beside_and_movies_apart() {
         let w = work(1, "A", Some(Shelf::Watching), Some(12), Some(mapped(42, 1, 1, None)));
-        let m = ShelfWork {
-            id: 2,
-            title: "M".into(),
-            shelf: Some(Shelf::Watched),
-            eps: Some(1),
-            mapping: Some(mapped_movie(9)),
-            mapping_status: Some(MapStatus::Manual),
-            local_watched: BTreeSet::new(),
-            last_local_at: None,
-        };
+        let mut m = work(2, "M", Some(Shelf::Watched), Some(1), Some(mapped_movie(9)));
+        m.mapping_status = Some(MapStatus::Manual);
         let s = snapshot(
             vec![
                 ep(1, 42, 1, 1, "2026-10-05T12:00:00Z"),
@@ -1539,13 +1493,6 @@ mod tests {
 
     // ---- refresh: cache, throttle, read-only
 
-    fn trakt_with(http: Arc<Recorder>) -> Trakt {
-        let store = Arc::new(MemoryStore::default());
-        let tok = json!({"access_token": "AT", "refresh_token": "RT", "created_at": chrono::Utc::now().timestamp(), "expires_in": 7776000});
-        store.set(crate::trakt::TOKEN_KEY, &tok.to_string()).unwrap();
-        Trakt::new(http, store, "cid", "").unpaced()
-    }
-
     /// A stand-in Trakt: `last_activities` as given, two pages of history,
     /// the ratings lists; counts the requests.
     fn stand_in(acts: Arc<std::sync::Mutex<String>>) -> Arc<Recorder> {
@@ -1582,7 +1529,7 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let acts = Arc::new(std::sync::Mutex::new("a1".to_string()));
         let http = stand_in(acts.clone());
-        let t = trakt_with(http.clone());
+        let t = logged_in_client(http.clone());
         let now = at("2026-11-29T13:00:00Z");
         // not logged in to an account: nothing asked
         assert_eq!(refresh(&db, &t, now, false).unwrap(), Refresh::NotLoggedIn);
@@ -1661,8 +1608,6 @@ mod tests {
         assert_eq!((d.pending_sync, d.progress[0].pending, d.progress[0].unlisted, d.progress[0].aired, d.resume.len()), (1, 1, 1, Some(3), 1));
     }
 
-    /// (3b + 3c) the member test itself moved to member mode: `member_cmds::is_member`
-    /// and `member_tests::merge_3bc_the_stats_pages_member_button_follows_the_confirmed_member`.
     #[test]
     fn moviehub_url_is_the_sites_page() {
         assert_eq!(moviehub_url("https://yohaneowo.com/"), "https://yohaneowo.com/moviehub");

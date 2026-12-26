@@ -787,11 +787,8 @@ mod tests {
         json!({"shows": [{"ids": {"trakt": 4242}, "seasons": [{"number": 1, "episodes": e}]}]})
     }
 
-    /// Fix 1, H4: only what Trakt's answer confirms item by item counts.
-    /// A full success needs its count; a partial one gives the items not
-    /// under `not_found`; nothing when the show was not found, when the
-    /// count is missing or does not add up, or when `not_found` names
-    /// something that is not one of this request's items.
+    /// A partial success counts only when every missing item belongs to the
+    /// request and the remaining items account for the full added count.
     #[test]
     fn fix1_h4_only_the_items_trakts_answer_confirms_are_accepted() {
         let body = show_body(&[1, 2, 3]);
@@ -863,29 +860,25 @@ mod tests {
     fn events_come_from_the_history_requests_trakt_took() {
         let db = Db::open_in_memory().unwrap();
         let work = store::upsert_work(&db, &NewWork { bgm_id: Some(7), name: "テスト".into(), name_cn: "测试".into(), eps: Some(12), ..Default::default() }).unwrap();
-        store::save_mapping(
-            &db,
-            work,
-            &MappingRow {
-                status: MapStatus::Auto,
-                kind: Some(Kind::Show),
-                trakt_id: Some(4242),
-                trakt_slug: "t".into(),
-                trakt_title: "Test".into(),
-                season: 1,
-                episode_start: 1,
-                trakt_season_eps: None,
-                trakt_aired: None,
-                airing: false,
-                source: "date".into(),
-                reasons: vec![],
-                candidates: json!({}),
-                updated_at: String::new(),
-                version: 0,
-                air_status: String::new(),
-            },
-        )
-        .unwrap();
+        let show_mapping = MappingRow {
+            status: MapStatus::Auto,
+            kind: Some(Kind::Show),
+            trakt_id: Some(4242),
+            trakt_slug: "t".into(),
+            trakt_title: "Test".into(),
+            season: 1,
+            episode_start: 1,
+            trakt_season_eps: None,
+            trakt_aired: None,
+            airing: false,
+            source: "date".into(),
+            reasons: vec![],
+            candidates: json!({}),
+            updated_at: String::new(),
+            version: 0,
+            air_status: String::new(),
+        };
+        store::save_mapping(&db, work, &show_mapping).unwrap();
         store::set_account(&db, Some(("uuid-owner", "owner"))).unwrap();
         let version = store::mapping(&db, work).unwrap().unwrap().version;
         let target = Target { kind: Kind::Show, trakt_id: 4242, title: "Test (2020)".into() };
@@ -945,60 +938,25 @@ mod tests {
         assert_eq!(partial.iter().map(|e| e.episode.unwrap()).collect::<Vec<_>>(), vec![4], "episode 5 was not found, 6 and 10 were not confirmed");
         // a movie: counted and confirmed
         let film = store::upsert_work(&db, &NewWork { bgm_id: None, name: "Film".into(), eps: Some(1), ..Default::default() }).unwrap();
-        store::save_mapping(
-            &db,
-            film,
-            &MappingRow {
-                status: MapStatus::Auto,
-                kind: Some(Kind::Movie),
-                trakt_id: Some(99),
-                trakt_slug: "f".into(),
-                trakt_title: "Film".into(),
-                season: 1,
-                episode_start: 1,
-                trakt_season_eps: None,
-                trakt_aired: None,
-                airing: false,
-                source: "date".into(),
-                reasons: vec![],
-                candidates: json!({}),
-                updated_at: String::new(),
-                version: 0,
-                air_status: String::new(),
-            },
-        )
-        .unwrap();
+        let film_mapping = MappingRow { kind: Some(Kind::Movie), trakt_id: Some(99), trakt_slug: "f".into(), trakt_title: "Film".into(), ..show_mapping };
+        store::save_mapping(&db, film, &film_mapping).unwrap();
         let fversion = store::mapping(&db, film).unwrap().unwrap().version;
         let ft = Target { kind: Kind::Movie, trakt_id: 99, title: String::new() };
         let fops = vec![WriteOp::AddMovieHistory { watched_at: Some("2026-11-27T00:00:00Z".into()) }];
+        let journal_film = |plan_id, response: Value| {
+            for (b, items) in parts(&ft, &fops) {
+                let id = store::journal_begin(&db, plan_id, &b.path, &b.body, &items).unwrap();
+                store::journal_end(&db, id, "sent", Some(201), Some(&response)).unwrap();
+            }
+        };
         let fid = store::insert_plan(&db, film, &ft, &crate::model::Plan { ops: fops.clone(), ..Default::default() }, fversion, "uuid-owner").unwrap();
-        for (b, items) in parts(&ft, &fops) {
-            let id = store::journal_begin(&db, fid, &b.path, &b.body, &items).unwrap();
-            store::journal_end(
-                &db,
-                id,
-                "sent",
-                Some(201),
-                Some(&json!({"added": {"movies": 1, "episodes": 0}, "not_found": {"movies": [], "shows": [], "seasons": [], "episodes": []}})),
-            )
-            .unwrap();
-        }
+        journal_film(fid, json!({"added": {"movies": 1, "episodes": 0}, "not_found": {"movies": [], "shows": [], "seasons": [], "episodes": []}}));
         let f = events_for_plan(&db, fid).unwrap();
         assert_eq!(f.len(), 1);
         assert_eq!((f[0].kind.as_str(), f[0].trakt_id, f[0].season, f[0].episode, f[0].bangumi_id, f[0].title.as_deref()), ("movie", Some(99), None, None, None, Some("Film")));
         // the film not found (a 2xx all the same): nothing
         let fid2 = store::insert_plan(&db, film, &ft, &crate::model::Plan { ops: fops.clone(), ..Default::default() }, fversion, "uuid-owner").unwrap();
-        for (b, items) in parts(&ft, &fops) {
-            let id = store::journal_begin(&db, fid2, &b.path, &b.body, &items).unwrap();
-            store::journal_end(
-                &db,
-                id,
-                "sent",
-                Some(201),
-                Some(&json!({"added": {"movies": 0}, "not_found": {"movies": [{"ids": {"trakt": 99}}], "shows": [], "seasons": [], "episodes": []}})),
-            )
-            .unwrap();
-        }
+        journal_film(fid2, json!({"added": {"movies": 0}, "not_found": {"movies": [{"ids": {"trakt": 99}}], "shows": [], "seasons": [], "episodes": []}}));
         assert!(events_for_plan(&db, fid2).unwrap().is_empty());
     }
 
@@ -1199,7 +1157,7 @@ mod tests {
         saved["items"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"event": ev("old").body_as_saved(), "attempts": 0, "next_at": "2026-11-29T10:00:00Z", "created_at": "2026-11-29T10:00:00Z", "last_error": null}));
+            .push(json!({"event": ev("old"), "attempts": 0, "next_at": "2026-11-29T10:00:00Z", "created_at": "2026-11-29T10:00:00Z", "last_error": null}));
         std::fs::write(&path, saved.to_string()).unwrap();
         let q = Queue::open(&path);
         assert_eq!(q.len(), 3);
@@ -1304,7 +1262,7 @@ mod tests {
         let (q2, o2) = (q.clone(), o.clone());
         std::thread::spawn(move || {
             // still_current as the app has it takes another lock; the queue's own state lock stands in for it
-            let still = || q2.len() > 0;
+            let still = || !q2.is_empty();
             done_tx.send(q2.flush_round(&c, Some(&o2), t0, true, &still)).unwrap();
         });
         left.recv_timeout(within).expect("the first request should have left");
@@ -1327,12 +1285,5 @@ mod tests {
         let r = q.flush_round(&client(http2.clone()), Some(&o), t0, true, &|| true).unwrap();
         assert_eq!(r, Flush { sent: 1, ..Flush::default() });
         assert!(q.is_empty());
-    }
-
-    impl WatchEvent {
-        /// The event as the queue file keeps it (snake_case fields).
-        fn body_as_saved(&self) -> Value {
-            serde_json::to_value(self).unwrap()
-        }
     }
 }

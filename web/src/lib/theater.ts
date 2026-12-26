@@ -1,5 +1,4 @@
 import { invokeCommand as call } from "@/lib/api";
-import type { MemberStatus } from "@/lib/member-types";
 import type { PlayStarted } from "@/lib/media-types";
 import type {
   PlayArgs,
@@ -21,8 +20,6 @@ import type {
 export const theaterApi = {
   identity: () => call<TheaterIdentity>("theater_identity"),
   status: (gen: number) => call<TheaterStatus>("theater_status", { gen }),
-  lookupShow: (gen: number, tmdbId: number, season: number, episode: number) => call<TheaterItem[]>("theater_lookup", { gen, tmdbId, season, episode }),
-  lookupMovie: (gen: number, tmdbId: number) => call<TheaterItem[]>("theater_lookup", { gen, tmdbId, season: null, episode: null }),
   search: (gen: number, q: string) => call<SearchHit[]>("theater_search", { gen, q }),
   item: (gen: number, id: string) => call<TheaterDetail>("theater_item", { gen, id }),
   // ack only after the owner pressed 播放並記帳 in the reminder (§2.9, §7.4)
@@ -34,14 +31,6 @@ export const theaterApi = {
   // the website's 放映廳 page of a series or movie (or its front page), in the browser
   openSite: (gen: number, kind: string, id: string | null) => call<boolean>("theater_open_site", { gen, kind, id }),
 };
-
-/** The notify states in which /me confirmed the identity for this very token (member_cmds::is_member). */
-const CONFIRMED = new Set(["ready", "no-trakt", "no-uuid", "trakt-mismatch"]);
-
-/** Member mode with a confirmed identity: the only state in which anything of the 放映廳 shows (§7.1). */
-export function isConfirmedMember(s: Pick<MemberStatus, "logged_in" | "notify"> | null): boolean {
-  return !!s && s.logged_in && s.notify !== null && CONFIRMED.has(s.notify);
-}
 
 /** The app's own codes end the message in brackets: "…（theater-confirm-required）". */
 export function theaterCode(message: string): string | null {
@@ -94,7 +83,6 @@ export type BlockState =
   /** issue #52: its purchase does not read whole — shown with an error, never played */
   | { kind: "blocked" };
 
-/** What the block of one item shows. */
 export function blockState(item: TheaterItem): BlockState {
   const c = item.lock.class;
   if (c === "moved") return { kind: "moved" };

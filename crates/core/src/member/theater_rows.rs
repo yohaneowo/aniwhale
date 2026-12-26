@@ -20,7 +20,6 @@ use anyhow::Result;
 /// (by `job_uid`, as [`apply_pending`] does) and their entries go. If that
 /// cannot be done the take fails — the row stays the play's before, so its
 /// waiting position can still land; it is never lost by a take.
-#[allow(clippy::too_many_arguments)]
 pub fn take_resume_row(
     db: &Db,
     member_key: &str,
@@ -43,11 +42,7 @@ pub fn take_resume_row(
         for (key, value) in waiting {
             let v: serde_json::Value = serde_json::from_str(&value).unwrap_or_default();
             if let Some(uid) = v["jobUid"].as_str().filter(|u| !u.is_empty()) {
-                db.conn.execute(
-                    "UPDATE theater_items SET position_sec = ?1, duration_sec = ?2, updated_at = ?3
-                      WHERE member_key = ?4 AND item_id = ?5 AND source_id = ?6 AND job_uid = ?7",
-                    rusqlite::params![v["position"].as_f64(), v["duration"].as_f64(), crate::db::now(), member_key, item_id, source_id, uid],
-                )?;
+                write_resume(db, member_key, item_id, source_id, uid, v["position"].as_f64(), v["duration"].as_f64())?;
             }
             db.conn.execute("DELETE FROM cache WHERE key = ?1", [&key])?;
         }
@@ -90,7 +85,6 @@ pub const PENDING_BATCH: usize = 100;
 /// Keep play `job_uid`'s last position until it can be written
 /// ([`apply_pending`]); a later one of the same play replaces it. Nothing
 /// secret: the member's key, the ids, the position.
-#[allow(clippy::too_many_arguments)]
 pub fn keep_pending(db: &Db, member_key: &str, item_id: &str, source_id: &str, job_uid: &str, position: Option<f64>, duration: Option<f64>) -> Result<()> {
     let v = serde_json::json!({"memberKey": member_key, "itemId": item_id, "sourceId": source_id, "jobUid": job_uid, "position": position, "duration": duration});
     db.cache_put(&format!("{PENDING_PREFIX}{job_uid}"), &v.to_string())
@@ -238,16 +232,12 @@ mod tests {
     const ITEM: &str = "0123456789abcdef0123456789abcdef";
     const SRC: &str = "fedcba9876543210fedcba9876543210";
 
-    fn db() -> ((), Db) {
-        ((), Db::open_in_memory().unwrap())
-    }
-
     /// Review M-5: a new play takes the row over and keeps the position; the
     /// old play's writes — before or after the new play's first sample —
     /// never land; the new play's writes and its end do.
     #[test]
     fn d4_a_new_play_takes_the_row_and_an_old_plays_late_writes_never_land() {
-        let (_d, db) = db();
+        let db = Db::open_in_memory().unwrap();
         assert_eq!(take_resume_row(&db, M, ITEM, SRC, "job-a", None, Some(3), "第 3 集").unwrap(), (None, None));
         assert!(write_resume(&db, M, ITEM, SRC, "job-a", Some(600.0), Some(1400.0)).unwrap());
         // B starts: the position A left is kept
@@ -271,7 +261,7 @@ mod tests {
     /// episodes picked under the old one; removing the work removes its mapping.
     #[test]
     fn d6_the_mapping_is_the_members_own_and_follows_its_series() {
-        let (_d, db) = db();
+        let db = Db::open_in_memory().unwrap();
         let w = crate::store::upsert_work(&db, &crate::store::NewWork { bgm_id: Some(7), name: "x".into(), ..Default::default() }).unwrap();
         set_link(&db, M, w, Some((ITEM, "manual"))).unwrap();
         set_episode_link(&db, M, w, 3, Some(SRC)).unwrap();
@@ -306,7 +296,7 @@ mod tests {
     /// took since is left alone; written once, the entry goes.
     #[test]
     fn h3_a_refused_last_position_waits_and_is_written_by_its_own_play() {
-        let (_d, db) = db();
+        let db = Db::open_in_memory().unwrap();
         take_resume_row(&db, M, ITEM, SRC, "job-a", None, None, "x").unwrap();
         write_resume(&db, M, ITEM, SRC, "job-a", Some(120.0), Some(1400.0)).unwrap();
         keep_pending(&db, M, ITEM, SRC, "job-a", Some(700.0), Some(1400.0)).unwrap();
@@ -333,7 +323,7 @@ mod tests {
     /// of another row is not touched.
     #[test]
     fn r2_h3_a_row_is_taken_only_after_its_waiting_position_is_written() {
-        let (_d, db) = db();
+        let db = Db::open_in_memory().unwrap();
         take_resume_row(&db, M, ITEM, SRC, "job-a", None, None, "x").unwrap();
         write_resume(&db, M, ITEM, SRC, "job-a", Some(120.0), Some(1400.0)).unwrap();
         keep_pending(&db, M, ITEM, SRC, "job-a", Some(720.0), Some(1400.0)).unwrap();
@@ -354,7 +344,7 @@ mod tests {
     /// since when) without a member, an item or a position.
     #[test]
     fn r2_m6_waiting_positions_go_round_a_batch_at_a_time_and_are_told() {
-        let (_d, db) = db();
+        let db = Db::open_in_memory().unwrap();
         let stuck = PENDING_BATCH + 50;
         for i in 0..stuck {
             let item = format!("stuck{i:03}");
@@ -387,7 +377,7 @@ mod tests {
     /// A work id the app does not have (removed meanwhile) is no work: the row is still kept.
     #[test]
     fn d4_an_unknown_work_is_kept_as_none() {
-        let (_d, db) = db();
+        let db = Db::open_in_memory().unwrap();
         take_resume_row(&db, M, ITEM, SRC, "job-a", Some(999), Some(1), "x").unwrap();
         let w: Option<i64> = db.conn.query_row("SELECT work_id FROM theater_items", [], |r| r.get(0)).unwrap();
         assert_eq!(w, None);

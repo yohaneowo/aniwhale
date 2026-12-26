@@ -1,4 +1,3 @@
-// Phase 3b: words and small numbers for the 統計 page (the numbers themselves come from Rust).
 import { formatTime } from "@/lib/format";
 import type { Bar, ProgressRow, ResumeRow, StalledRow, StatsRange, StatsRefresh, StatsScope, SyncState } from "@/lib/stats-types";
 
@@ -123,7 +122,6 @@ export function boardNotice(fetch: BoardFetch, selected: Selection, shown: Selec
   return null;
 }
 
-/** What 重整 says it did. */
 export function refreshMessage(r: StatsRefresh): string {
   switch (r.outcome) {
     case "not_logged_in":
@@ -139,7 +137,6 @@ export function refreshMessage(r: StatsRefresh): string {
   }
 }
 
-/** The 待同步 / 待對照 card's line. */
 export function pendingText(pendingSync: number, unmapped: number): string {
   const parts: string[] = [];
   if (pendingSync > 0) parts.push(`還有 ${pendingSync} 集待同步`);

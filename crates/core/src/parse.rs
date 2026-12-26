@@ -56,13 +56,10 @@ pub fn normalize(s: &str) -> String {
     s.chars()
         .filter(|c| !matches!(*c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}'))
         .map(|c| match c {
-            '【' | '［' => '[',
-            '】' | '］' => ']',
-            '（' => '(',
-            '）' => ')',
+            '【' => '[',
+            '】' => ']',
             '　' => ' ',
-            '｜' | '❘' => '|',
-            '／' => '/',
+            '❘' => '|',
             c if ('\u{ff01}'..='\u{ff5e}').contains(&c) => char::from_u32(c as u32 - 0xfee0).unwrap(),
             c => c,
         })
@@ -264,9 +261,6 @@ fn langs(t: &str) -> Vec<&'static str> {
                 _ => {}
             }
         }
-        if chinese == 0 && matches!(suffix, "双语" | "雙語") {
-            continue; // e.g. 日英雙語 = dual audio, not subtitles
-        }
         if matches!(suffix, "双语" | "雙語") && chinese == 1 && !run.contains('日') && !run.contains('英') {
             add("jpn", &mut v);
         }
@@ -406,12 +400,8 @@ fn aliases_v2(t: &str) -> Vec<(String, Option<u32>)> {
         let inner = c[1].trim().to_string();
         let end = c.get(0).unwrap().end();
         let is_tag = re_tag_bracket().is_match(&inner) || inner.eq_ignore_ascii_case("4K") || inner.chars().count() <= 2;
-        if !seen_group && !is_tag {
-            seen_group = true;
-            body = body[end..].to_string();
-            continue;
-        }
-        if is_tag {
+        if is_tag || !seen_group {
+            seen_group |= !is_tag;
             body = body[end..].to_string();
             continue;
         }

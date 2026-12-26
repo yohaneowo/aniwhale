@@ -79,7 +79,6 @@ pub fn escape(text: &str) -> String {
             '{' => '｛',
             '}' => '｝',
             '\\' => '＼',
-            '\r' | '\n' | '\t' => ' ',
             c if c.is_control() => ' ',
             c => c,
         })

@@ -41,11 +41,8 @@ export function TheaterReminder({ movie, onCancel, onConfirm }: { movie: boolean
         className="flex w-full max-w-md flex-col gap-3 rounded-xl bg-popover p-4 text-sm text-popover-foreground ring-1 ring-foreground/10"
         onKeyDown={(e) => {
           if (e.key === "Tab") {
-            // round the two buttons, both ways
             e.preventDefault();
-            const onConfirmButton = document.activeElement === confirmRef.current;
-            const onCancelButton = document.activeElement === cancelRef.current;
-            const next = e.shiftKey ? (onCancelButton ? confirmRef : cancelRef) : onConfirmButton || !onCancelButton ? cancelRef : confirmRef;
+            const next = document.activeElement === cancelRef.current ? confirmRef : cancelRef;
             next.current?.focus();
             return;
           }

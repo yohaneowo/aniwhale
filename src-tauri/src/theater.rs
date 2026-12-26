@@ -30,26 +30,11 @@
 //! Lock order (§7.5): `credentials` → `TheaterState`. `TheaterState` is a
 //! leaf: nothing is locked, written or asked over the network under it.
 //!
-//! **The generation** (review H1, H2, H4): the theater's generation moves
-//! on with every identity change, in the same credentials hold. It carries
-//! no secret; the page reads it ([`theater_identity`], and the
-//! `theater-identity` event on every change) and sends it with every
-//! command. A command whose generation is not the one now answers
-//! `theater-identity-changed` before anything is asked, and so does one
-//! whose generation moved on while it waited for the network (its answer
-//! is dropped). A play's every step that reaches beyond itself — coming to
-//! the front, taking the video area, starting mpv, asking for danmaku — is
-//! checked against its own generation first.
-//!
-//! **One gate for every side effect** (review 2, docs/phase3d-1-spec.md
-//! §18.4): the generation moves on only inside a hold of `credentials` (the
-//! caller of [`retire_locked`] holds it). A side effect of a snapshot is
-//! approved in such a hold too ([`approve`], [`approve_play`]): the
-//! generation is checked and the step that cannot be taken back — handing a
-//! request to the network, publishing a player — follows with no waiting in
-//! between. So every side effect is ordered against every identity change:
-//! approved before it (then it is that change's to clean up, like a request
-//! on its way) or refused after it.
+//! Identity changes advance the generation under `credentials` and notify
+//! the page via `theater-identity`. The page includes that generation in
+//! commands. Stale requests and replies return `theater-identity-changed`.
+//! [`approve`] and [`approve_play`] use the same lock to order publication
+//! or approval against identity changes. Network I/O runs outside the lock.
 
 use crate::member_cmds;
 use crate::plays::{Active, Key, Taken};
@@ -1205,14 +1190,10 @@ fn purchase_of_press(args: &PlayArgs) -> Result<(Option<Ack>, Option<HoldingArgs
 /// kept, sent or started.
 fn press_as_read(st: &AppState, snap: &Snapshot, item_id: &str, source_id: &str, read: Option<u64>, holding: Option<&HoldingArgs>, ack: Option<&Ack>) -> Result<()> {
     let read = read.filter(|r| *r > 0).ok_or(core_theater::TheaterError::BadRequest)?;
-    let ok = st.theater.reading(snap, item_id, read).is_some_and(|r| {
-        let confirmed = match (ack, &r.confirm) {
-            (Some(a), Some(c)) => a == c,
-            (None, None) => true,
-            _ => false,
-        };
-        r.playable && r.sources.iter().any(|s| s == source_id) && r.holding.as_ref() == holding && confirmed
-    });
+    let ok = st
+        .theater
+        .reading(snap, item_id, read)
+        .is_some_and(|r| r.playable && r.sources.iter().any(|s| s == source_id) && r.holding.as_ref() == holding && ack == r.confirm.as_ref());
     if ok {
         Ok(())
     } else {
@@ -1530,7 +1511,6 @@ fn operation_for(db: &Db, snap: &Snapshot, item_id: &str, source_id: &str, holdi
             return Ok(Operation { setting, request_id: p.request_id, fresh: false, ack });
         }
     }
-    final_ack_ok(holding, ack.as_ref())?;
     let p = PendingPlan {
         request_id: core_theater::new_request_id(),
         member_key: snap.member_key.clone(),
@@ -1632,8 +1612,7 @@ pub fn pending_settings_raw(db: &Db) -> Vec<(String, String)> {
 /// Tests: every operation kept, as stored.
 #[cfg(test)]
 pub fn pending_plans_raw(db: &Db) -> Vec<String> {
-    let mut q = db.conn.prepare("SELECT value FROM settings WHERE substr(key, 1, length(?1)) = ?1").unwrap();
-    q.query_map([PENDING_PLAN_PREFIX], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    pending_settings_raw(db).into_iter().map(|(_, value)| value).collect()
 }
 
 fn start(st: &AppState, db: &Db, job: &Arc<Job>, args: &PlayArgs, key: Key, mpv: std::path::PathBuf) -> Result<TheaterStarted> {

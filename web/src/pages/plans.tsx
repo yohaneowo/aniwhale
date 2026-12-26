@@ -47,11 +47,10 @@ export function PlansPage({ onChange }: { onChange: () => void }) {
   };
   useEffect(load, []);
 
-  const confirm = async (planId: number, hash: string, mode: ConfirmMode) => {
+  const run = async (action: () => Promise<void>) => {
     setBusy(true);
-    setMsg(null);
     try {
-      setMsg(outcomeMessage(await confirmPlan(mode, planId, hash)));
+      await action();
     } catch (e) {
       setMsg(errorText(e));
     } finally {
@@ -60,50 +59,29 @@ export function PlansPage({ onChange }: { onChange: () => void }) {
       onChange();
     }
   };
+  const confirm = (planId: number, hash: string, mode: ConfirmMode) =>
+    run(async () => {
+      setMsg(null);
+      setMsg(outcomeMessage(await confirmPlan(mode, planId, hash)));
+    });
   // An interrupted send: read Trakt back and offer what is still missing as a new diff.
-  const recheck = async (workId: number) => {
-    setBusy(true);
-    setMsg(null);
-    try {
+  const recheck = (workId: number) =>
+    run(async () => {
+      setMsg(null);
       const p = await api.preparePlan(workId);
       if (p.kind === "plan") setMsg(`已重新對帳，Trakt 還缺的項目在新的差異 #${p.plan.id}，看過再確認。`);
       else if (p.kind === "nothing_to_write") setMsg("已重新對帳：Trakt 上都有了，不用再寫。");
       else setMsg(p.reason);
-    } catch (e) {
-      setMsg(errorText(e));
-    } finally {
-      setBusy(false);
-      load();
-      onChange();
-    }
-  };
+    });
   // The owner checked the Trakt website and the item is not there: it may be written again.
   const release = async (h: HoldView) => {
     if (!window.confirm(`確定 Trakt 上沒有「${h.item}」？重新開放後，下次產生差異會再寫一次。`)) return;
-    setBusy(true);
-    try {
+    return run(async () => {
       await api.releaseHold(h.hold.id);
       setMsg(`已重新開放：${h.item}。到作品頁產生差異，看過再確認。`);
-    } catch (e) {
-      setMsg(errorText(e));
-    } finally {
-      setBusy(false);
-      load();
-      onChange();
-    }
+    });
   };
-  const discard = async (planId: number) => {
-    setBusy(true);
-    try {
-      await api.discardPlan(planId);
-    } catch (e) {
-      setMsg(errorText(e));
-    } finally {
-      setBusy(false);
-      load();
-      onChange();
-    }
-  };
+  const discard = (planId: number) => run(() => api.discardPlan(planId));
 
   return (
     <div className="flex flex-col gap-4">

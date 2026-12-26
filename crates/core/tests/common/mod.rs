@@ -22,22 +22,19 @@ use chrono::Utc;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub type Hook = Box<dyn FnOnce() + Send>;
 
 pub const OWNER: &str = "uuid-owner";
 
-#[derive(Default, Clone)]
-pub struct ShowData {
-    /// season -> [(episode, first_aired)]
-    pub seasons: BTreeMap<u32, Vec<(u32, Option<String>)>>,
-    pub status: Option<String>,
-}
+/// season -> [(episode, first_aired)]
+pub type Seasons = BTreeMap<u32, Vec<(u32, Option<String>)>>;
 
 #[derive(Default, Clone)]
 pub struct State {
-    pub shows: HashMap<u64, ShowData>,
+    pub shows: HashMap<u64, Seasons>,
     /// every play ever added: (show, season, episode, watched_at)
     pub history: Vec<(u64, u32, u32, Option<String>)>,
     /// plays added while reads lag: on Trakt, not yet in read-backs
@@ -75,7 +72,7 @@ pub fn weekly(first: &str, n: u32) -> Vec<(u32, Option<String>)> {
 
 impl Fake {
     pub fn add_show(&self, id: u64, seasons: Vec<(u32, Vec<(u32, Option<String>)>)>) {
-        self.st.lock().unwrap().shows.insert(id, ShowData { seasons: seasons.into_iter().collect(), status: None });
+        self.st.lock().unwrap().shows.insert(id, seasons.into_iter().collect());
     }
 
     pub fn hook(&self, prefix: &str, method: Method, f: impl FnOnce() + Send + 'static) {
@@ -213,8 +210,8 @@ impl Fake {
                 let v: Vec<Value> = st
                     .shows
                     .get(&id)
-                    .map(|s| {
-                        s.seasons
+                    .map(|seasons| {
+                        seasons
                             .iter()
                             .map(|(n, eps)| json!({"number": n, "episodes": eps.iter().map(|(e, a)| json!({"number": e, "first_aired": a})).collect::<Vec<_>>()}))
                             .collect()
@@ -224,7 +221,7 @@ impl Fake {
             }
             ["shows", id] => {
                 let id: u64 = id.parse().unwrap();
-                json_response(200, json!({"ids": {"trakt": id}, "status": st.shows.get(&id).and_then(|s| s.status.clone())}))
+                json_response(200, json!({"ids": {"trakt": id}, "status": null}))
             }
             ["shows", id, "progress", "watched"] => {
                 let id: u64 = id.parse().unwrap();
@@ -301,6 +298,11 @@ pub fn world() -> World {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("t.sqlite3");
     let db = Db::open(&path).unwrap();
+    store::set_account(&db, Some((OWNER, "owner"))).unwrap();
+    world_with_db(dir, path, db)
+}
+
+pub fn world_with_db(dir: tempfile::TempDir, path: PathBuf, db: Db) -> World {
     let fake = Arc::new(Fake::default());
     fake.st.lock().unwrap().users.insert("AT".into(), (OWNER.into(), "owner".into()));
     let f2 = fake.clone();
@@ -308,7 +310,6 @@ pub fn world() -> World {
     let net = Arc::new(Net { rec: http.clone(), lose: Mutex::new(vec![]) });
     let secrets = Arc::new(MemoryStore::default());
     secrets.set(TOKEN_KEY, &token("AT")).unwrap();
-    store::set_account(&db, Some((OWNER, "owner"))).unwrap();
     let trakt = Trakt::new(net.clone(), secrets.clone(), "cid", "").unpaced();
     World { dir, path, db, http, net, fake, secrets, trakt }
 }
@@ -412,6 +413,110 @@ pub fn rated_show(w: &World, id: u64, seasons: u32, show_rating: Option<u8>) {
     if let Some(r) = show_rating {
         w.fake.st.lock().unwrap().show_ratings.insert(id, r);
     }
+}
+
+/// What happens to the first POST that sets the show rating to the value.
+#[derive(Clone, Copy)]
+pub enum Act {
+    /// Trakt answers this status and stores nothing
+    Fail(u16),
+    /// Trakt stores it, then the reply is lost
+    LoseReply,
+    /// a 201 whose body cannot be read (cut off); Trakt stored nothing
+    Unreadable201,
+    /// Respond without storing anything.
+    Body(u16, &'static str),
+    /// The owner rates a season after this write, before read-back.
+    ThenRateSeason(u32, u8),
+}
+
+struct OnShowRating {
+    fake: Arc<Fake>,
+    value: u64,
+    act: Act,
+    once: AtomicBool,
+}
+
+impl Http for OnShowRating {
+    fn send(&self, r: &Request) -> anyhow::Result<Response> {
+        let body = r.body.as_ref().unwrap_or(&Value::Null);
+        let hit = r.method == Method::Post
+            && r.url.ends_with("/sync/ratings")
+            && body["shows"][0].get("seasons").is_none()
+            && body["shows"][0]["rating"].as_u64() == Some(self.value)
+            && self.once.swap(false, Ordering::SeqCst);
+        if !hit {
+            return Ok(self.fake.answer(r));
+        }
+        match self.act {
+            Act::Fail(code) => Ok(json_response(code, json!({"error": "fake"}))),
+            Act::LoseReply => {
+                self.fake.answer(r);
+                anyhow::bail!("connection reset (fake: reply lost after Trakt stored the write)")
+            }
+            Act::Unreadable201 => Ok(Response { status: 201, headers: vec![], body: r#"{"not_found":{"shows":["#.into() }),
+            Act::Body(code, b) => Ok(Response { status: code, headers: vec![], body: b.into() }),
+            Act::ThenRateSeason(season, v) => {
+                let resp = self.fake.answer(r);
+                let show = body["shows"][0]["ids"]["trakt"].as_u64().unwrap();
+                self.fake.st.lock().unwrap().season_ratings.insert((show, season), v);
+                Ok(resp)
+            }
+        }
+    }
+}
+
+pub fn show_rating_client(fake: &Arc<Fake>, secrets: &Arc<MemoryStore>, value: u64, act: Act) -> Trakt {
+    Trakt::new(Arc::new(OnShowRating { fake: fake.clone(), value, act, once: AtomicBool::new(true) }), secrets.clone(), "cid", "").unpaced()
+}
+
+pub fn on_show_rating(w: &World, value: u64, act: Act) -> Trakt {
+    show_rating_client(&w.fake, &w.secrets, value, act)
+}
+
+/// Prepare and live-confirm whatever the work needs now, if anything.
+pub fn try_sync(db: &Db, t: &Trakt, work: i64) {
+    if let Prepared::Plan { plan } = sync::prepare_plan(db, t, work).unwrap() {
+        let _ = confirm_live(db, t, &plan);
+    }
+}
+
+pub fn show_hold(db: &Db, show: u64) -> Option<store::Hold> {
+    store::holds(db).unwrap().into_iter().find(|h| h.item == "rating:show" && h.trakt_id == show)
+}
+
+/// The owner checked Trakt, found the show rating is not there, and pressed
+/// "重新開放寫入" on it.
+pub fn release_show(db: &Db, show: u64) {
+    let h = show_hold(db, show).unwrap_or_else(|| panic!("show {show} has a show-rating hold"));
+    gate::release_hold(db, h.id).unwrap();
+}
+
+pub fn show_rated_5(id: u64, seasons: u32) -> (World, i64) {
+    mapped_rated_show(id, seasons, 5)
+}
+
+pub fn mapped_rated_show(id: u64, seasons: u32, rating: u8) -> (World, i64) {
+    let w = world();
+    rated_show(&w, id, seasons, Some(rating));
+    let work = w.work(id as i64, 12, "2019-01-06");
+    w.map(work, id, 1, 1);
+    live_on(&w.db);
+    show_rating_on(&w.db);
+    (w, work)
+}
+
+/// The next round: the owner sets 7 on the website, rates S1 9 in the app
+/// (the app's first real overwrite this round), then removes it. The
+/// restore must put back 7.
+pub fn next_round_restores_7(w: &World, db: &Db, work: i64, show: u64) {
+    w.fake.st.lock().unwrap().show_ratings.insert(show, 7);
+    rate(db, work, Some(9));
+    try_sync(db, &w.trakt, work);
+    assert_eq!(w.fake.show_rating(show), Some(9), "this round's first overwrite");
+    rate(db, work, None);
+    try_sync(db, &w.trakt, work);
+    assert_eq!(w.fake.show_rating(show), Some(7), "7 was there right before this round's first overwrite");
 }
 
 pub struct Cat {

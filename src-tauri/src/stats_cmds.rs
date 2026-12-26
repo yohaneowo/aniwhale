@@ -1,6 +1,4 @@
-//! Phase 3b: the 統計 page's commands. Everything is computed in
-//! `anime_core::stats` (tested there); this file only reads the database,
-//! the snapshot and the owner's zone, and opens the website for a member.
+//! 統計 page commands backed by `anime_core::stats`.
 //! None of these commands writes to Trakt or to a guarded table: the
 //! refresh writes the `cache` table only, which stays open while Trakt is
 //! being written to, so none of them is refused while sending.
@@ -12,6 +10,7 @@
 //! database's IMMEDIATE transaction, `anime_core::stats::Session`) is never
 //! held at the same time.
 
+use crate::commands::err;
 use crate::state::AppState;
 use anime_core::danmaku::site;
 use anime_core::stats::{self, Dashboard, Range, Refresh, Scope};
@@ -21,17 +20,11 @@ use tauri::{AppHandle, State};
 
 type R<T> = Result<T, String>;
 
-fn err(e: anyhow::Error) -> String {
-    format!("{e:#}")
-}
-
 /// The dashboard and what the page needs around it.
 #[derive(Serialize)]
 pub struct StatsView {
     pub dashboard: Dashboard,
-    /// the owner is a member of the website (phase 3c: logged in and `/me`
-    /// confirmed whose the token is — `member_cmds::is_member`); the page
-    /// shows 「開啟 MovieHub 看完整統計」 only then
+    /// Show 「開啟 MovieHub 看完整統計」 only to confirmed members.
     pub member: bool,
     pub moviehub_url: String,
 }

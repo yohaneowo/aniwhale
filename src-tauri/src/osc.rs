@@ -1,10 +1,8 @@
-//! Phase 3 OSC (owner 2026-11-29): the control bar mpv draws is the app's
-//! own script (`mpv-config/scripts/aniwhale.lua`, shipped next to the
-//! program). This module is the app's side of it.
+//! App-side IPC for the control bar in `mpv-config/scripts/aniwhale.lua`.
 //!
 //! * [`config_dir`]: the folder mpv is started with (`--config-dir`), so
 //!   only the app's configuration is read, never the user's mpv.conf or a
-//!   `portable_config` next to mpv.exe. Fix 1 (review H2): a release build
+//!   `portable_config` next to mpv.exe. A release build
 //!   takes only the folder next to the program (or the one named by
 //!   `ANIME_DESKTOP_MPV_CONFIG`), and only when every file the bar needs is
 //!   there ([`REQUIRED`]); the source tree is a candidate in a development
@@ -17,9 +15,8 @@
 //!   JSON message whenever any of it changes.
 //! * [`Bar`]: what the bar asks for, received by the thread that follows
 //!   mpv's IPC as `client-message`. That thread must not wait for anything.
-//!   Fix 1 (review H1): it no longer starts a thread per message. Each
-//!   message is checked first ([`Request::parse`]: a known name, the exact
-//!   number of arguments, short ones, numbers that are numbers), then put
+//!   [`Request::parse`] checks names, argument counts and lengths. Style
+//!   values are parsed later by the worker. Each accepted request goes
 //!   on the play's own bounded queue ([`Queue`]: duplicate requests are
 //!   folded where safe, more than [`QUEUE_CAPACITY`] pending or more
 //!   than [`RATE_PER_SECOND`] accepted in a second are dropped), and one
@@ -28,16 +25,8 @@
 //!   one-play-per-source rule, the leases, ending what plays now) in
 //!   `media_cmds::play_local` / `play_cache_item`; what cannot be done is
 //!   said on the video (mpv's OSD) instead of failing silently — with the
-//!   `now` lock released first (it was held through the IPC call before).
-//!   Fix 2 (review 2, H1): the play's end could slip between the worker's
-//!   check of the closed flag and its wait, and the one wake-up was lost —
-//!   a worker per ended play left behind. The closed flag now lives under
-//!   the queue's own mutex ([`Queue::closed`]): closing takes the lock,
-//!   clears what still waits, then notifies; the worker checks and waits in
-//!   one step (`Condvar::wait_while`), so no wake-up can fall between. The
-//!   follower closes the bar before the play's end and, once the end is
-//!   done, waits for the worker to be gone ([`Bar::end`]); every app
-//!   counts its live workers ([`Workers`]).
+//!   `now` lock released before IPC. The follower closes the queue before
+//!   ending the play and waits for the worker afterward.
 //! * [`S_UPSCALE`]: the remembered 超分辨率 choice (off / standard / high);
 //!   the shaders themselves are applied by the script.
 
@@ -48,7 +37,7 @@ use anime_core::gate;
 use anime_core::media;
 use anime_core::player;
 use anime_core::store;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -174,12 +163,11 @@ pub struct OscState {
 /// The episodes of a work for the bar: 1 … the work's count (or the highest
 /// episode anything knows), capped at [`MAX_EPISODE`], each with whether it was watched, plays now,
 /// and has a source (a local file, or a cache item — finished or not).
-pub fn episodes_of(st: &AppState, db: &anime_core::db::Db, work_id: i64, playing: Option<u32>) -> Result<Vec<Episode>> {
+pub fn episodes_of(db: &anime_core::db::Db, work_id: i64, playing: Option<u32>) -> Result<Vec<Episode>> {
     let work = store::work(db, work_id)?;
     let files = store::files_of_work(db, work_id)?;
     let items = media::bt_items_of_work(db, work_id)?;
     let watched = store::watched_episodes(db, work_id)?;
-    let _ = st;
     let sources: BTreeSet<_> = files.iter().filter_map(|f| f.episode).chain(items.iter().filter_map(|i| i.episode)).collect();
     let max_known = sources.last().into_iter().chain(watched.last()).copied().chain(playing).max().unwrap_or(0);
     let n = work.eps.unwrap_or(0).max(max_known).min(MAX_EPISODE);
@@ -206,7 +194,7 @@ pub fn upscale_of(db: &anime_core::db::Db) -> String {
 pub fn state_of(st: &AppState, id: u64) -> Option<OscState> {
     let now = st.now.lock().unwrap().clone().filter(|n| n.id == id)?;
     let db = st.db().ok()?;
-    let episodes = now.work_id.and_then(|w| episodes_of(st, &db, w, now.episode).ok()).unwrap_or_default();
+    let episodes = now.work_id.and_then(|w| episodes_of(&db, w, now.episode).ok()).unwrap_or_default();
     let next = next_of(&episodes, now.episode);
     let style = db.setting(media::S_DANMAKU_STYLE).ok().flatten().and_then(|s| serde_json::from_str::<Style>(&s).ok()).unwrap_or_default().clamped();
     Some(OscState {
@@ -619,10 +607,7 @@ fn run(st: &AppState, id: u64, r: Request) {
 /// Remember the 超分辨率 choice (the script applied the shaders already).
 /// Only the setting is written; refused while Trakt is written to, like
 /// every change (the choice still holds for this play).
-pub fn set_upscale(st: &AppState, id: u64, mode: &str) -> Result<()> {
-    if !UPSCALE_MODES.contains(&mode) {
-        bail!("不認得的超分辨率選項：{mode}");
-    }
+fn set_upscale(st: &AppState, id: u64, mode: &str) -> Result<()> {
     let db = st.db()?;
     gate::ensure_idle(&db)?;
     db.set_setting(S_UPSCALE, mode)?;
@@ -644,7 +629,6 @@ pub fn play_episode(st: &AppState, id: u64, ep: u32) -> Result<()> {
     let _adm = gate::admit_media(&db, Duration::from_secs(5))?;
     // A page start can replace the originating play while this worker waits.
     let work_id = st.now.lock().unwrap().as_ref().filter(|n| n.id == id).and_then(|n| n.work_id).context("這次播放已經結束，或不知道是哪部作品")?;
-    gate::ensure_idle(&db)?;
     if let Some(f) = store::files_of_work(&db, work_id)?.into_iter().find(|f| f.episode == Some(ep)) {
         media_cmds::play_local(st, &db, f.id)?;
     } else {

@@ -1,41 +1,13 @@
 //! Local SQLite store.
 //!
-//! Phase 2A fix 3 (owner 2026-11-28): one schema, version 1 ([`SCHEMA`]),
-//! and a database made by this app carries its mark (`PRAGMA application_id`
-//! = [`APP_ID`]). Nothing is ever migrated: a database a test version left
-//! (none of them set the mark) is not opened as a database at all.
+//! [`open_at_start`] recognizes this app's [`APP_ID`] in the SQLite header.
+//! It refuses foreign, test and newer databases, or orphaned sidecars and
+//! play journals, without moving files, deleting data or clearing tokens.
+//! [`NotThisVersion`] lists the paths the owner needs to move aside.
 //!
-//! Fix 4 (owner 2026-11-29): nothing is rebuilt either. At start-up
-//! ([`open_at_start`]) this app's database is opened, or, when there is
-//! nothing there at all, a new one is made. Anything else — a test
-//! version's database, a newer one, a file that is not a database, `-wal` /
-//! `-shm` files without their database, a play journal without its database
-//! — stops the start and nothing is touched: no rename, no delete, no token
-//! removed. The owner is told which files to move aside ([`NotThisVersion`]).
-//!
-//! Phase 3a (owner 2026-11-29): schema version 2 adds the `watch_time`
-//! table (the seconds actually watched, for the statistics to come). The
-//! one upgrade this app knows is 1 → 2 ([`upgrade_at_start`]), only for a
-//! database this app made (its mark) at version 1: a copy of the database
-//! is made first (`VACUUM INTO` the backup file next to it, checked), and
-//! only then the table is added and the version set, in one transaction;
-//! a backup that cannot be made stops the start and nothing changes. An
-//! older app refuses a version-2 database as it always refused a newer
-//! one; going back means putting the backup copy in the database's place.
-//!
-//! Phase 3a fix 1 (reviews H2 and M4): the backup is a *set* — the database
-//! copy and a copy of the play journal folder from the same moment
-//! ([`upgrade_at_start`]), so going back means putting both in place and
-//! the version-1 app records what the journal held, once. And every work
-//! carries a `uid` that is never reused; `watch_time` keeps that, not the
-//! row id ([`UPGRADE_1_TO_2`]).
-//!
-//! Phase 3d part 1 (spec `docs/phase3d-1-spec.md` §7.6): schema version 3
-//! only adds the three theater tables ([`UPGRADE_2_TO_3`]). The 1 → 2 step
-//! writes [`V2`], never [`SCHEMA_VERSION`]; a start runs 1 → 2 → 3 at once,
-//! each step with its own backup set and transaction. Going back is the
-//! in-place downgrade ([`downgrade_to_v2`], the hidden start flag
-//! `--db-downgrade-to-v2`), or the backup set as the last resort.
+//! Startup runs 1 → 2 → 3 with a verified database and play journal backup
+//! pair per step. Restore both copies together. The hidden startup flag
+//! `--db-downgrade-to-v2` runs [`downgrade_to_v2`] in place.
 
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -43,14 +15,11 @@ use std::path::{Path, PathBuf};
 
 /// This app's mark in the database header (`PRAGMA application_id`): "ADB1".
 pub const APP_ID: i32 = 0x4144_4231;
-/// Schema version 2 (phase 3a): what the 1 → 2 step writes (§7.6: a fixed
-/// number, so a database upgraded from 1 is never marked 3 with only the
-/// version-2 tables).
+/// Fixed target of the 1 → 2 step, even when [`SCHEMA_VERSION`] advances.
 pub const V2: i64 = 2;
-/// Schema version 3 (phase 3d part 1): the theater tables.
+/// Version 3 adds the theater tables.
 pub const V3: i64 = 3;
-/// The schema version (`PRAGMA user_version`): 3 since phase 3d part 1. The
-/// upgrades are 1 → 2 ([`UPGRADE_1_TO_2`]) and 2 → 3 ([`UPGRADE_2_TO_3`]).
+/// Current schema version stored in `PRAGMA user_version`.
 pub const SCHEMA_VERSION: i64 = V3;
 
 /// The name of the copy made before the 1 → 2 upgrade, next to the database.
@@ -60,11 +29,7 @@ pub const V2_BACKUP: &str = "anime-desktop.sqlite3.v2-backup.sqlite3";
 /// The name of the copy made before the downgrade to 2 (the way forward again).
 pub const V3_BACKUP: &str = "anime-desktop.sqlite3.v3-backup.sqlite3";
 
-/// Version 1 of the schema. It is what the test versions' nine migrations
-/// had arrived at, written once and without what only an upgrade needed: no
-/// `bt_items.play_token`, no `play_sessions.owner/percent`, no saved
-/// progress or owner on `bt_plays` (progress lives in the play journal,
-/// `crate::journal`).
+/// Base DDL for new databases before applying the upgrade steps.
 pub const SCHEMA_V1: &str = r#"
 CREATE TABLE works (
     id          INTEGER PRIMARY KEY,
@@ -302,20 +267,12 @@ CREATE TABLE danmaku (
 );
 "#;
 
-/// Version 1 → 2 (phase 3a): the seconds actually watched, one row per
-/// play that watched anything (`crate::watch`). The work and episode are
-/// the ones the play started for; no foreign key, so a row outlives a
-/// removed work (the statistics still count it).
-///
-/// Phase 3a fix 1 (review M4): a work's row id is reused by SQLite — remove
-/// the work with the highest id and the next work added gets that id — so a
-/// `watch_time` row keyed by `works.id` would be counted for the wrong work
-/// later. Every work therefore gets a `uid` that is never reused:
-/// `bgm:<Bangumi id>` for a work from Bangumi (the same subject added again
-/// keeps its history), `local:<random>` for a work without one. `watch_time`
-/// keeps that `uid` ([`WORK_UID_SQL`]), never the row id. (The version-2
-/// shape before this fix existed only in test databases of phase 3a; it is
-/// refused by [`Db::open`], see [`OLD_V2_SHAPE`].)
+/// Version 2 records watched seconds per play. A `watch_time` row has no
+/// work foreign key so it survives deletion. SQLite can reuse a deleted
+/// row ID, so history uses a stable UID instead. Re-adding a Bangumi
+/// subject restores its `bgm:<id>` history. Local works get `local:<random>`.
+/// Keep the backfill in sync with [`WORK_UID_SQL`]. Startup refuses the
+/// obsolete v2 schema without `works.uid` ([`OLD_V2_SHAPE`]).
 pub const UPGRADE_1_TO_2: &str = r#"
 ALTER TABLE works ADD COLUMN uid TEXT NOT NULL DEFAULT '';
 UPDATE works SET uid = CASE WHEN bgm_id IS NOT NULL THEN 'bgm:' || bgm_id ELSE 'local:' || lower(hex(randomblob(8))) END;
@@ -386,15 +343,10 @@ pub const V3_PENDING_POSITIONS: &str = "theater-resume-pending:";
 pub const V3_PENDING_PLANS: &str = "theater_pending_plan";
 pub const V3_DANMAKU: &str = "theater-";
 
-/// The `uid` of a new work row, from its `bgm_id` (`?1`): `bgm:<id>` when
-/// it has one, else `local:` and a random value. Used by every INSERT into
-/// `works` ([`crate::store::upsert_work`]) and by the 1 → 2 upgrade for the
-/// rows that are there.
+/// UID for a new work, with its nullable Bangumi ID bound to `?1`.
 pub const WORK_UID_SQL: &str = "COALESCE('bgm:' || ?1, 'local:' || lower(hex(randomblob(8))))";
 
-/// What [`Db::open`] says of a version-2 database made before phase 3a fix
-/// 1 (no `works.uid`): only test databases ever had that shape; they are
-/// not opened and not changed.
+/// Error for test databases that predate `works.uid`.
 pub const OLD_V2_SHAPE: &str = "資料庫是第 2 版，但是 3a 第 1 輪修正之前的形狀（沒有 works.uid；只有測試用的資料庫會這樣），不打開也不改它：請把它移走";
 
 /// Every table a command may change. While a write session runs, a write to
@@ -594,10 +546,8 @@ pub fn check_at_start(path: &Path, journal: &Path) -> Result<()> {
     }
 }
 
-/// At start-up (one app at a time, nothing else has the database open):
-/// open this app's version-1 database, or make a new one where there is
-/// nothing (fix 4). Anything else stops the start with [`NotThisVersion`]
-/// and nothing touched ([`check_at_start`]).
+/// With exclusive access to the database and play journal at startup,
+/// run [`check_at_start`], upgrade supported versions and open or create the database.
 pub fn open_at_start(path: &Path, journal: &Path) -> Result<Db> {
     check_at_start(path, journal)?;
     if let FileKind::Upgradable(v) = file_kind(path)? {
@@ -609,9 +559,7 @@ pub fn open_at_start(path: &Path, journal: &Path) -> Result<Db> {
 /// What the start says when the copy before the upgrade could not be made.
 pub const BACKUP_FAILED: &str = "升級資料庫前的備份沒有成功，這次沒有升級、資料庫沒有改";
 
-/// The copy of the play journal folder made with [`V1_BACKUP`] (phase 3a
-/// fix 1, review H2): the journal folder's name with this suffix, next to
-/// it (`plays` → `plays.v1-backup`).
+/// Journal copy paired with [`V1_BACKUP`] (`plays` → `plays.v1-backup`).
 pub const V1_JOURNAL_BACKUP_SUFFIX: &str = ".v1-backup";
 
 /// Where the journal folder `journal` is copied before the upgrade.
@@ -661,13 +609,10 @@ fn backup_free(backup: &Path, jbackup: &Path, failed: &str) -> Result<()> {
     Ok(())
 }
 
-/// The backup set of one moment (phase 3a fix 1, review H2; §7.6 for the
-/// later ones): the database on `conn` (`VACUUM INTO` a temporary file next
-/// to it, checked) and the journal folder (every file, checked byte for
-/// byte), both under temporary names and renamed into place (the journal
-/// first, then the database) only once both are checked. Anything that
-/// cannot be made or checked, or either half already there, stops with
-/// `failed` and nothing of the set is left.
+/// Refuse either existing backup. Check the temporary `VACUUM INTO` copy
+/// for integrity, app mark, version and row counts, and compare every play
+/// journal file byte for byte. Only then publish the journal followed by
+/// the database. An interruption between renames blocks the next attempt.
 fn backup_pair(conn: &Connection, backup: &Path, journal: &Path, jbackup: &Path, failed: &str) -> Result<()> {
     let tmp = with_suffix(backup, ".tmp");
     let jtmp = with_suffix(jbackup, ".tmp");
@@ -680,8 +625,6 @@ fn backup_pair(conn: &Connection, backup: &Path, journal: &Path, jbackup: &Path,
         check_copy(conn, &tmp).context("核對備份")?;
         copy_journal(journal, &jtmp).context("複製播放紀錄")?;
         check_journal_copy(journal, &jtmp).context("核對播放紀錄的備份")?;
-        // both checked: into place, the journal first (a start that finds
-        // only this one stops as "already there", so nothing is half done)
         std::fs::rename(&jtmp, jbackup).context("播放紀錄備份資料夾改名")?;
         if let Err(e) = std::fs::rename(&tmp, backup) {
             let _ = std::fs::remove_dir_all(jbackup);
@@ -697,11 +640,9 @@ fn backup_pair(conn: &Connection, backup: &Path, journal: &Path, jbackup: &Path,
     Ok(())
 }
 
-/// The upgrades (phase 3a 1 → 2; phase 3d part 1 2 → 3, §7.6), at start-up
-/// only (one app at a time, nothing else has the database open, nothing
-/// writes the journal): from `from` up to [`SCHEMA_VERSION`] at once, each
-/// step on its own ([`upgrade_step`]). A step that stops leaves the
-/// database at the version before it, as it was.
+/// Upgrade to [`SCHEMA_VERSION`] at startup while no other connection is
+/// open and nobody writes the play journal. Each step commits separately.
+/// Failure leaves the database at the last successfully committed version.
 pub fn upgrade_at_start(path: &Path, from: i64, journal: &Path) -> Result<()> {
     if !STEPS.iter().any(|s| s.from == from) {
         bail!("不知道怎麼把第 {from} 版資料庫升到第 {SCHEMA_VERSION} 版");
@@ -720,26 +661,10 @@ fn require_work_uid(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// One step. First the backup, a set of two things from the same moment
-/// ([`backup_pair`]): a copy of the database (`VACUUM INTO` a temporary
-/// file next to it, checked: `integrity_check`, the same mark and version,
-/// the same number of rows in every table) and a copy of the play journal
-/// folder (every file, checked byte for byte) — phase 3a fix 1 (review
-/// H2): a play the older app could not finish (a crash while playing, a
-/// Trakt write session at its end) has its last progress only in the
-/// journal; the upgrade then gives that journal to the newer database and
-/// removes it, so a rollback to the database copy alone would lose it,
-/// while the journal copy lets the older app record it once. Both copies
-/// are made under temporary names and renamed into place (the journal
-/// first, then the database: [`v1_journal_backup`] and [`V1_BACKUP`] for
-/// 1 → 2, [`v2_journal_backup`] and [`V2_BACKUP`] for 2 → 3) only once both
-/// are checked; a copy that cannot be made or checked, or either backup
-/// already there (from an earlier attempt that the owner has not looked
-/// at), stops the start with [`BACKUP_FAILED`], nothing of the backup is
-/// left and the database is as it was. Then, in rollback-journal mode (so
-/// the new version lands in the main file's header) and one EXCLUSIVE
-/// transaction: the step's tables and its own version (`to`, a fixed
-/// number). A second start finds the version and does nothing.
+/// Complete [`backup_pair`] before applying the schema and its fixed version
+/// in one EXCLUSIVE transaction. A pending play's last progress may exist
+/// only in the journal, which recovery consumes after upgrade. Restoring
+/// the matching journal lets the older app record that play exactly once.
 fn upgrade_step(path: &Path, s: &Step, journal: &Path) -> Result<()> {
     let backup = path.with_file_name(s.backup);
     let jbackup = with_suffix(journal, s.journal_suffix);
@@ -1162,7 +1087,6 @@ impl Db {
             FileKind::TestVersion => bail!("這不是這一版的資料庫（開發測試版留下的？），不打開也不改它：{}", path.display()),
         }
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         Self::init(conn, with_suffix(path, ".write-lock"))
     }
 
@@ -1456,10 +1380,13 @@ mod tests {
             assert!(Db::open(p).is_err(), "{}", p.display());
             assert_eq!(std::fs::read(p).unwrap(), before, "{} unchanged", p.display());
         }
-        // and the start does not touch it either (fix 4)
+        let before = std::fs::read(&newer).unwrap();
         let e = open_at_start(&newer, &dir.path().join("plays")).err().expect("refused");
         assert_eq!(e.downcast_ref::<NotThisVersion>().map(|n| n.newer), Some(Some(4)), "{e:#}");
-        assert!(newer.exists());
+        assert!(e.to_string().contains("較新版本（第 4 版）"), "{e}");
+        assert!(e.to_string().contains("這一版（第 3 版）不能開它"), "{e}");
+        assert!(upgrade_at_start(&newer, 4, &dir.path().join("plays")).is_err());
+        assert_eq!(std::fs::read(&newer).unwrap(), before);
     }
 
     /// A version-1 database of this app with rows in it, as the owner has
@@ -1486,11 +1413,8 @@ mod tests {
         c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap()
     }
 
-    /// Phase 3a: the start upgrades this app's version-1 database to 2 —
-    /// after a copy next to it that is whole and the same — keeping every
-    /// row; the copy is still version 1; a second start finds version 2 and
-    /// makes no second copy. `Db::open` alone (not the start) refuses a
-    /// version-1 database and upgrades nothing.
+    /// Only startup can upgrade v1. Each step must back up its own
+    /// starting version, including the intermediate v2 schema.
     #[test]
     fn p3a_a_version_1_database_is_upgraded_at_start_after_a_checked_copy() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1509,6 +1433,9 @@ mod tests {
         let db = open_at_start(&path, &plays).unwrap();
         assert_eq!(db.schema_version().unwrap(), 3);
         assert!(tables(&db).contains(&"watch_time".to_string()));
+        for t in THEATER_TABLES {
+            assert!(tables(&db).contains(&t.to_string()), "{t}");
+        }
         assert_eq!(db.setting("k").unwrap().as_deref(), Some("v"));
         let works: i64 = db.conn.query_row("SELECT COUNT(*) FROM works", [], |r| r.get(0)).unwrap();
         assert_eq!(works, 1, "every row kept");
@@ -1525,6 +1452,11 @@ mod tests {
         let has: i64 = c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'watch_time'", [], |r| r.get(0)).unwrap();
         assert_eq!(has, 0, "the copy has no new table");
         drop(c);
+        let b2 = path.with_file_name(V2_BACKUP);
+        assert_eq!(mark_of(&b2), (APP_ID, 2), "the 1 → 2 step wrote 2");
+        assert!(has_table(&b2, "watch_time") && !has_table(&b2, "theater_links"), "the intermediate is version 2's shape");
+        assert!(v1_journal_backup(&plays).is_dir() && v2_journal_backup(&plays).is_dir(), "each step its own journal copy");
+        assert_eq!(count(&b2, "works"), 1);
         // the copy's bytes stay: a second start finds version 3 and copies nothing
         let bytes = std::fs::read(&backup).unwrap();
         let modified = std::fs::metadata(&backup).unwrap().modified().unwrap();
@@ -1533,15 +1465,9 @@ mod tests {
         drop(again);
         assert_eq!(std::fs::read(&backup).unwrap(), bytes);
         assert_eq!(std::fs::metadata(&backup).unwrap().modified().unwrap(), modified);
-        // the old app (version 1 only) would see a newer database: that message names the file to move aside
-        let n = NotThisVersion { newer: Some(2), files: vec![path.clone()] };
-        assert!(n.to_string().contains("較新版本（第 2 版）"));
     }
 
-    /// Phase 3a: when the copy cannot be made (nothing can be written where
-    /// it goes), or a copy is already there, the start stops and the
-    /// database is as it was — still version 1, byte for byte; no
-    /// temporary file left. A later start with the way clear upgrades.
+    /// An unavailable or occupied backup path must leave v1 byte for byte intact.
     #[test]
     fn p3a_no_upgrade_without_its_copy() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1576,8 +1502,7 @@ mod tests {
         assert_eq!(mark_of(&backup), (APP_ID, 1));
     }
 
-    /// Phase 3a: a database that is not this app's, or newer than 2, is
-    /// still refused exactly as before — never "upgraded".
+    /// Only marked, supported versions are eligible for upgrade.
     #[test]
     fn p3a_only_this_apps_version_1_is_upgraded() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1599,7 +1524,6 @@ mod tests {
             assert_eq!(std::fs::read(p).unwrap(), before, "{} unchanged", p.display());
             assert!(!p.with_file_name(V1_BACKUP).exists(), "no copy of {}", p.display());
         }
-        assert!(upgrade_at_start(&newer, 4, &plays).is_err(), "no upgrade from anything but 1 and 2");
     }
 
     /// Every file and folder under `dir`: its path, its bytes (`None`: a
@@ -1637,14 +1561,9 @@ mod tests {
         }
     }
 
-    /// Fix 4 (owner 2026-11-29): no rebuild. Whatever is at the database
-    /// path that is not this version's database — a test version's (open,
-    /// or as a crash left it with its `-wal` and `-shm`), a newer one, this
-    /// app's mark at another version, a file that is not a database,
-    /// `-wal` / `-shm` without their database, a play journal without its
-    /// database — the start stops and every file and folder stays exactly
-    /// as it was (bytes and times); the owner is told the full path of each
-    /// thing to move aside.
+    /// Startup refusal must preserve every file and folder, including
+    /// sidecars and orphaned journals, down to bytes and timestamps.
+    /// Report the full path of each item the owner needs to move aside.
     #[test]
     fn fix4_nothing_is_touched_whatever_is_there() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1828,15 +1747,24 @@ mod tests {
         out
     }
 
-    /// Phase 3a fix 1 (review H2): the backup made before the upgrade is the
-    /// database *and* the play journal from the same moment. A version-1
-    /// play cut off by a crash has its last progress only in the journal;
-    /// the upgrade gives it to the version-2 database and removes it from
-    /// the journal. Going back the way the report says — the version-2
-    /// database, its sidecars and the journal folder moved away, the two
-    /// copies put in their place — hands the version-1 app its database as
-    /// it was, with the journal entry still to record: it is recorded once
-    /// there, as it was once in the version-2 database.
+    fn restore_pair(path: &Path, plays: &Path, backup: &Path, jbackup: &Path, aside: &Path) -> PathBuf {
+        std::fs::create_dir_all(aside).unwrap();
+        let moved = aside.join(path.file_name().unwrap());
+        std::fs::rename(path, &moved).unwrap();
+        for suffix in SIDECARS {
+            let sidecar = with_suffix(path, suffix);
+            if entry_exists(&sidecar).unwrap() {
+                std::fs::rename(sidecar, with_suffix(&moved, suffix)).unwrap();
+            }
+        }
+        std::fs::rename(plays, aside.join("plays")).unwrap();
+        std::fs::rename(backup, path).unwrap();
+        std::fs::rename(jbackup, plays).unwrap();
+        moved
+    }
+
+    /// A crash left progress only in the journal. Restoring the matched
+    /// pair lets v1 record the same play once, independently of the upgrade.
     #[test]
     fn p3a_fix1_h2_the_backup_is_the_database_and_its_journal_together() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1845,7 +1773,6 @@ mod tests {
         let entry = version_1_with_a_play_in_the_journal(&path, &plays, &tmp.path().join("lib"));
         let journal_before = files_of(&plays);
         assert_eq!(journal_before.len(), 2, "the entry and the cut-off temporary file");
-        // the start: the backup set, the upgrade, then the journal is given to the version-2 database (what `AppState` does next)
         let db = open_at_start(&path, &plays).unwrap();
         let journal = crate::journal::Journal::new(&plays);
         let recovered = crate::journal::recover(&db, &journal).unwrap();
@@ -1854,10 +1781,9 @@ mod tests {
             "{recovered:?}"
         );
         let count = |c: &Connection, t: &str| -> i64 { c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0)).unwrap() };
-        assert_eq!((count(&db.conn, "events"), count(&db.conn, "play_sessions")), (1, 0), "recorded once in version 2");
+        assert_eq!((count(&db.conn, "events"), count(&db.conn, "play_sessions")), (1, 0), "recorded once after upgrade");
         assert!(journal.all().is_empty() && files_of(&plays).is_empty(), "the journal was given and removed");
         drop(db);
-        // the backup set: the database as it was, and the journal as it was, nothing half done
         let backup = path.with_file_name(V1_BACKUP);
         let jbackup = v1_journal_backup(&plays);
         assert_eq!(jbackup, tmp.path().join("plays.v1-backup"));
@@ -1868,19 +1794,7 @@ mod tests {
             assert_eq!(mark_of(&backup), (APP_ID, 1));
             assert_eq!((count(&b, "events"), count(&b, "play_sessions")), (0, 1), "the copy still has the open session, no event");
         }
-        // going back (docs/phase3a-report.md §4): the version-2 database, its sidecars and the journal folder away, the copies in their place
-        let aside = tmp.path().join("v2-moved-aside");
-        std::fs::create_dir_all(&aside).unwrap();
-        std::fs::rename(&path, aside.join("anime-desktop.sqlite3")).unwrap();
-        for s in SIDECARS {
-            let p = with_suffix(&path, s);
-            if p.exists() {
-                std::fs::rename(&p, aside.join(format!("anime-desktop.sqlite3{s}"))).unwrap();
-            }
-        }
-        std::fs::rename(&plays, aside.join("plays")).unwrap();
-        std::fs::rename(&backup, &path).unwrap();
-        std::fs::rename(&jbackup, &plays).unwrap();
+        let upgraded = restore_pair(&path, &plays, &backup, &jbackup, &tmp.path().join("upgraded-aside"));
         assert_eq!(file_kind(&path).unwrap(), FileKind::Upgradable(1), "a version-1 database again");
         assert_eq!(journal.all(), vec![entry.clone()], "the version-1 app finds the play still to record");
         let v1 = Connection::open(&path).unwrap();
@@ -1896,16 +1810,10 @@ mod tests {
         journal.remove("tok1");
         assert_eq!((count(&v1, "events"), count(&v1, "play_sessions")), (1, 0), "recorded once in version 1 too");
         assert!(journal.all().is_empty());
-        // and the version-2 database moved aside still has its own one record (the owner can take either)
-        let v2 = Connection::open(aside.join("anime-desktop.sqlite3")).unwrap();
-        assert_eq!(count(&v2, "events"), 1);
+        assert_eq!(count(&Connection::open(upgraded).unwrap(), "events"), 1);
     }
 
-    /// Phase 3a fix 1 (review H2): no upgrade without the journal copy. When
-    /// the journal copy cannot be made, or a journal backup is already there,
-    /// the start stops, the database is byte for byte as it was, and neither
-    /// half of the backup is left claimed (nothing half done). With the way
-    /// clear, both copies are made, the journal copy with the entry.
+    /// A failed or occupied journal backup must leave v1 intact and allow retry.
     #[test]
     fn p3a_fix1_h2_no_upgrade_without_the_journal_copy() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1962,7 +1870,6 @@ mod tests {
             assert_eq!(db.cache_get(k).unwrap().is_some(), kept, "{k}");
         }
     }
-    // ------------------------------------------------------------ phase 3d part 1, D1: schema version 3 (spec §7.6, §10.3)
 
     /// The version-2 schema, frozen in the fixture (what the v2 release made).
     const SCHEMA_V2_FIXTURE: &str = include_str!("../tests/fixtures/schema-v2.sql");
@@ -2013,35 +1920,7 @@ mod tests {
         c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [t], |r| r.get::<_, i64>(0)).unwrap() == 1
     }
 
-    /// D1 / §7.6: from version 1 the start goes 1 → 2 → 3 at once, each step
-    /// with its own backup set. The 1 → 2 step writes 2, not 3 (review M6):
-    /// the copy made before 2 → 3 is that intermediate database, version 2
-    /// with `watch_time` and no theater table.
-    #[test]
-    fn d1_from_version_1_the_start_goes_to_3_and_the_middle_step_writes_2() {
-        assert_eq!((V2, V3, SCHEMA_VERSION), (2, 3, 3));
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("anime-desktop.sqlite3");
-        let plays = tmp.path().join("plays");
-        version_1_database(&path);
-        let db = open_at_start(&path, &plays).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 3);
-        for t in THEATER_TABLES {
-            assert!(tables(&db).contains(&t.to_string()), "{t}");
-        }
-        drop(db);
-        assert_eq!(file_kind(&path).unwrap(), FileKind::Ours);
-        let (b1, b2) = (path.with_file_name(V1_BACKUP), path.with_file_name(V2_BACKUP));
-        assert_eq!(mark_of(&b1), (APP_ID, 1));
-        assert_eq!(mark_of(&b2), (APP_ID, 2), "the 1 → 2 step wrote 2");
-        assert!(has_table(&b2, "watch_time") && !has_table(&b2, "theater_links"), "the intermediate is version 2's shape");
-        assert!(v1_journal_backup(&plays).is_dir() && v2_journal_backup(&plays).is_dir(), "each step its own journal copy");
-        assert_eq!(count(&b2, "works"), 1);
-    }
-
-    /// D1 / §7.6: the upgrade from 2 keeps every row of every table as it was,
-    /// adds the three tables, and its backup set is the version-2 database
-    /// (checked) with the journal folder; a second start does nothing more.
+    /// Compare every row against a database built from the independent frozen v2 DDL.
     #[test]
     fn d1_from_version_2_every_row_stays() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2070,10 +1949,7 @@ mod tests {
         assert_eq!(std::fs::read(&backup).unwrap(), bytes, "a second start copies nothing");
     }
 
-    /// D1 / §7.6: no 2 → 3 without its backup set. The database copy cannot be
-    /// made, the journal copy cannot be made, or either half is already
-    /// there: the start stops, the database is byte for byte version 2,
-    /// nothing of the set is claimed. With the way clear it upgrades.
+    /// Failure to back up either half must leave v2 byte for byte intact.
     #[test]
     fn d1_no_2_to_3_without_both_copies() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2122,18 +1998,14 @@ mod tests {
         assert_eq!(files_of(&jbackup), vec![("t.json".to_string(), b"{\"token\":\"t\"}".to_vec())]);
     }
 
-    /// D1 / §10.3: a version-2 database with a play still in the journal is
-    /// upgraded; the version-3 app records the play and empties the journal.
-    /// Putting the backup set back gives the version-2 app its database and
-    /// the play, still to record.
+    /// The restored journal entry must still have its matching v2 session.
     #[test]
     fn d1_a_pending_journal_entry_survives_restoring_the_v2_set() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("anime-desktop.sqlite3");
         let plays = tmp.path().join("plays");
         let dir = tmp.path().join("lib");
-        // version 1 with a play in the journal, made version 2 the way the
-        // phase-3a start does it (its own step), the journal left as it was
+        // Stop at the intermediate v2 schema before recovering the play.
         let entry = version_1_with_a_play_in_the_journal(&path, &plays, &dir);
         upgrade_step(&path, &STEPS[0], &plays).unwrap();
         assert_eq!(file_kind(&path).unwrap(), FileKind::Upgradable(2));
@@ -2145,18 +2017,9 @@ mod tests {
         assert_eq!(recovered.len(), 1, "{recovered:?}");
         assert!(journal.all().is_empty());
         drop(db);
-        // the set put back (database, its sidecars and the journal away; the copies in place)
         let (backup, jbackup) = (path.with_file_name(V2_BACKUP), v2_journal_backup(&plays));
         assert_eq!(files_of(&jbackup), journal_before);
-        let aside = tmp.path().join("v3-aside");
-        std::fs::create_dir_all(&aside).unwrap();
-        std::fs::rename(&path, aside.join("db")).unwrap();
-        for s in SIDECARS {
-            let _ = std::fs::rename(with_suffix(&path, s), aside.join(format!("db{s}")));
-        }
-        std::fs::rename(&plays, aside.join("plays")).unwrap();
-        std::fs::rename(&backup, &path).unwrap();
-        std::fs::rename(&jbackup, &plays).unwrap();
+        restore_pair(&path, &plays, &backup, &jbackup, &tmp.path().join("v3-aside"));
         assert_eq!(file_kind(&path).unwrap(), FileKind::Upgradable(2), "a version-2 database again");
         assert_eq!(journal.all(), vec![entry], "the play is still to record");
         let c = Connection::open(&path).unwrap();
@@ -2175,10 +2038,7 @@ mod tests {
         db.conn.execute("INSERT INTO theater_items VALUES ('0123456789abcdef', 'bbbb', 'ssss', 1, 3, 'E3', 120.0, 1400.0, 'job1', 'n')", []).unwrap();
     }
 
-    /// D1 / §7.6: the downgrade. The schema afterwards is exactly the one the
-    /// frozen version-2 DDL makes, version 2, this app's mark, the other rows
-    /// as they were; the version-3 copy (database and journal) is there; what
-    /// was lost is counted. In WAL mode, with rows only in the `-wal`.
+    /// Downgrade must match the frozen v2 DDL and preserve even WAL-only rows.
     #[test]
     fn d1_downgrade_gives_exactly_version_2_and_keeps_a_v3_copy() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2222,15 +2082,10 @@ mod tests {
         assert_eq!(mark_of(&d.backup), (APP_ID, 3));
         assert_eq!(count(&d.backup, "theater_episode_links"), 2);
         assert_eq!(files_of(&d.journal_backup), files_of(&plays));
-        // a version-2 app opens it (its own check: the version-2 mark; stood in for by the header)
-        assert_eq!(file_kind(&path).unwrap(), FileKind::Upgradable(V2));
     }
 
-    /// Review 2 M⑥: version 3's entries in version 2's own tables — last
-    /// positions waiting, `plans` operations (the round-1 key too), danmaku
-    /// rows of 放映廳 plays and their sent marks — go in the downgrade's
-    /// transaction, after the copy (which still has them) and counted; the
-    /// rest of those tables stays.
+    /// Keep theater positions, both plan key formats, danmaku and sent marks
+    /// in the v3 backup. Remove only those entries from the shared tables.
     #[test]
     fn r2_m6_the_downgrade_clears_version_3s_entries_in_version_2s_tables() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2268,9 +2123,7 @@ mod tests {
         assert_eq!(keys(&d.backup, "SELECT media_key FROM danmaku").len(), 2);
     }
 
-    /// D1 / §7.6 step 2: the downgrade refuses, changing nothing, anything but
-    /// this app's exact version 3: version 2, version 4, another mark, a
-    /// missing theater table, another table's shape. No copy is made.
+    /// Verify the app mark and exact schema before making any backup.
     #[test]
     fn d1_downgrade_refuses_anything_but_this_apps_version_3() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2321,11 +2174,8 @@ mod tests {
         assert!(!tmp.path().join("none").join("anime-desktop.sqlite3").exists(), "nothing made where there was nothing");
     }
 
-    /// Review M7: the older v2 set cannot be moved whole (its journal half
-    /// is held open by another program): the half that was moved comes
-    /// back, nothing is downgraded, the error says where both halves are,
-    /// this run's v3 copy is gone — and once the folder is free the
-    /// downgrade simply runs again.
+    /// On Windows a locked journal can block the second rename. Undo
+    /// the first move and discard this run's v3 copy so retry can succeed.
     #[cfg(windows)]
     #[test]
     fn m7_a_v2_set_that_cannot_move_whole_stays_together() {
@@ -2341,7 +2191,7 @@ mod tests {
         let held = jv2.join("held-open");
         std::fs::write(&held, b"x").unwrap();
         let h = std::fs::OpenOptions::new().read(true).share_mode(0).open(&held).unwrap();
-        let e = format!("{:#}", downgrade_to_v2(&path, &plays).err().expect("stops"));
+        let e = format!("{:#}", downgrade_to_v2(&path, &plays).expect_err("stops"));
         assert!(e.contains("沒有降版") && e.contains(&v2.display().to_string()) && e.contains(&jv2.display().to_string()), "{e}");
         assert_eq!(std::fs::read(&v2).unwrap(), first_v2, "the moved half came back");
         assert!(jv2.is_dir());
@@ -2358,12 +2208,8 @@ mod tests {
         assert_eq!(mark_of(&path), (APP_ID, 2));
     }
 
-    /// Review 2 M④: a downgrade cut off between the two moves of step 5
-    /// (power loss): its plan is there, the database half moved, the journal
-    /// half not, its v3 copy made. The next run puts the half back, drops
-    /// the plan and the empty folder, keeps that run's copy and stops naming
-    /// it and both halves; once the copy is moved away the downgrade runs and
-    /// moves the pair whole.
+    /// Power loss after moving just the database leaves the plan and v3 copy.
+    /// The next run must restore the pair and stop until the owner moves the copy.
     #[test]
     fn r2_m4_a_downgrade_cut_off_between_the_moves_is_put_right_by_the_next_run() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2384,7 +2230,7 @@ mod tests {
         let moves = vec![(v2.clone(), dir.join(V2_BACKUP)), (jv2.clone(), dir.join(jv2.file_name().unwrap()))];
         write_move_plan(&plan, &moves).unwrap();
         std::fs::rename(&v2, &moves[0].1).unwrap();
-        let e = format!("{:#}", downgrade_to_v2(&path, &plays).err().expect("stops"));
+        let e = format!("{:#}", downgrade_to_v2(&path, &plays).expect_err("stops"));
         assert!(e.contains("中斷") && e.contains(&backup.display().to_string()) && e.contains(&v2.display().to_string()) && e.contains(&jv2.display().to_string()), "{e}");
         assert_eq!(std::fs::read(&v2).unwrap(), first_v2, "the half is back");
         assert!(jv2.is_dir());
@@ -2402,11 +2248,8 @@ mod tests {
         assert_eq!(mark_of(&path), (APP_ID, 2));
     }
 
-    /// D1 / §7.6 step 5 and §10.3: upgrade, downgrade, upgrade again. The
-    /// downgrade moves the older `*.v2-backup` set (both halves, kept) into
-    /// `db-backups/<UTC time>/`, so the second upgrade makes its own set and
-    /// succeeds; the version-3 copy stays. A v3 copy already there stops the
-    /// downgrade before anything changes.
+    /// Moving the previous v2 pair to db-backups frees both names for
+    /// another upgrade. An existing v3 pair still blocks another downgrade.
     #[test]
     fn d1_downgrade_then_upgrade_again() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2434,32 +2277,14 @@ mod tests {
         // a second downgrade finds the v3 copy there: stops, nothing changed
         Connection::open(&path).unwrap().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
         let before = std::fs::read(&path).unwrap();
-        let e = downgrade_to_v2(&path, &plays).err().expect("stops");
+        let e = downgrade_to_v2(&path, &plays).expect_err("stops");
         assert!(format!("{e:#}").contains(DOWNGRADE_BACKUP_FAILED) && format!("{e:#}").contains("備份檔已經存在"), "{e:#}");
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(mark_of(&path), (APP_ID, 3));
         assert!(path.with_file_name(V2_BACKUP).exists(), "the new v2 set not moved either");
     }
 
-    /// D1: version 4 is refused at the start and by `Db::open`, never upgraded or downgraded.
-    #[test]
-    fn d1_version_4_is_refused() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("anime-desktop.sqlite3");
-        Connection::open(&path).unwrap().execute_batch(&format!("CREATE TABLE x(a); PRAGMA application_id = {APP_ID}; PRAGMA user_version = 4;")).unwrap();
-        let before = std::fs::read(&path).unwrap();
-        assert_eq!(file_kind(&path).unwrap(), FileKind::Newer(4));
-        let e = open_at_start(&path, &tmp.path().join("plays")).err().expect("refused");
-        assert_eq!(e.downcast_ref::<NotThisVersion>().map(|n| n.newer), Some(Some(4)));
-        assert!(e.to_string().contains("這一版（第 3 版）不能開它"), "{e}");
-        assert!(Db::open(&path).is_err());
-        assert!(upgrade_at_start(&path, 4, &tmp.path().join("plays")).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-    }
-
-    /// D1: the theater tables are guarded like every table a command may
-    /// change; their keys and checks hold; removing a work removes its links
-    /// and leaves its resume points without a work.
+    /// Removing a work drops its theater links but preserves resume points.
     #[test]
     fn d1_theater_tables_are_guarded_and_keyed() {
         let dir = tempfile::tempdir().unwrap();

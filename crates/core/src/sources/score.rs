@@ -1,7 +1,6 @@
-//! The editable scoring table (prototype `proto/parse/scoring.json` and the
-//! `score` function of `select.py`, ported as is). The weights are guesses
-//! until the owner fills the blind-choice form; the owner edits them in
-//! 設定 → 選源. The score only orders the list; it never starts anything.
+//! Editable release scoring ported from the prototype's `proto/parse/scoring.json`
+//! and `select.py`. Scores order releases and guide opt-in recommendations.
+//! Playback still requires a user action.
 
 use crate::parse::{Ep, Parsed};
 use anyhow::{bail, Result};
@@ -188,8 +187,7 @@ mod tests {
 
     #[test]
     fn the_owner_can_edit_it_and_bad_tables_are_refused() {
-        let mut t = ScoringTable::default();
-        t.prefer_langs = vec!["cht".into()];
+        let t = ScoringTable { prefer_langs: vec!["cht".into()], ..Default::default() };
         let json = serde_json::to_string(&t).unwrap();
         let back = ScoringTable::from_json(&json).unwrap();
         assert_eq!(back.prefer_langs, vec!["cht"]);

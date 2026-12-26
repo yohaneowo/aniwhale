@@ -40,7 +40,6 @@ export function StatsPage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted) =
     api
       .statsDashboard(asked.range, asked.scope)
       .then((v) => {
-        // a newer request was sent since, or this answer is not of the selection shown now: dropped
         if (mine !== seq.current) return;
         if (v.dashboard.range !== selected.current.range || v.dashboard.scope !== selected.current.scope) return;
         setView(v);

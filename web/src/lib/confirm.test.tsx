@@ -6,26 +6,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { PlanCard } from "@/components/plan-card";
 import { api, setInvoker } from "@/lib/api";
 import { confirmLabel, confirmPlan } from "@/lib/confirm";
-import type { PlanView } from "@/lib/types";
+import { planView } from "@/lib/plan-fixtures";
 
-function view(): PlanView {
-  return {
-    work_name: "測試作品",
-    bodies: [{ path: "/sync/history", body: {} }],
-    plan: {
-      id: 9,
-      work_id: 1,
-      created_at: "2026-11-27T00:00:00Z",
-      status: "pending",
-      target: { kind: "show", trakt_id: 42, title: "Test" },
-      ops: [{ op: "add_history", season: 1, episodes: [1] }],
-      notes: [],
-      hash: "0123456789abcdef",
-      result: null,
-      decided_at: null,
-    },
-  };
-}
+const view = () => planView({ ops: [{ op: "add_history", season: 1, episodes: [1] }] }, [{ path: "/sync/history", body: {} }]);
 
 function record() {
   const calls: string[] = [];
