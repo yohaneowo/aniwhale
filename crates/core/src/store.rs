@@ -1062,14 +1062,24 @@ fn file_counts_by_work(db: &Db) -> Result<HashMap<i64, usize>> {
 /// connection removes a work and reuses its ID while the shelf is loading.
 pub fn shelf_items(db: &Db) -> Result<Vec<ShelfItem>> {
     let tx = db.conn.unchecked_transaction()?;
-    let pending: BTreeSet<i64> = plans(db, &["pending"], 100_000)?.into_iter().map(|p| p.work_id).collect();
+    // Match plans(db, &["pending"], 100_000) without decoding the plan payloads.
+    let mut plans = db.conn.prepare("SELECT work_id FROM write_plans WHERE status = 'pending' ORDER BY id DESC LIMIT 100000")?;
+    let pending: BTreeSet<i64> = plans.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     let counts = file_counts_by_work(db)?;
+    let mut st = db.conn.prepare(
+        "SELECT w.*, m.status AS mapping_status, EXISTS (SELECT 1 FROM events e WHERE e.work_id = w.id) AS has_events
+         FROM works w LEFT JOIN mappings m ON m.work_id = w.id
+         ORDER BY w.updated_at DESC, w.id DESC",
+    )?;
+    let mut rows = st.query([])?;
     let mut out = vec![];
-    for work in works(db)? {
+    while let Some(row) = rows.next()? {
+        let work = work_row(row)?;
+        let status: Option<String> = row.get("mapping_status")?;
         out.push(ShelfItem {
-            mapping_status: mapping(db, work.id)?.map(|m| m.status.as_str().to_string()),
+            mapping_status: status.map(|s| MapStatus::parse(&s).unwrap_or(MapStatus::Uncertain).as_str().to_string()),
             files: counts.get(&work.id).copied().unwrap_or_default(),
-            watched: watched_episodes(db, work.id)?.len(),
+            watched: if row.get("has_events")? { watched_episodes(db, work.id)?.len() } else { 0 },
             pending_plan: pending.contains(&work.id),
             work,
         });
@@ -1384,6 +1394,54 @@ mod tests {
         let all = plans(&db, &["pending"], usize::MAX).unwrap();
         assert_eq!(all.len(), 201);
         assert!(all.iter().any(|p| p.id == ids[0]), "the oldest one too");
+    }
+
+    #[test]
+    fn shelf_items_preserve_order_status_and_episode_state() -> Result<()> {
+        let (db, first) = db_with_work();
+        let second = upsert_work(&db, &NewWork { name: "second".into(), ..Default::default() })?;
+        let third = upsert_work(&db, &NewWork { name: "third".into(), ..Default::default() })?;
+        map_show(&db, first, 9);
+        map_show(&db, second, 10);
+        db.conn.execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+             UPDATE mappings SET status = 'unknown';
+             PRAGMA ignore_check_constraints = OFF;",
+        )?;
+        db.conn.execute("UPDATE mappings SET status = 'not_found' WHERE work_id = ?1", [second])?;
+        add_event(&db, first, 1, EpisodeEvent::Progress(95.0), None)?;
+        add_event(&db, first, 1, EpisodeEvent::Progress(10.0), None)?;
+        add_event(&db, first, 2, EpisodeEvent::Progress(50.0), None)?;
+        add_event(&db, second, 1, EpisodeEvent::Rate(8), None)?;
+        db.conn.execute("UPDATE works SET updated_at = CASE WHEN id = ?1 THEN '2026-02-01' ELSE '2026-01-01' END", [first])?;
+
+        let items = shelf_items(&db)?;
+        assert_eq!(items.iter().map(|i| i.work.id).collect::<Vec<_>>(), [first, third, second]);
+        assert_eq!(items.iter().map(|i| i.mapping_status.as_deref()).collect::<Vec<_>>(), [Some("uncertain"), None, Some("not_found")]);
+        assert_eq!(items.iter().map(|i| i.watched).collect::<Vec<_>>(), [1, 0, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn shelf_items_skip_unused_payloads_for_works_without_events() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let (db, id) = db_with_work();
+        let version = map_show(&db, id, 9);
+        let target = Target { kind: Kind::Show, trakt_id: 9, title: "x".into() };
+        let plan = Plan { ops: vec![WriteOp::AddWatchlist { season: 1 }], ..Default::default() };
+        let pending = insert_plan(&db, id, &target, &plan, version, "uuid-me")?;
+        db.conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read { table_name: "mappings", column_name: "candidates_json" }
+            | AuthAction::Read { table_name: "write_plans", column_name: "ops_json" }
+            | AuthAction::Read { table_name: "events", column_name: "event" } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let items = shelf_items(&db)?;
+        assert_eq!((items[0].mapping_status.as_deref(), items[0].watched, items[0].pending_plan), (Some("manual"), 0, true));
+        assert!(transition_plan(&db, pending, "pending", "written", None)?);
+        assert!(!shelf_items(&db)?[0].pending_plan);
+        Ok(())
     }
 
     #[test]
