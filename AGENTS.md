@@ -8,6 +8,11 @@ Never put `/target/` in `.worktreeinclude`.
 ## Quick checks from the repository root (PowerShell)
 
 On Windows use `git clone -c core.autocrlf=false` to keep SQL fixtures in LF and follow `rust-toolchain.toml`.
+When several agents share the machine, coordinate one cold Rust build at a time. Reuse the existing
+target directory within each checkout. Run the affected test first and share its result with reviewers
+working on the same revision. Under memory pressure use `-j 2` for Cargo and `--maxWorkers=1` for Vitest.
+The installer script queues overlapping builds in one Windows session. Other Cargo commands do not join that queue.
+
 Stage new Rust files first. Set `$crate` to each affected crate (`anime-core`, `anime-bt` or `anime-desktop`).
 
 ```powershell
