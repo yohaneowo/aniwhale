@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{params, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -983,7 +983,7 @@ pub fn upsert_file(db: &Db, folder_id: i64, path: &str, size: u64, episode: Opti
 /// Forget files of the folder that the scan did not see, except under
 /// `unreadable` directories (a folder that could not be read this time keeps
 /// its files and their resume points, M3).
-pub fn prune_files(db: &Db, folder_id: i64, keep: &[String], unreadable: &[std::path::PathBuf]) -> Result<usize> {
+pub fn prune_files(db: &Db, folder_id: i64, keep: &HashSet<String>, unreadable: &[std::path::PathBuf]) -> Result<usize> {
     let existing: Vec<(i64, String)> = {
         let mut st = db.conn.prepare("SELECT id, path FROM files WHERE folder_id = ?1")?;
         let rows = st.query_map([folder_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
