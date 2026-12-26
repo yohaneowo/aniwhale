@@ -1037,6 +1037,16 @@ pub fn files_of_work(db: &Db, work_id: i64) -> Result<Vec<FileRow>> {
     Ok(rows)
 }
 
+/// The first match in `files_of_work` order, without loading playback data.
+pub fn first_file_id_for_episode(db: &Db, work_id: i64, episode: u32) -> Result<Option<i64>> {
+    // Ordering by path alone makes SQLite walk the path index even for a miss.
+    let sql = format!(
+        "SELECT f.id FROM files f JOIN folders d ON d.id = f.folder_id
+         WHERE d.work_id = ?1 AND f.episode = ?2 ORDER BY {FILE_ORDER} LIMIT 1"
+    );
+    Ok(db.conn.query_row(&sql, params![work_id, episode], |r| r.get(0)).optional()?)
+}
+
 pub fn files_of_folder(db: &Db, folder_id: i64) -> Result<Vec<FileRow>> {
     let mut st = db.conn.prepare(&format!("{FILE_SELECT} WHERE f.folder_id = ?1 ORDER BY {FILE_ORDER}"))?;
     let rows = st.query_map([folder_id], file_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
