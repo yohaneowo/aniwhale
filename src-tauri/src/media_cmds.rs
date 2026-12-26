@@ -628,9 +628,43 @@ pub fn play_cache_item(st: &AppState, db: &Db, item_id: i64) -> anyhow::Result<P
 
 /// The item's file when it is completely on disk, inside the cache (H04).
 pub(crate) fn finished_file(cache_root: &Path, item: &BtItem) -> Option<PathBuf> {
+    // cached_file checks the entire cache tree. Only finished items need that walk.
+    if !item.complete() {
+        return None;
+    }
     let p = media::cached_file(cache_root, item).ok()?;
     let md = std::fs::symlink_metadata(&p).ok()?;
-    (md.is_file() && item.complete() && Some(md.len()) == item.file_len).then_some(p)
+    (md.is_file() && Some(md.len()) == item.file_len).then_some(p)
+}
+
+#[test]
+fn finished_file_requires_completion_and_rechecks_the_file() -> anyhow::Result<()> {
+    let cache = tempfile::tempdir()?;
+    let root = cache.path();
+    let dir = root.join("torrent");
+    std::fs::create_dir(&dir)?;
+    let path = dir.join("video.mkv");
+    std::fs::write(&path, b"ab")?;
+
+    let db = Db::open_in_memory()?;
+    db.conn.execute(
+        "INSERT INTO bt_items(site, title, source_url, dir, state, added_at, updated_at, file_name, file_len, have_bytes)
+         VALUES ('site', 'title', 'url', ?1, 'stopped', 'now', 'now', 'video.mkv', 2, 2)",
+        [dir.to_string_lossy().as_ref()],
+    )?;
+    let mut item = media::bt_item(&db, db.conn.last_insert_rowid())?;
+    assert_eq!(finished_file(root, &item), None);
+    item.state = BtState::Complete;
+    item.have_bytes = 1;
+    assert_eq!(finished_file(root, &item), None);
+    item.have_bytes = 2;
+    assert_eq!(finished_file(root, &item).as_ref(), Some(&path));
+
+    std::fs::write(&path, b"a")?;
+    assert_eq!(finished_file(root, &item), None);
+    std::fs::remove_file(&path)?;
+    assert_eq!(finished_file(root, &item), None);
+    Ok(())
 }
 
 /// What 播放 says when the torrent of the new play is still in the BT
