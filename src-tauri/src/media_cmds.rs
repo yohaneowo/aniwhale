@@ -431,7 +431,7 @@ fn start_play(st: &AppState, key: Key) -> Result<Starting<'_>, anyhow::Result<Pl
 /// The cache item a release already is for this episode, if any (the same
 /// row [`media::upsert_bt_item`] would give).
 fn item_of_release(db: &Db, work_id: i64, episode: u32, release: &rss::Release) -> anyhow::Result<Option<i64>> {
-    Ok(media::bt_items(db)?.into_iter().find(|i| i.source_url == release.torrent && i.work_id == Some(work_id) && i.episode == Some(episode)).map(|i| i.id))
+    media::bt_item_id_for_release(db, &release.torrent, Some(work_id), Some(episode))
 }
 
 fn mpv_path(db: &Db) -> anyhow::Result<PathBuf> {

@@ -175,6 +175,12 @@ pub fn is_info_hash(h: &str) -> bool {
     h.len() == 40 && h.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// Find the row that [`upsert_bt_item`] would reuse, even when work or episode is NULL.
+pub fn bt_item_id_for_release(db: &Db, source_url: &str, work_id: Option<i64>, episode: Option<u32>) -> Result<Option<i64>> {
+    let sql = "SELECT id FROM bt_items WHERE source_url = ?1 AND work_id IS ?2 AND episode IS ?3";
+    Ok(db.conn.query_row(sql, params![source_url, work_id, episode], |r| r.get(0)).optional()?)
+}
+
 /// Insert (or find) the item for a release picked for one episode of one
 /// work. An item is never rebound to another episode or work (review H11,
 /// migration 9): the same link picked for another episode (a batch) is
@@ -184,11 +190,7 @@ pub fn upsert_bt_item(db: &Db, cache_root: &Path, n: &NewBtItem) -> Result<BtIte
     let dir = item_dir(cache_root, n.info_hash.as_deref());
     let t = now();
     db.immediate(|| {
-        let id: Option<i64> = db
-            .conn
-            .query_row("SELECT id FROM bt_items WHERE source_url = ?1 AND work_id IS ?2 AND episode IS ?3", params![n.source_url, n.work_id, n.episode], |r| r.get(0))
-            .optional()?;
-        let id = match id {
+        let id = match bt_item_id_for_release(db, &n.source_url, n.work_id, n.episode)? {
             Some(id) => {
                 db.conn.execute("UPDATE bt_items SET title = ?2, parsed_json = ?3, updated_at = ?4 WHERE id = ?1", params![id, n.title, n.parsed.to_string(), t])?;
                 id
@@ -748,6 +750,54 @@ mod tests {
             source_url: url.into(),
             info_hash: hash.map(String::from),
         }
+    }
+
+    #[test]
+    fn release_lookup_matches_the_exact_link_work_and_episode() {
+        let (db, w) = db_with_work();
+        let other = upsert_work(&db, &NewWork { bgm_id: Some(8), name: "Other".into(), ..Default::default() }).unwrap();
+        let root = Path::new("C:/cache");
+        let url = "https://x/batch.torrent";
+        let keys = [
+            (url, Some(w), Some(1)),
+            ("https://x/Batch.torrent", Some(w), Some(1)),
+            (url, Some(other), Some(1)),
+            (url, Some(w), Some(2)),
+            (url, None, Some(1)),
+            (url, Some(w), Some(0)),
+            (url, Some(w), None),
+            (url, None, None),
+        ];
+        let mut items = Vec::new();
+        for (link, work, episode) in keys {
+            assert_eq!(bt_item_id_for_release(&db, link, work, episode).unwrap(), None);
+            let new = NewBtItem { episode, ..release(work, episode.unwrap_or_default(), link, None) };
+            let id = upsert_bt_item(&db, root, &new).unwrap().id;
+            items.push((new, id));
+        }
+        for (new, id) in items {
+            assert_eq!(bt_item_id_for_release(&db, &new.source_url, new.work_id, new.episode).unwrap(), Some(id));
+            assert_eq!(upsert_bt_item(&db, root, &new).unwrap().id, id);
+        }
+        assert_eq!(bt_item_id_for_release(&db, url, Some(other), Some(2)).unwrap(), None);
+    }
+
+    #[test]
+    fn release_lookup_skips_unrelated_cache_metadata() {
+        let (db, w) = db_with_work();
+        let item = upsert_bt_item(&db, Path::new("C:/cache"), &release(Some(w), 1, "target", None)).unwrap();
+        // A full cache read would fail on the unrelated row with invalid UTF-8.
+        db.conn
+            .execute(
+                "WITH RECURSIVE nums(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM nums WHERE i < 5000)
+                 INSERT INTO bt_items(work_id, episode, site, title, parsed_json, source_url, dir, state, added_at, updated_at)
+                 SELECT ?1, 1, 'feed', 'other', CASE WHEN i = 1 THEN CAST(X'FF' AS TEXT) ELSE '{}' END,
+                        'other-' || i, 'cache', 'new', 't', 't' FROM nums",
+                [w],
+            )
+            .unwrap();
+        assert_eq!(bt_item_id_for_release(&db, "target", Some(w), Some(1)).unwrap(), Some(item.id));
+        assert_eq!(bt_item_id_for_release(&db, "missing", Some(w), Some(1)).unwrap(), None);
     }
 
     #[test]
