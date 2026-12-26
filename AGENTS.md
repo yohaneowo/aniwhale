@@ -44,7 +44,10 @@ For a local check in a persistent PowerShell session, start the process through 
 the handle and exit code stay available even if it finishes before the first wait.
 
 ```powershell
-$start = [System.Diagnostics.ProcessStartInfo]::new('cargo.exe', 'test --locked -p anime-core')
+$log = [System.IO.Path]::GetTempFileName()
+$start = [System.Diagnostics.ProcessStartInfo]::new('cmd.exe', '/d /c cargo test --locked -p anime-core > "%CHECK_LOG%" 2>&1')
+$start.EnvironmentVariables['CHECK_LOG'] = $log
+Write-Output "Check log: $log"
 $start.WorkingDirectory = $PWD.Path  # repository root
 $start.UseShellExecute = $false
 $start.CreateNoWindow = $true
@@ -54,9 +57,9 @@ $process = [System.Diagnostics.Process]::Start($start)
 if ($process.WaitForExit(60000)) {
     $code = $process.ExitCode
     $process.Dispose()
-    if ($code -ne 0) { throw "Check failed with exit code $code" }
+    if ($code -ne 0) { throw "Check failed with exit code $code. See $log" }
 } else {
-    Write-Warning "Still running (PID $($process.Id)). Keep the handle for the next wait."
+    Write-Warning "Still running (PID $($process.Id)). Keep the handle and $log for the next wait."
 }
 ```
 
