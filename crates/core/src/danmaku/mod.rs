@@ -15,10 +15,24 @@ use std::path::Path;
 /// dandanplay hashes the first 16 MiB (16 × 1024 × 1024 bytes).
 pub const HASH_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Shared by disk and BT readers. Limit the input to [`HASH_BYTES`] before reading.
+#[derive(Default)]
+pub struct FileHasher(Md5);
+
+impl FileHasher {
+    pub fn update(&mut self, chunk: &[u8]) {
+        self.0.update(chunk);
+    }
+
+    pub fn finish(self) -> String {
+        format!("{:x}", self.0.finalize())
+    }
+}
+
 /// MD5 of the first 16 MiB of a stream (or all of it if shorter), lower-case hex.
 pub fn hash_reader(r: impl Read) -> std::io::Result<String> {
     let mut r = r.take(HASH_BYTES);
-    let mut h = Md5::new();
+    let mut h = FileHasher::default();
     let mut buf = vec![0u8; 1 << 20];
     loop {
         let n = r.read(&mut buf)?;
@@ -27,7 +41,7 @@ pub fn hash_reader(r: impl Read) -> std::io::Result<String> {
         }
         h.update(&buf[..n]);
     }
-    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(h.finish())
 }
 
 pub fn hash_bytes(b: &[u8]) -> String {

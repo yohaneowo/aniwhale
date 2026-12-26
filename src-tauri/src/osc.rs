@@ -39,7 +39,7 @@ use anime_core::player;
 use anime_core::store;
 use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -163,14 +163,23 @@ pub struct OscState {
 /// The episodes of a work for the bar: 1 … the work's count (or the highest
 /// episode anything knows), capped at [`MAX_EPISODE`], each with whether it was watched, plays now,
 /// and has a source (a local file, or a cache item — finished or not).
+/// Only numbers in the selectable range 1 … [`MAX_EPISODE`] extend the bar.
 pub fn episodes_of(db: &anime_core::db::Db, work_id: i64, playing: Option<u32>) -> Result<Vec<Episode>> {
     let work = store::work(db, work_id)?;
-    let files = store::files_of_work(db, work_id)?;
-    let items = media::bt_items_of_work(db, work_id)?;
+    // The bar needs only membership. Leave source ordering and selection to play_episode.
+    let mut query = db.conn.prepare(
+        "SELECT f.episode FROM files f JOIN folders d ON d.id = f.folder_id
+         WHERE d.work_id = ?1 AND f.episode BETWEEN 1 AND ?2
+         UNION ALL
+         SELECT episode FROM bt_items WHERE work_id = ?1 AND episode BETWEEN 1 AND ?2",
+    )?;
+    let mut sources = HashSet::new();
+    for episode in query.query_map((work_id, MAX_EPISODE), |row| row.get::<_, u32>(0))? {
+        sources.insert(episode?);
+    }
     let watched = store::watched_episodes(db, work_id)?;
-    let sources: BTreeSet<_> = files.iter().filter_map(|f| f.episode).chain(items.iter().filter_map(|i| i.episode)).collect();
-    let max_known = sources.last().into_iter().chain(watched.last()).copied().chain(playing).max().unwrap_or(0);
-    let n = work.eps.unwrap_or(0).max(max_known).min(MAX_EPISODE);
+    // An out-of-range count or event must not size the whole menu.
+    let n = sources.iter().chain(&watched).copied().chain(playing).chain(work.eps).filter(|&ep| ep <= MAX_EPISODE).max().unwrap_or(0);
     Ok((1..=n).map(|ep| Episode { ep, watched: watched.contains(&ep), playing: playing == Some(ep), source: sources.contains(&ep) }).collect())
 }
 
@@ -629,21 +638,88 @@ pub fn play_episode(st: &AppState, id: u64, ep: u32) -> Result<()> {
     let _adm = gate::admit_media(&db, Duration::from_secs(5))?;
     // A page start can replace the originating play while this worker waits.
     let work_id = st.now.lock().unwrap().as_ref().filter(|n| n.id == id).and_then(|n| n.work_id).context("這次播放已經結束，或不知道是哪部作品")?;
-    if let Some(f) = store::files_of_work(&db, work_id)?.into_iter().find(|f| f.episode == Some(ep)) {
-        media_cmds::play_local(st, &db, f.id)?;
-    } else {
-        let items: Vec<media::BtItem> = media::bt_items_of_work(&db, work_id)?.into_iter().filter(|i| i.episode == Some(ep)).collect();
-        let item = items
-            .iter()
-            .find(|i| finished_file(&st.cache_root, i).is_some())
-            .or_else(|| items.iter().rev().find(|i| i.info_hash.is_some()))
-            .or(items.first())
-            .with_context(|| format!("第 {ep} 集沒有來源"))?;
-        media_cmds::play_cache_item(st, &db, item.id)?;
-    }
+    match episode_source(&db, &st.cache_root, work_id, ep)? {
+        EpisodeSource::Local(id) => media_cmds::play_local(st, &db, id)?,
+        EpisodeSource::Cache(id) => media_cmds::play_cache_item(st, &db, id)?,
+    };
     // the page follows what plays now
     st.emit("now-playing", ());
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum EpisodeSource {
+    Local(i64),
+    Cache(i64),
+}
+
+fn episode_source(db: &anime_core::db::Db, cache_root: &Path, work_id: i64, ep: u32) -> Result<EpisodeSource> {
+    if let Some(id) = store::first_file_id_for_episode(db, work_id, ep)? {
+        return Ok(EpisodeSource::Local(id));
+    }
+    let items = media::bt_items_for_episode(db, work_id, ep)?;
+    let item = items
+        .iter()
+        .find(|i| finished_file(cache_root, i).is_some())
+        .or_else(|| items.iter().rev().find(|i| i.info_hash.is_some()))
+        .or(items.first())
+        .with_context(|| format!("第 {ep} 集沒有來源"))?;
+    Ok(EpisodeSource::Cache(item.id))
+}
+
+#[cfg(test)]
+mod episode_source_tests {
+    use super::*;
+
+    #[test]
+    fn episode_source_prefers_the_first_local_path_across_folders() -> Result<()> {
+        let db = anime_core::db::Db::open_in_memory()?;
+        db.conn.execute_batch(
+            "INSERT INTO works(id,uid,name,added_at,updated_at) VALUES (1,'local:1','Show','n','n'),(2,'local:2','Other','n','n');
+             INSERT INTO folders(id,path,work_id,added_at) VALUES (1,'D:/a',1,'n'),(2,'D:/Z',1,'n'),(3,'D:/B',2,'n');
+             INSERT INTO files(id,folder_id,path,size,episode,seen_at) VALUES
+                (11,1,'D:/a/02.mkv',5,2,'n'),(12,2,'D:/Z/02.mkv',5,2,'n'),(13,3,'D:/B/02.mkv',5,2,'n'),
+                (14,2,'D:/Z/01.mkv',5,1,'n'),(15,2,'D:/Z/00.mkv',5,NULL,'n');
+             INSERT INTO bt_items(work_id,episode,site,title,source_url,dir,state,added_at,updated_at)
+                VALUES (1,2,'site','Show 02','url','dir','new','n','n');",
+        )?;
+        let cache = tempfile::tempdir()?;
+        assert_eq!(episode_source(&db, cache.path(), 1, 2)?, EpisodeSource::Local(12));
+        assert_eq!(episode_source(&db, cache.path(), 2, 2)?, EpisodeSource::Local(13));
+        assert_eq!(episode_source(&db, cache.path(), 1, 3).unwrap_err().to_string(), "第 3 集沒有來源");
+        Ok(())
+    }
+
+    #[test]
+    fn episode_source_uses_first_finished_then_last_hashed_then_first_item() -> Result<()> {
+        let db = anime_core::db::Db::open_in_memory()?;
+        let cache = tempfile::tempdir()?;
+        let dir = cache.path().join("batch");
+        std::fs::create_dir(&dir)?;
+        db.conn.execute_batch(
+            "INSERT INTO works(id,uid,name,added_at,updated_at) VALUES (1,'local:1','Show','n','n'),(2,'local:2','Other','n','n');
+             INSERT INTO bt_items(id,work_id,episode,site,title,source_url,dir,state,added_at,updated_at) VALUES
+                (1,2,2,'site','Other','other','dir','new','n','n'),(2,1,NULL,'site','Special','special','dir','new','n','n'),
+                (3,NULL,2,'site','Unlinked','unlinked','dir','new','n','n'),(4,1,1,'site','Show 01','batch','dir','new','n','n'),
+                (30,1,2,'site','Show 02','batch','dir','new','n','n'),(10,1,2,'site','Show 02','a','dir','new','n','n'),
+                (20,1,2,'site','Show 02','b','dir','new','n','n'),(40,1,2,'site','Show 02','c','dir','new','n','n');",
+        )?;
+        let pick = || episode_source(&db, cache.path(), 1, 2);
+        assert_eq!(media::bt_items_for_episode(&db, 1, 2)?.iter().map(|i| i.id).collect::<Vec<_>>(), [10, 20, 30, 40]);
+        assert_eq!(pick()?, EpisodeSource::Cache(10));
+        db.conn.execute(
+            "UPDATE bt_items SET info_hash = printf('%040x', id), dir = ?1, file_name = id || '.mkv',
+             state = 'complete', file_len = 2, have_bytes = 2 WHERE id IN (20,30)",
+            [dir.to_string_lossy().as_ref()],
+        )?;
+        assert_eq!(pick()?, EpisodeSource::Cache(30), "missing files are not finished");
+        std::fs::write(dir.join("20.mkv"), b"ab")?;
+        std::fs::write(dir.join("30.mkv"), b"ab")?;
+        assert_eq!(pick()?, EpisodeSource::Cache(20));
+        std::fs::write(dir.join("20.mkv"), b"a")?;
+        assert_eq!(pick()?, EpisodeSource::Cache(30));
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -704,5 +780,64 @@ mod tests {
         assert_eq!(next_of(&eps, Some(3)), None, "episode 4 has no source");
         assert_eq!(next_of(&eps, Some(4)), None, "the last one");
         assert_eq!(next_of(&eps, None), None, "a file whose episode is unknown");
+    }
+}
+
+#[cfg(test)]
+mod episode_bar_tests {
+    use super::*;
+    use anime_core::model::EpisodeEvent;
+
+    #[test]
+    fn sources_are_per_work_and_duplicates_share_one_slot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = crate::testkit::app(dir.path());
+        let db = st.db()?;
+        db.conn.execute_batch(
+            "INSERT INTO works(id,uid,name,eps,added_at,updated_at) VALUES (1,'local:1','One',2,'n','n'), (2,'local:2','Two',NULL,'n','n');
+             INSERT INTO folders(id,path,work_id,added_at) VALUES (1,'a',1,'n'), (2,'b',2,'n'), (3,'c',1,'n');
+             INSERT INTO files(folder_id,path,size,episode,seen_at) VALUES
+                (1,'a/1',1,1,'n'), (3,'c/1',1,1,'n'), (3,'c/3',1,3,'n'), (1,'a/unknown',1,NULL,'n'), (2,'b/2',1,2,'n');
+             INSERT INTO bt_items(work_id,episode,site,title,source_url,dir,state,added_at,updated_at) VALUES
+                (1,1,'s','one','u1','d1','complete','n','n'), (1,4,'s','four','u2','d2','stopped','n','n'),
+                (1,4,'s','four','u3','d3','running','n','n'), (1,NULL,'s','unknown','u4','d4','new','n','n'),
+                (2,2,'s','two','u5','d5','complete','n','n');",
+        )?;
+        store::add_event(&db, 1, 1, EpisodeEvent::MarkWatched, None)?;
+        store::add_event(&db, 2, 7, EpisodeEvent::MarkWatched, None)?;
+        let mut expected = vec![
+            Episode { ep: 1, watched: true, playing: false, source: true },
+            Episode { ep: 2, watched: false, playing: false, source: false },
+            Episode { ep: 3, watched: false, playing: true, source: true },
+            Episode { ep: 4, watched: false, playing: false, source: true },
+        ];
+        assert_eq!(episodes_of(&db, 1, Some(3))?, expected);
+        store::add_event(&db, 1, 5, EpisodeEvent::MarkWatched, None)?;
+        expected[2].playing = false;
+        expected.push(Episode { ep: 5, watched: true, playing: false, source: false });
+        assert_eq!(episodes_of(&db, 1, None)?, expected);
+        expected.push(Episode { ep: 6, watched: false, playing: true, source: false });
+        assert_eq!(episodes_of(&db, 1, Some(6))?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_declared_and_out_of_range_episodes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = crate::testkit::app(dir.path());
+        let db = st.db()?;
+        let work = store::upsert_work(&db, &store::NewWork { name: "One".into(), ..Default::default() })?;
+        assert!(episodes_of(&db, work, None)?.is_empty());
+        db.conn.execute("UPDATE works SET eps = ?1 WHERE id = ?2", (MAX_EPISODE, work))?;
+        let episodes = episodes_of(&db, work, None)?;
+        assert_eq!(episodes.len(), MAX_EPISODE as usize);
+        assert_eq!(episodes.last(), Some(&Episode { ep: MAX_EPISODE, watched: false, playing: false, source: false }));
+
+        db.conn.execute("UPDATE works SET eps = ?1 WHERE id = ?2", (u32::MAX, work))?;
+        let folder = store::add_folder(&db, "a", Some(work))?;
+        db.conn.execute("INSERT INTO files(folder_id,path,size,episode,seen_at) VALUES (?1,'a/1',1,1,'n'), (?1,'a/bad',1,-1,'n')", [folder])?;
+        store::add_event(&db, work, u32::MAX, EpisodeEvent::MarkWatched, None)?;
+        assert_eq!(episodes_of(&db, work, Some(u32::MAX))?, [Episode { ep: 1, watched: false, playing: false, source: true }]);
+        Ok(())
     }
 }

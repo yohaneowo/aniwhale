@@ -75,7 +75,7 @@ local state = {
     mouse = { x = -1, y = -1 },
     mouse_in = false,
     last_move = mp.get_time(),
-    visible = true,
+    visible = false,
     pause = false,
     time_pos = 0,
     duration = 0,
@@ -198,18 +198,42 @@ end
 
 -- ------------------------------------------------------------------ visibility
 
+-- Only the visible bar needs these frequent updates. The app tracks playback
+-- separately over IPC.
+local function on_time_pos(_, v)
+    state.time_pos = v or 0
+    request_render()
+end
+
+local function on_cache_state(_, v)
+    local ranges = {}
+    if type(v) == "table" and type(v["seekable-ranges"]) == "table" then
+        for _, r in ipairs(v["seekable-ranges"]) do
+            if r.start and r["end"] then ranges[#ranges + 1] = { r.start, r["end"] } end
+        end
+    end
+    state.ranges = ranges
+    request_render()
+end
+
 local function show(for_secs)
     state.last_move = mp.get_time()
     if for_secs then state.show_until = math.max(state.show_until, mp.get_time() + for_secs) end
     if not state.visible then
         state.visible = true
-        request_render()
+        mp.observe_property("time-pos", "number", on_time_pos)
+        mp.observe_property("demuxer-cache-state", "native", on_cache_state)
+        -- Initial notifications can arrive after the first draw.
+        on_time_pos(nil, mp.get_property_number("time-pos"))
+        on_cache_state(nil, mp.get_property_native("demuxer-cache-state"))
     end
 end
 
 local function hide()
     if state.visible then
         state.visible = false
+        mp.unobserve_property(on_time_pos)
+        mp.unobserve_property(on_cache_state)
         state.hover = nil
         request_render()
     end
@@ -1068,10 +1092,6 @@ mp.observe_property("pause", "bool", function(_, v)
     if state.pause then show() end
     request_render()
 end)
-mp.observe_property("time-pos", "number", function(_, v)
-    state.time_pos = v or 0
-    if state.visible then request_render() end
-end)
 mp.observe_property("duration", "number", function(_, v)
     state.duration = v or 0
     request_render()
@@ -1083,16 +1103,6 @@ end)
 mp.observe_property("fullscreen", "bool", function(_, v)
     state.fullscreen = v and true or false
     request_render()
-end)
-mp.observe_property("demuxer-cache-state", "native", function(_, v)
-    local ranges = {}
-    if type(v) == "table" and type(v["seekable-ranges"]) == "table" then
-        for _, r in ipairs(v["seekable-ranges"]) do
-            if r.start and r["end"] then ranges[#ranges + 1] = { r.start, r["end"] } end
-        end
-    end
-    state.ranges = ranges
-    if state.visible then request_render() end
 end)
 mp.observe_property("mouse-pos", "native", on_mouse_pos)
 mp.register_event("seek", function() show(1.5) end)
@@ -1150,4 +1160,4 @@ mp.register_script_message("aniwhale-close-menu", function() close_menu() end)
 mp.add_periodic_timer(0.1, tick)
 state.ready_timer = mp.add_periodic_timer(1, ask_ready)
 ask_ready()
-request_render()
+show()

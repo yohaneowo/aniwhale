@@ -1197,8 +1197,7 @@ pub fn start_danmaku(st: AppState, id: u64, input: DanmakuInput, bangumi_episode
                     (h, size, name)
                 }
                 DanmakuInput::Bt { engine, torrent, file, name, size, item_id } => {
-                    let head = engine.read_prefix(*torrent, *file, danmaku::HASH_BYTES, Duration::from_secs(300))?;
-                    let h = danmaku::hash_bytes(&head);
+                    let h = engine.danmaku_hash(*torrent, *file, Duration::from_secs(300))?;
                     let _ = media::set_bt_media_key(&db, *item_id, &media::media_key(&h, *size));
                     (h, *size, name.clone())
                 }

@@ -41,7 +41,7 @@ function DanmakuConfirm({ view, locked, onPick }: { view: DanmakuView | null; lo
   );
 }
 
-export function WorkPage({
+export const WorkPage = memo(function WorkPage({
   workId,
   liveWrite,
   onPlayStarted,
@@ -304,7 +304,7 @@ export function WorkPage({
       )}
     </div>
   );
-}
+});
 
 // Source requests change the panel below the controls. Only the toggled rows change their open state.
 const EpisodeControls = memo(function EpisodeControls({

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { FolderPlusIcon, PlayIcon, RefreshCwIcon, Trash2Icon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -39,7 +39,7 @@ function FolderWorkSelect({ titles, workId, disabled, onChange }: FolderWorkSele
   );
 }
 
-export function LibraryPage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted) => void }) {
+export const LibraryPage = memo(function LibraryPage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted) => void }) {
   const [folders, setFolders] = useState<FolderView[] | null>(null);
   const [works, setWorks] = useState<WorkTitle[] | null>(null);
   const [shelfError, setShelfError] = useState<string | null>(null);
@@ -157,4 +157,4 @@ export function LibraryPage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted)
       ))}
     </div>
   );
-}
+});
