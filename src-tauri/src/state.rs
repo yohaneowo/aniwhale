@@ -183,6 +183,7 @@ pub struct Inner {
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
     pub http: Arc<dyn Http>,
+    pub calendar: anime_core::bangumi::CalendarLoader,
     pub secrets: Arc<dyn SecretStore>,
     /// the Trakt login waiting for the browser, if any
     pub login: LoginControl,
@@ -267,6 +268,7 @@ impl AppState {
             data_dir,
             db_path,
             http,
+            calendar: Default::default(),
             secrets,
             login: LoginControl::default(),
             member_login: LoginControl::default(),
