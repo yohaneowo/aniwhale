@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowLeftIcon, CheckIcon, FolderPlusIcon, PlayIcon, SearchIcon } from "lucide-react";
 import { PlanCard } from "@/components/plan-card";
 import { Badge } from "@/components/ui/badge";
@@ -10,7 +10,7 @@ import { confirmPlan } from "@/lib/confirm";
 import { formatTime, MAP_STATUS, outcomeMessage, placementText, SHELF_LABEL, unreadableNote, workTitle } from "@/lib/format";
 import { useNav } from "@/lib/nav";
 import { useSending } from "@/lib/sending";
-import type { Candidate, Shelf, WorkDetail } from "@/lib/types";
+import type { Candidate, EpisodeRow, Shelf, WorkDetail } from "@/lib/types";
 import { SourcesPanel } from "@/components/sources-panel";
 import { DanmakuRecheckButton } from "@/components/danmaku-recheck";
 import { danmakuLabel, danmakuSourceLabel, episodeSources, recheckMessage } from "@/lib/media";
@@ -76,29 +76,24 @@ export function WorkPage({
   // generation (read locally, followed on every identity change), not a key the page derives
   const theaterGen = useTheaterGen();
 
-  const load = () => {
+  const load = useCallback(() => {
     api.workDetail(workId).then(setD).catch((e) => setMsg(errorText(e)));
     api.workMedia(workId).then(setMedia).catch(() => undefined);
-  };
-  useEffect(load, [workId]);
+  }, [workId]);
+  useEffect(load, [load]);
   // another work: nothing still on the way belongs here
   useEffect(() => {
     loader.cancel();
     setOpenEp(null);
   }, [workId, loader]);
 
-  const loadSources = (ep: number, refresh = false) => loader.load(workId, ep, refresh);
-  const toggleSources = (ep: number) => {
-    if (openEp === ep) {
-      loader.cancel();
-      setOpenEp(null);
-      return;
-    }
+  const selectSources = useCallback((ep: number | null) => {
     setOpenEp(ep);
-    loadSources(ep);
-  };
+    if (ep === null) loader.cancel();
+    else loader.load(workId, ep);
+  }, [loader, workId]);
 
-  const run = async (f: () => Promise<unknown>, ok?: string) => {
+  const run = useCallback(async (f: () => Promise<unknown>, ok?: string) => {
     setBusy(true);
     setMsg(null);
     try {
@@ -112,7 +107,7 @@ export function WorkPage({
       load();
       onChange();
     }
-  };
+  }, [load, onChange]);
 
   if (!d) return <p className="text-sm text-muted-foreground">{msg ?? "讀取中…"}</p>;
   const w = d.work;
@@ -236,78 +231,17 @@ export function WorkPage({
           <ul className="flex flex-col divide-y">
             {d.episodes.map((e) => (
               <li key={e.ep} className="flex flex-col gap-1 py-1.5">
-                <div className="flex flex-wrap items-center gap-2">
-                <span className="w-16 shrink-0">第 {e.ep} 集</span>
-                {e.watched ? (
-                  <Badge variant="secondary">
-                    <CheckIcon /> 看過
-                  </Badge>
-                ) : (
-                  <Button size="xs" variant="ghost" disabled={locked} onClick={() => run(() => api.markWatched(w.id, e.ep))}>
-                    標記看過
-                  </Button>
-                )}
-                {e.files.map((f) => (
-                  <Button
-                    key={f.id}
-                    size="xs"
-                    variant="outline"
-                    title={f.path}
-                    disabled={locked}
-                    onClick={() =>
-                      run(async () => {
-                        const r = await api.playFile(f.id);
-                        onPlayStarted(r);
-                      })
-                    }
-                  >
-                    <PlayIcon />
-                    {f.position_sec && f.percent !== null && f.percent < 95 ? `從 ${formatTime(f.position_sec)} 繼續` : "播放"}
-                  </Button>
-                ))}
-                {(media?.episodes[String(e.ep)]?.bt ?? []).map((b) => (
-                  <Button
-                    key={`bt-${b.id}`}
-                    size="xs"
-                    variant="outline"
-                    title={b.title}
-                    disabled={locked || (!b.finished && !media?.bt_enabled)}
-                    onClick={() =>
-                      run(async () => {
-                        const r = await api.cachePlay(b.id);
-                        onPlayStarted(r);
-                      })
-                    }
-                  >
-                    <PlayIcon />
-                    {b.finished ? "播放快取" : "繼續（BT）"}
-                  </Button>
-                ))}
-                <Button size="xs" variant="ghost" disabled={busy} onClick={() => toggleSources(e.ep)}>
-                  <SearchIcon /> {openEp === e.ep ? "收起來源" : "找來源"}
-                </Button>
-                <span className="flex flex-wrap gap-1">
-                  {episodeSources(e.files, media?.episodes[String(e.ep)]).map((s, i) => (
-                    <Badge key={i} variant="outline">
-                      {s}
-                    </Badge>
-                  ))}
-                  <Badge variant="secondary">{danmakuLabel(media?.episodes[String(e.ep)]?.danmaku ?? null, media?.danmaku_source)}</Badge>
-                  {(() => {
-                    // 重新比對: only a video played before (its danmaku row is there), with the source set up
-                    const view = media?.episodes[String(e.ep)]?.danmaku;
-                    if (!view || media?.danmaku_source.state !== "ready") return null;
-                    return (
-                      <DanmakuRecheckButton
-                        mediaKey={view.media_key}
-                        locked={locked}
-                        onRecheck={(k) => run(async () => recheckMessage(await api.danmakuRecheck(k, w.id, e.ep)))}
-                      />
-                    );
-                  })()}
-                </span>
-                </div>
-                <DanmakuConfirm view={media?.episodes[String(e.ep)]?.danmaku ?? null} locked={locked} onPick={(k, id) => run(() => api.danmakuPick(k, id), "已選定這一集的彈幕")} />
+                <EpisodeControls
+                  episode={e}
+                  workId={w.id}
+                  media={media}
+                  busy={busy}
+                  locked={locked}
+                  open={openEp === e.ep}
+                  onSelectSources={selectSources}
+                  run={run}
+                  onPlayStarted={onPlayStarted}
+                />
                 {openEp === e.ep &&
                   (() => {
                     const shown = shownFor(sources, w.id, e.ep);
@@ -331,7 +265,7 @@ export function WorkPage({
                             list={shown.list}
                             btEnabled={media?.bt_enabled ?? false}
                             locked={locked}
-                            onRefresh={() => loadSources(shown.episode, true)}
+                            onRefresh={() => loader.load(workId, shown.episode, true)}
                             onPlay={(c) =>
                               run(async () => {
                                 // the episode this list was asked for, nothing else
@@ -367,6 +301,95 @@ export function WorkPage({
     </div>
   );
 }
+
+// Source requests change the panel below the controls. Only the toggled rows change their open state.
+const EpisodeControls = memo(function EpisodeControls({
+  episode: e, workId, media, busy, locked, open, onSelectSources, run, onPlayStarted,
+}: {
+  episode: EpisodeRow;
+  workId: number;
+  media: WorkMedia | null;
+  busy: boolean;
+  locked: boolean;
+  open: boolean;
+  onSelectSources: (ep: number | null) => void;
+  run: (f: () => Promise<unknown>, ok?: string) => void;
+  onPlayStarted: (r: PlayStarted) => void;
+}) {
+  const episodeMedia = media?.episodes[String(e.ep)];
+  const view = episodeMedia?.danmaku ?? null;
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="w-16 shrink-0">第 {e.ep} 集</span>
+        {e.watched ? (
+          <Badge variant="secondary">
+            <CheckIcon /> 看過
+          </Badge>
+        ) : (
+          <Button size="xs" variant="ghost" disabled={locked} onClick={() => run(() => api.markWatched(workId, e.ep))}>
+            標記看過
+          </Button>
+        )}
+        {e.files.map((f) => (
+          <Button
+            key={f.id}
+            size="xs"
+            variant="outline"
+            title={f.path}
+            disabled={locked}
+            onClick={() =>
+              run(async () => {
+                const r = await api.playFile(f.id);
+                onPlayStarted(r);
+              })
+            }
+          >
+            <PlayIcon />
+            {f.position_sec && f.percent !== null && f.percent < 95 ? `從 ${formatTime(f.position_sec)} 繼續` : "播放"}
+          </Button>
+        ))}
+        {(episodeMedia?.bt ?? []).map((b) => (
+          <Button
+            key={`bt-${b.id}`}
+            size="xs"
+            variant="outline"
+            title={b.title}
+            disabled={locked || (!b.finished && !media?.bt_enabled)}
+            onClick={() =>
+              run(async () => {
+                const r = await api.cachePlay(b.id);
+                onPlayStarted(r);
+              })
+            }
+          >
+            <PlayIcon />
+            {b.finished ? "播放快取" : "繼續（BT）"}
+          </Button>
+        ))}
+        <Button size="xs" variant="ghost" disabled={busy} onClick={() => onSelectSources(open ? null : e.ep)}>
+          <SearchIcon /> {open ? "收起來源" : "找來源"}
+        </Button>
+        <span className="flex flex-wrap gap-1">
+          {episodeSources(e.files, episodeMedia).map((s, i) => (
+            <Badge key={i} variant="outline">
+              {s}
+            </Badge>
+          ))}
+          <Badge variant="secondary">{danmakuLabel(view, media?.danmaku_source)}</Badge>
+          {view && media?.danmaku_source.state === "ready" && (
+            <DanmakuRecheckButton
+              mediaKey={view.media_key}
+              locked={locked}
+              onRecheck={(k) => run(async () => recheckMessage(await api.danmakuRecheck(k, workId, e.ep)))}
+            />
+          )}
+        </span>
+      </div>
+      <DanmakuConfirm view={view} locked={locked} onPick={(k, id) => run(() => api.danmakuPick(k, id), "已選定這一集的彈幕")} />
+    </>
+  );
+});
 
 function MappingCard({ detail, busy, run }: { detail: WorkDetail; busy: boolean; run: (f: () => Promise<unknown>, ok?: string) => void }) {
   const w = detail.work;
