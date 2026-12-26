@@ -40,9 +40,17 @@ jobs:
           # tools/build.ps1, release.yml and docs/releasing.md, so keep these in scope.
           independent=(':(exclude)tools/mpv/' ':(exclude).github/workflows/mpv.yml'
                        ':(exclude)README.md' ':(exclude)AGENTS.md')
+          # Rust tests read these UI files or assert their absence on Windows.
+          # Match case-insensitively, including both sides of a rename.
+          desktop_inputs=(':(icase)web/src/App.tsx' ':(icase)web/src/lib/api.ts'
+                          ':(icase)web/src/pages/settings.tsx' ':(icase)web/src/components/login-data-card.tsx')
           if git diff --quiet --no-renames "$BASE" HEAD -- . "${independent[@]}"; then
             echo "skip_rust=true" >> "$GITHUB_OUTPUT"
             echo "skip_web=true" >> "$GITHUB_OUTPUT"
+          elif git diff --quiet --no-renames "$BASE" HEAD -- . "${independent[@]}" \
+                 ':(exclude,glob)web/src/**/*.ts' ':(exclude,glob)web/src/**/*.tsx' ':(exclude,glob)web/src/**/*.css' &&
+               git diff --quiet --no-renames "$BASE" HEAD -- "${desktop_inputs[@]}"; then
+            echo "skip_rust=true" >> "$GITHUB_OUTPUT"
           elif git diff --quiet --no-renames "$BASE" HEAD -- . "${independent[@]}" ':(exclude)crates/' ':(exclude)src-tauri/src/'; then
             echo "skip_web=true" >> "$GITHUB_OUTPUT"
           fi
