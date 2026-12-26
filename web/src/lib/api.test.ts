@@ -15,6 +15,14 @@ function record(answer: unknown = null) {
 afterEach(() => setInvoker(async () => Promise.reject(new Error("no invoker"))));
 
 describe("api", () => {
+  it("uses separate commands for header status and full Settings details", async () => {
+    const status = { live_write: true, pending_plans: 2, sending: true };
+    const calls = record(status);
+    expect(await api.appStatus()).toEqual(status);
+    await api.appInfo();
+    expect(calls).toEqual([{ cmd: "app_status" }, { cmd: "app_info" }]);
+  });
+
   it("confirming a plan sends the plan id and the hash that was shown", async () => {
     const calls = record({ outcome: "dry_run", plan_id: 3, bodies: [] });
     await api.confirmPlanDryRun(3, "abc123");
@@ -29,6 +37,7 @@ describe("api", () => {
     // Every command the web view can call, and why none but confirm_plan writes to Trakt.
     const calls = record([]);
     const readOnlyOrLocal = [
+      () => api.appStatus(),
       () => api.appInfo(),
       () => api.settings(),
       () => api.traktStatus(true),

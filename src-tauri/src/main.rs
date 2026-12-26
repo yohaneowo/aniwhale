@@ -198,6 +198,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::app_status,
             commands::app_info,
             commands::settings_get,
             commands::settings_set,

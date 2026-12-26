@@ -40,6 +40,7 @@ fn bundle_is_agpl_nsis() {
 #[test]
 fn every_changing_command_is_refused_while_sending() {
     const READ_ONLY: &[&str] = &[
+        "app_status",
         "app_info",
         "settings_get",
         "trakt_status",
