@@ -45,7 +45,7 @@ use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, TimeZone, Utc
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// A 在看 work with no play for this long is stalled.
 pub const STALL_DAYS: i64 = 14;
@@ -593,12 +593,15 @@ impl Mapped {
         Some(self.aired_episodes(eps)?.len() as u32)
     }
 
-    pub fn rates(&self, key: &RatingKey) -> bool {
-        match (self.kind, key) {
-            (Kind::Movie, RatingKey::Movie { movie }) => *movie == self.trakt_id,
-            (Kind::Show, RatingKey::Season { show, season }) => *show == self.trakt_id && *season == self.season,
-            _ => false,
+    fn rating_key(&self) -> RatingKey {
+        match self.kind {
+            Kind::Movie => RatingKey::Movie { movie: self.trakt_id },
+            Kind::Show => RatingKey::Season { show: self.trakt_id, season: self.season },
         }
+    }
+
+    pub fn rates(&self, key: &RatingKey) -> bool {
+        self.rating_key() == *key
     }
 }
 
@@ -856,11 +859,32 @@ struct Hit {
     episode: u32,
 }
 
-/// Every mapped work the play is of (3b fix 1, H4: two works whose confirmed
-/// mappings overlap on the same season both see it; the account-level
-/// numbers still count the play once, by its Trakt identity).
-fn hits(works: &[ShelfWork], key: &ItemKey) -> Vec<Hit> {
-    works.iter().enumerate().filter_map(|(i, w)| w.mapping.as_ref()?.episode_of(key, w.eps).map(|episode| Hit { work: i, episode })).collect()
+/// A rating identifies exactly the movie or season to search for a play.
+/// Keep overlapping mappings in shelf order: all get progress, the first match labels the bar.
+fn work_index(works: &[ShelfWork]) -> HashMap<RatingKey, Vec<usize>> {
+    let mut index: HashMap<_, Vec<_>> = HashMap::new();
+    for (i, w) in works.iter().enumerate() {
+        if let Some(m) = &w.mapping {
+            index.entry(m.rating_key()).or_default().push(i);
+        }
+    }
+    index
+}
+
+fn hits(works: &[ShelfWork], index: &HashMap<RatingKey, Vec<usize>>, key: &ItemKey) -> Vec<Hit> {
+    let target = match *key {
+        ItemKey::Movie { movie } => RatingKey::Movie { movie },
+        ItemKey::Episode { show, season, .. } => RatingKey::Season { show, season },
+    };
+    index
+        .get(&target)
+        .into_iter()
+        .flatten()
+        .filter_map(|&i| {
+            let w = &works[i];
+            w.mapping.as_ref()?.episode_of(key, w.eps).map(|episode| Hit { work: i, episode })
+        })
+        .collect()
 }
 
 pub fn dashboard(range: Range, scope: Scope, inp: Inputs) -> Dashboard {
@@ -869,12 +893,13 @@ pub fn dashboard(range: Range, scope: Scope, inp: Inputs) -> Dashboard {
     let previous = range.previous(inp.now);
     let empty = vec![];
     let history = inp.snapshot.map(|s| s.history.as_slice()).unwrap_or(&empty);
+    let index = work_index(inp.works);
 
     // the plays in scope, oldest first (ties by id), with the works and episodes a shelf play is of
     let mut plays: Vec<(&HistoryItem, Vec<Hit>)> = history
         .iter()
         .filter_map(|h| {
-            let hits = hits(inp.works, &h.key);
+            let hits = hits(inp.works, &index, &h.key);
             match scope {
                 Scope::Shelf if hits.is_empty() => None,
                 _ => Some((h, hits)),
@@ -907,15 +932,14 @@ pub fn dashboard(range: Range, scope: Scope, inp: Inputs) -> Dashboard {
     let mut episodes = count(bounds);
     episodes.previous = previous.map(|p| count(Some(p)).distinct);
 
-    // per mapped work, from the whole history whatever order Trakt sent it in (H3): the *earliest*
-    // play of each episode (追完 is the first time the last episode was seen) and the *latest* play of
-    // the work (what the order of the progress list and 停滯 go by); every work a play maps to (H4)
+    // Both scopes retain every matched play, even outside the requested range.
+    // Oldest first gives the first play of each episode and the last activity of every matching work.
     let mut first_play: Vec<BTreeMap<u32, DateTime<Utc>>> = vec![BTreeMap::new(); inp.works.len()];
     let mut last_play: Vec<Option<DateTime<Utc>>> = vec![None; inp.works.len()];
-    for h in history {
-        for x in hits(inp.works, &h.key) {
-            first_play[x.work].entry(x.episode).and_modify(|t| *t = (*t).min(h.watched_at)).or_insert(h.watched_at);
-            last_play[x.work] = last_play[x.work].max(Some(h.watched_at));
+    for (h, hits) in &plays {
+        for x in hits {
+            first_play[x.work].entry(x.episode).or_insert(h.watched_at);
+            last_play[x.work] = Some(h.watched_at);
         }
     }
     // 追完: every episode the write rules can ever put on Trakt (H5: specials cut by E2 or the
@@ -1007,7 +1031,7 @@ pub fn dashboard(range: Range, scope: Scope, inp: Inputs) -> Dashboard {
     for r in inp.snapshot.map(|s| s.ratings.as_slice()).unwrap_or(&empty_ratings()) {
         let in_scope = match scope {
             Scope::AllTrakt => true,
-            Scope::Shelf => inp.works.iter().any(|w| w.mapping.as_ref().is_some_and(|m| m.rates(&r.key))),
+            Scope::Shelf => index.contains_key(&r.key),
         };
         if in_scope && within(r.rated_at, bounds) && (1..=10).contains(&r.rating) {
             counts[r.rating as usize - 1] += 1;
@@ -1276,6 +1300,27 @@ mod tests {
         );
         assert_eq!(all.progress.len(), 1, "progress stays the shelf's in both scopes");
         assert_eq!(all.progress[0].watched, 1);
+    }
+
+    #[test]
+    fn overlapping_units_share_progress_and_count_each_play_and_rating_once() {
+        let works = [
+            work(1, "Earlier", Some(Shelf::Watching), Some(12), Some(mapped(42, 1, 1, None))),
+            work(3, "Offset", Some(Shelf::Watching), Some(1), Some(mapped(42, 1, 13, None))),
+            work(2, "Whole", Some(Shelf::Watching), None, Some(mapped(42, 1, 1, None))),
+            work(4, "Film", Some(Shelf::Watching), Some(1), Some(mapped_movie(42))),
+        ];
+        let t = "2026-11-29T12:00:00Z";
+        let rating = |key| RatingItem { key, rating: 8, rated_at: at(t), title: String::new() };
+        let s = snapshot(
+            vec![movie(2, 42, t), ep(1, 42, 1, 13, t)],
+            vec![rating(RatingKey::Season { show: 42, season: 1 }), rating(RatingKey::Season { show: 42, season: 2 }), rating(RatingKey::Movie { movie: 42 })],
+        );
+        let d = build(Range::All, Scope::Shelf, Some(&s), &works);
+        assert_eq!(d.bars[0].items, ["Offset 第 1 集", "Film（電影）"]);
+        assert_eq!(d.finished, 2);
+        assert_eq!(d.ratings.total, 2);
+        assert_eq!(d.progress.iter().map(|p| (p.work_id, p.watched)).collect::<Vec<_>>(), [(4, 1), (3, 1), (2, 1), (1, 0)]);
     }
 
     // ---- 待同步
