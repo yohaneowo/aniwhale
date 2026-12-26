@@ -1397,6 +1397,36 @@ mod tests {
     }
 
     #[test]
+    fn shelf_items_count_files_across_current_folder_links() -> Result<()> {
+        let (db, first) = db_with_work();
+        let second = upsert_work(&db, &NewWork { name: "second".into(), ..Default::default() })?;
+        let version = map_show(&db, first, 9);
+        let target = Target { kind: Kind::Show, trakt_id: 9, title: "x".into() };
+        let plan = Plan { ops: vec![WriteOp::AddWatchlist { season: 1 }], ..Default::default() };
+        insert_plan(&db, first, &target, &plan, version, "uuid-me")?;
+        add_event(&db, first, 1, EpisodeEvent::MarkWatched, None)?;
+        let a = add_folder(&db, "a", Some(first))?;
+        let b = add_folder(&db, "b", Some(first))?;
+        let loose = add_folder(&db, "loose", None)?;
+        for (folder, path, ep) in [(a, "a/1", Some(1)), (b, "b/1", Some(1)), (b, "b/extra", None), (loose, "loose/1", Some(1))] {
+            upsert_file(&db, folder, path, 1, ep, &serde_json::Value::Null)?;
+        }
+        let items = shelf_items(&db)?;
+        assert_eq!(items.iter().map(|i| i.work.clone()).collect::<Vec<_>>(), works(&db)?);
+        let item = items.iter().find(|i| i.work.id == first).unwrap();
+        assert_eq!((item.files, item.watched, item.mapping_status.as_deref(), item.pending_plan), (3, 1, Some("manual"), true));
+        let other = items.iter().find(|i| i.work.id == second).unwrap();
+        assert_eq!((other.files, other.watched, &other.mapping_status, other.pending_plan), (0, 0, &None, false));
+        set_folder_work(&db, b, Some(second))?;
+        for item in shelf_items(&db)? {
+            assert_eq!(item.files, files_of_work(&db, item.work.id)?.len());
+        }
+        delete_work(&db, first)?;
+        assert_eq!(file_counts_by_work(&db)?, HashMap::from([(second, 2)]));
+        Ok(())
+    }
+
+    #[test]
     fn shelf_items_preserve_order_status_and_episode_state() -> Result<()> {
         let (db, first) = db_with_work();
         let second = upsert_work(&db, &NewWork { name: "second".into(), ..Default::default() })?;
@@ -1441,36 +1471,6 @@ mod tests {
         assert_eq!((items[0].mapping_status.as_deref(), items[0].watched, items[0].pending_plan), (Some("manual"), 0, true));
         assert!(transition_plan(&db, pending, "pending", "written", None)?);
         assert!(!shelf_items(&db)?[0].pending_plan);
-        Ok(())
-    }
-
-    #[test]
-    fn shelf_items_count_files_across_current_folder_links() -> Result<()> {
-        let (db, first) = db_with_work();
-        let second = upsert_work(&db, &NewWork { name: "second".into(), ..Default::default() })?;
-        let version = map_show(&db, first, 9);
-        let target = Target { kind: Kind::Show, trakt_id: 9, title: "x".into() };
-        let plan = Plan { ops: vec![WriteOp::AddWatchlist { season: 1 }], ..Default::default() };
-        insert_plan(&db, first, &target, &plan, version, "uuid-me")?;
-        add_event(&db, first, 1, EpisodeEvent::MarkWatched, None)?;
-        let a = add_folder(&db, "a", Some(first))?;
-        let b = add_folder(&db, "b", Some(first))?;
-        let loose = add_folder(&db, "loose", None)?;
-        for (folder, path, ep) in [(a, "a/1", Some(1)), (b, "b/1", Some(1)), (b, "b/extra", None), (loose, "loose/1", Some(1))] {
-            upsert_file(&db, folder, path, 1, ep, &serde_json::Value::Null)?;
-        }
-        let items = shelf_items(&db)?;
-        assert_eq!(items.iter().map(|i| i.work.clone()).collect::<Vec<_>>(), works(&db)?);
-        let item = items.iter().find(|i| i.work.id == first).unwrap();
-        assert_eq!((item.files, item.watched, item.mapping_status.as_deref(), item.pending_plan), (3, 1, Some("manual"), true));
-        let other = items.iter().find(|i| i.work.id == second).unwrap();
-        assert_eq!((other.files, other.watched, &other.mapping_status, other.pending_plan), (0, 0, &None, false));
-        set_folder_work(&db, b, Some(second))?;
-        for item in shelf_items(&db)? {
-            assert_eq!(item.files, files_of_work(&db, item.work.id)?.len());
-        }
-        delete_work(&db, first)?;
-        assert_eq!(file_counts_by_work(&db)?, HashMap::from([(second, 2)]));
         Ok(())
     }
 
