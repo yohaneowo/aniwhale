@@ -221,6 +221,7 @@ fn main() {
             commands::pick_folder,
             commands::add_folder,
             commands::folders,
+            commands::work_titles,
             commands::rescan_folder,
             commands::set_folder_work,
             commands::remove_folder,

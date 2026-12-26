@@ -48,6 +48,7 @@ describe("api", () => {
       () => api.rateWork(1, 8),
       () => api.markWatched(1, 2),
       () => api.folders(),
+      () => api.workTitles(),
       () => api.playFile(1),
       () => api.computeMapping(1, false),
       () => api.traktSearch("x"),

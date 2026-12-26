@@ -50,6 +50,7 @@ fn every_changing_command_is_refused_while_sending() {
         "work_detail",
         "pick_folder",
         "folders",
+        "work_titles",
         "trakt_search",
         "plans",
         "write_log",

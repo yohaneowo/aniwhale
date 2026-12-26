@@ -486,6 +486,11 @@ pub fn folders(state: State<AppState>) -> R<Vec<FolderView>> {
 }
 
 #[tauri::command(async)]
+pub fn work_titles(state: State<AppState>) -> R<Vec<store::WorkTitle>> {
+    store::work_titles(&db!(state)).map_err(err)
+}
+
+#[tauri::command(async)]
 pub fn rescan_folder(state: State<AppState>, folder_id: i64) -> R<ScanReport> {
     let db = db!(state);
     idle!(db);
