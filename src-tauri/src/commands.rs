@@ -351,7 +351,7 @@ pub struct EpisodeRow {
     files: Vec<FileRow>,
 }
 
-fn group_episodes(declared: Option<u32>, files: Vec<FileRow>, watched: &BTreeSet<u32>) -> (Vec<EpisodeRow>, Vec<FileRow>) {
+fn group_episodes(declared: Option<u32>, files: Vec<FileRow>, watched: &std::collections::BTreeSet<u32>) -> (Vec<EpisodeRow>, Vec<FileRow>) {
     let max_file_ep = files.iter().filter_map(|f| f.episode).max().unwrap_or(0);
     let n = declared.unwrap_or(0).max(max_file_ep).max(watched.last().copied().unwrap_or(0));
     let mut episodes: Vec<_> = (1..=n).map(|ep| EpisodeRow { ep, watched: watched.contains(&ep), files: Vec::new() }).collect();
@@ -380,7 +380,7 @@ fn work_detail_keeps_file_order_and_skips_episode_zero() {
     let file =
         |path: &str, episode| FileRow { id: 1, folder_id: 1, path: path.into(), size: 1024, episode, position_sec: Some(30.0), duration_sec: Some(120.0), percent: Some(25.0) };
     let files = vec![file("zero", Some(0)), file("a", Some(3)), file("b", Some(3)), file("y", None), file("z", None)];
-    let (rows, other) = group_episodes(Some(2), files, &BTreeSet::from([1]));
+    let (rows, other) = group_episodes(Some(2), files, &std::collections::BTreeSet::from([1]));
     let summary: Vec<_> = rows.iter().map(|r| (r.ep, r.watched, r.files.len())).collect();
     assert_eq!(summary, [(1, true, 0), (2, false, 0), (3, false, 2)]);
     assert_eq!(rows[2].files, [file("a", Some(3)), file("b", Some(3))]);
@@ -389,9 +389,9 @@ fn work_detail_keeps_file_order_and_skips_episode_zero() {
 
 #[test]
 fn work_detail_includes_declared_and_watched_episodes_without_files() {
-    assert!(group_episodes(None, vec![], &BTreeSet::new()).0.is_empty());
-    assert_eq!(group_episodes(Some(12), vec![], &BTreeSet::from([1])).0.len(), 12);
-    let (rows, _) = group_episodes(Some(2), vec![], &BTreeSet::from([4]));
+    assert!(group_episodes(None, vec![], &std::collections::BTreeSet::new()).0.is_empty());
+    assert_eq!(group_episodes(Some(12), vec![], &std::collections::BTreeSet::from([1])).0.len(), 12);
+    let (rows, _) = group_episodes(Some(2), vec![], &std::collections::BTreeSet::from([4]));
     assert_eq!(rows.len(), 4);
     assert!(rows[3].watched && rows[3].files.is_empty());
 }
