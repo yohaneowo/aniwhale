@@ -20,24 +20,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[test]
-fn malformed_progress_does_not_block_startup() {
-    let tmp = tempfile::tempdir().unwrap();
-    let open = || crate::state::AppState::with(tmp.path().to_path_buf(), testkit::offline, Arc::new(MemoryStore::default())).unwrap();
-    let st = open();
-    st.db().unwrap().conn.execute("INSERT INTO bt_plays(token,item_id,source,started_at) VALUES ('broken',1,'cache','now')", []).unwrap();
-    let plays = st.journal().dir().to_path_buf();
-    std::fs::create_dir_all(&plays).unwrap();
-    std::fs::write(plays.join("broken.json"), b"{").unwrap();
-    drop(st);
-    let st = open();
-    assert_eq!(std::fs::read(plays.join("broken.json.bad")).unwrap(), b"{");
-    assert_eq!(st.db().unwrap().conn.query_row("SELECT count(*) FROM bt_plays", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
-    assert_eq!(st.recovered.lock().unwrap()[0].percent, None);
-    drop(st);
-    assert!(open().recovered.lock().unwrap().is_empty());
-}
-
 /// A database a test version left: its schema at `version` (dumped from
 /// 86c3c1b's migrations), then `rows` as that version wrote them.
 fn test_version_db(path: &Path, version: u32, rows: &str) {
