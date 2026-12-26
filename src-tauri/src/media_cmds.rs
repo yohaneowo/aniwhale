@@ -901,14 +901,22 @@ pub struct CacheRow {
     finished: bool,
 }
 
+// Episodes from one torrent can share a directory. Take one size reading per
+// exact directory string for this list, then refresh it on the next request.
+fn cache_dir_sizes() -> impl FnMut(&str) -> u64 {
+    let mut sizes = BTreeMap::new();
+    move |dir| *sizes.entry(dir.to_owned()).or_insert_with(|| media::dir_size(Path::new(dir)))
+}
+
 #[tauri::command(async)]
 pub fn cache_list(state: State<AppState>) -> R<Vec<CacheRow>> {
     let db = db!(state);
     let playing: Vec<i64> = state.plays.all().iter().filter_map(|a| a.item_id).collect();
     let mut out = vec![];
+    let mut dir_size = cache_dir_sizes();
     for item in media::bt_items(&db).map_err(err)? {
         out.push(CacheRow {
-            bytes: media::dir_size(Path::new(&item.dir)),
+            bytes: dir_size(&item.dir),
             running: playing.contains(&item.id),
             finished: finished_file(&state.cache_root, &item).is_some(),
             work_name: work_name(&db, item.work_id),
@@ -1717,6 +1725,28 @@ pub fn shelf_media_of(state: &AppState, db: &Db) -> anyhow::Result<BTreeMap<i64,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_list_reuses_sizes_only_for_the_same_directory_and_request() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = root.path().join("shared");
+        let other = root.path().join("other");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(shared.join("ep1"), b"123").unwrap();
+        std::fs::write(other.join("ep1"), b"12").unwrap();
+
+        let mut size = cache_dir_sizes();
+        assert_eq!(size(shared.to_str().unwrap()), 3);
+        std::fs::write(shared.join("ep2"), b"4567").unwrap();
+        assert_eq!(size(other.to_str().unwrap()), 2);
+        assert_eq!(size(root.path().join("missing").to_str().unwrap()), 0);
+        assert_eq!(size(shared.to_str().unwrap()), 3);
+        assert_eq!(size(shared.join(".").to_str().unwrap()), 7);
+
+        let mut next = cache_dir_sizes();
+        assert_eq!(next(shared.to_str().unwrap()), 7);
+    }
 
     fn f(index: usize, path: &str) -> TorrentFile {
         TorrentFile { index, path: path.into(), len: 1 }
