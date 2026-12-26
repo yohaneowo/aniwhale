@@ -33,6 +33,26 @@ For `web/` use Node 24 and pnpm 10. Run `pnpm -C web install --frozen-lockfile` 
 Run `pnpm -C web typecheck` and `pnpm -C web test <test-file>` with the affected test path.
 Use `pnpm -C web build` for build changes. Leave full cross-platform checks and release packaging to cloud CI.
 
+## Waiting for local checks
+
+Run short commands in the foreground. For a long build or test, keep the tool's job handle,
+work on independent tasks, then use its completion notification or bounded wait and check
+the exit status. A log line can appear before a command fails, and a missing marker can
+leave a sleep loop running after the process has exited.
+
+For a local PowerShell process you started with `Start-Process -PassThru -WindowStyle Hidden`,
+keep the returned `$process` in that session. For example, when ready for the result:
+
+```powershell
+if (-not $process.WaitForExit(60000)) {
+    throw "Still running (PID $($process.Id)). Keep the handle and logs for the next wait."
+}
+if ($process.ExitCode -ne 0) { throw "Check failed with exit code $($process.ExitCode)" }
+```
+
+A timeout leaves the process running. Resume waiting on that job before starting another
+build. For a service that stays running, use a readiness check with a deadline instead.
+
 ## Pull requests and local AI review (babysit-pr)
 
 Use `74855079+yohaneowo@users.noreply.github.com` for author and committer on every commit,
