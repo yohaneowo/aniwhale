@@ -161,7 +161,6 @@ fn main() {
                 }
             }
             app.manage(st.clone());
-            // updates: the check after start-up, 自動更新 (docs/installer-updater.md)
             let eps = updates::endpoints(app.handle());
             app.manage(updates::Updates::new(update_dir, &app.package_info().version.to_string(), updates::configured(&eps)));
             updates::start(app.handle().clone(), st.clone());

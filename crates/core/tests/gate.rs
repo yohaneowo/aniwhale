@@ -4,61 +4,28 @@
 //! confirmed that exact pending plan (id + hash), and (2) live writing was
 //! switched on; and even then only confirmed items that Trakt still lacks.
 
+mod common;
+
 use anime_core::db::Db;
 use anime_core::gate::{self, Outcome};
 use anime_core::http::{json_response, Http, Method, Recorder, Request, Response};
-use anime_core::model::{Kind, MapStatus, WriteOp};
+use anime_core::model::{EpisodeEvent, MapStatus, WriteOp};
 use anime_core::secrets::{MemoryStore, SecretStore};
 use anime_core::store::{self, MappingRow, NewWork};
 use anime_core::sync::{self, Prepared};
 use anime_core::trakt::write::bodies;
 use anime_core::trakt::{Trakt, TOKEN_KEY};
-use serde_json::{json, Value};
+use common::{manual_row, prepare, token, Fake, OWNER};
+use serde_json::json;
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const SHOW: u64 = 4242;
-
-/// A tiny Trakt: 12 aired episodes in S1; history writes are applied.
-struct FakeTrakt {
-    watched: Mutex<BTreeSet<u32>>,
-}
-
-impl FakeTrakt {
-    fn answer(&self, r: &Request) -> Response {
-        let path = r.url.trim_start_matches("https://api.trakt.tv");
-        if r.method == Method::Post {
-            if path == "/sync/history" {
-                let mut n = 0;
-                for s in r.body.as_ref().unwrap()["shows"][0]["seasons"].as_array().unwrap() {
-                    for e in s["episodes"].as_array().unwrap() {
-                        self.watched.lock().unwrap().insert(e["number"].as_u64().unwrap() as u32);
-                        n += 1;
-                    }
-                }
-                return json_response(201, json!({"added": {"episodes": n}, "not_found": {"shows": [], "episodes": []}}));
-            }
-            return json_response(201, json!({"added": {}}));
-        }
-        if path == "/users/settings" {
-            return json_response(200, json!({"user": {"username": "owner", "ids": {"slug": "owner", "uuid": "uuid-owner"}}}));
-        }
-        if path.starts_with(&format!("/shows/{SHOW}/seasons")) {
-            let eps: Vec<Value> = (1..=12).map(|e| json!({"number": e, "first_aired": format!("2020-01-{:02}T10:00:00.000Z", e)})).collect();
-            return json_response(200, json!([{"number": 1, "episodes": eps}]));
-        }
-        if path.starts_with(&format!("/sync/history/shows/{SHOW}")) {
-            let items: Vec<Value> = self.watched.lock().unwrap().iter().map(|e| json!({"episode": {"season": 1, "number": e}})).collect();
-            return json_response(200, json!(items));
-        }
-        json_response(200, json!([]))
-    }
-}
 
 struct World {
     db: Db,
     http: Arc<Recorder>,
-    fake: Arc<FakeTrakt>,
+    fake: Arc<Fake>,
     trakt: Trakt,
     work: i64,
 }
@@ -70,37 +37,17 @@ fn world(status: MapStatus, logged_in: bool) -> World {
         &NewWork { bgm_id: Some(1), name: "テスト".into(), eps: Some(12), platform: "TV".into(), air_date: Some("2020-01-01".into()), ..Default::default() },
     )
     .unwrap();
-    store::save_mapping(
-        &db,
-        work,
-        &MappingRow {
-            status,
-            kind: Some(Kind::Show),
-            trakt_id: Some(SHOW),
-            trakt_slug: "test".into(),
-            trakt_title: "Test (2020)".into(),
-            season: 1,
-            episode_start: 1,
-            trakt_season_eps: None,
-            trakt_aired: None,
-            airing: false,
-            source: "date".into(),
-            reasons: vec![],
-            candidates: json!({}),
-            updated_at: String::new(),
-            version: 0,
-            air_status: String::new(),
-        },
-    )
-    .unwrap();
-    let fake = Arc::new(FakeTrakt { watched: Mutex::new(BTreeSet::new()) });
+    store::save_mapping(&db, work, &MappingRow { status, trakt_slug: "test".into(), trakt_title: "Test (2020)".into(), source: "date".into(), ..manual_row(SHOW, 1, 1) }).unwrap();
+    let fake = Arc::new(Fake::default());
+    fake.st.lock().unwrap().users.insert("AT".into(), (OWNER.into(), "owner".into()));
+    let episodes = (1..=12).map(|ep| (ep, Some(format!("2020-01-{ep:02}T10:00:00.000Z")))).collect();
+    fake.add_show(SHOW, vec![(1, episodes)]);
     let f2 = fake.clone();
     let http = Arc::new(Recorder::new(move |r| f2.answer(r)));
     let secrets = Arc::new(MemoryStore::default());
     if logged_in {
-        let tok = json!({"access_token": "AT", "refresh_token": "RT", "created_at": chrono::Utc::now().timestamp(), "expires_in": 7776000});
-        secrets.set(TOKEN_KEY, &tok.to_string()).unwrap();
-        store::set_account(&db, Some(("uuid-owner", "owner"))).unwrap();
+        secrets.set(TOKEN_KEY, &token("AT")).unwrap();
+        store::set_account(&db, Some((OWNER, "owner"))).unwrap();
     }
     let trakt = Trakt::new(http.clone(), secrets, "cid", "").unpaced();
     World { db, http, fake, trakt, work }
@@ -111,10 +58,11 @@ fn finish_episode(w: &World, ep: u32) {
 }
 
 fn pending(w: &World) -> store::StoredPlan {
-    match sync::prepare_plan(&w.db, &w.trakt, w.work).unwrap() {
-        Prepared::Plan { plan } => plan,
-        other => panic!("expected a plan, got {other:?}"),
-    }
+    prepare(&w.db, &w.trakt, w.work)
+}
+
+fn watched(w: &World) -> BTreeSet<u32> {
+    w.fake.st.lock().unwrap().history.iter().map(|play| play.2).collect()
 }
 
 fn posts(w: &World) -> usize {
@@ -193,7 +141,7 @@ fn confirm_while_live_is_off_is_a_dry_run_with_no_request_at_all() {
     assert_eq!(log.len(), 1);
     assert_eq!(log[0].mode, "dry_run");
     assert!(confirm(&w, p.id, &p.hash).is_err(), "a plan is confirmed once");
-    assert!(w.fake.watched.lock().unwrap().is_empty());
+    assert!(watched(&w).is_empty());
 }
 
 #[test]
@@ -239,7 +187,7 @@ fn live_confirm_sends_exactly_the_confirmed_bodies() {
     assert_eq!(sent[0].url, "https://api.trakt.tv/sync/history");
     assert_eq!(sent[0].body.as_ref().unwrap(), &expect[0].body);
     assert!(sent[0].headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer AT"));
-    assert_eq!(*w.fake.watched.lock().unwrap(), BTreeSet::from([1, 2]));
+    assert_eq!(watched(&w), BTreeSet::from([1, 2]));
     assert_eq!(store::get_plan(&w.db, p.id).unwrap().status, "written");
     // nothing left to write afterwards
     assert!(matches!(sync::prepare_plan(&w.db, &w.trakt, w.work).unwrap(), Prepared::NothingToWrite { .. }));
@@ -261,17 +209,18 @@ fn new_unconfirmed_items_make_the_plan_stale() {
 fn items_trakt_already_has_are_not_sent_again() {
     let w = world(MapStatus::Auto, true);
     gate::set_live_write(&w.db, true).unwrap();
-    finish_episode(&w, 1);
-    finish_episode(&w, 2);
+    for ep in [1, 2] {
+        let at = format!("2021-01-0{ep}T12:00:00Z");
+        store::add_event(&w.db, w.work, ep, EpisodeEvent::Progress(93.0), Some(at)).unwrap();
+    }
     let p = pending(&w);
-    w.fake.watched.lock().unwrap().insert(1); // e.g. the website marked it meanwhile
+    let [WriteOp::AddHistory { season: 1, watched_at, .. }] = p.ops.as_slice() else { panic!("expected S1 history, got {:?}", p.ops) };
+    let expected_time = watched_at.get(&2).expect("episode 2 has a confirmed timestamp");
+    w.fake.st.lock().unwrap().history.push((SHOW, 1, 1, None)); // the website marked it meanwhile
     confirm(&w, p.id, &p.hash).unwrap();
     let sent: Vec<Request> = w.http.requests().into_iter().filter(|r| r.method == Method::Post).collect();
     assert_eq!(sent.len(), 1);
-    assert_eq!(
-        sent[0].body.as_ref().unwrap()["shows"][0]["seasons"][0]["episodes"],
-        json!([{"number": 2, "watched_at": sent[0].body.as_ref().unwrap()["shows"][0]["seasons"][0]["episodes"][0]["watched_at"]}])
-    );
+    assert_eq!(sent[0].body.as_ref().unwrap()["shows"][0]["seasons"][0]["episodes"], json!([{"number": 2, "watched_at": expected_time}]));
 }
 
 #[test]
@@ -325,6 +274,57 @@ fn turning_live_on_does_not_send_earlier_dry_runs() {
     assert_eq!(posts(&w), 0);
 }
 
+// These sources are rustfmt-formatted. Skip one test item at a time,
+// stopping at the first dedented line even if its closing brace is missing.
+fn production_code(text: &str) -> String {
+    let mut lines = text.lines().filter(|line| !line.trim_start().starts_with("//") && !line.trim().is_empty()).peekable();
+    let mut code = String::new();
+    while let Some(line) = lines.next() {
+        if line.trim() == "#[cfg(test)]" {
+            while lines.next_if(|next| next.trim_start().starts_with("#[") && next.trim_end().ends_with(']')).is_some() {}
+            let Some(item) = lines.next() else { break };
+            if item.trim_end().ends_with('{') {
+                let indent = item.len() - item.trim_start().len();
+                while lines.next_if(|next| next.len() - next.trim_start().len() > indent).is_some() {}
+                lines.next_if(|next| next.trim() == "}");
+            }
+            continue;
+        }
+        code.push_str(line);
+        code.push('\n');
+    }
+    code
+}
+
+#[test]
+fn write_scan_keeps_production_code_between_and_after_test_items() {
+    let code = production_code(
+        r#"
+#[cfg(test)]
+mod testkit;
+struct Client {
+    #[cfg(test)]
+    fake: bool,
+    live: bool,
+}
+impl Client {
+    #[cfg(test)]
+    fn fake(&self) {
+        self.post_sync("test");
+    }
+    fn send(&self) { self.post_sync("live"); }
+}
+#[cfg(test)]
+mod tests {
+    fn simulated() { confirm_live(); }
+}
+fn main() { set_live_write(true); }
+"#,
+    );
+    assert!(!code.contains("testkit") && !code.contains("fake") && !code.contains("confirm_live("));
+    assert!(code.contains("live: bool") && code.contains("post_sync(") && code.contains("set_live_write("));
+}
+
 /// Source scan: the only code that may POST to Trakt's write endpoints is the
 /// gate (via `post_sync` in trakt/write.rs). OAuth token calls live in auth.rs.
 #[test]
@@ -342,12 +342,7 @@ fn no_other_write_paths() {
     for f in &files {
         let rel = f.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
         let text = std::fs::read_to_string(f).unwrap();
-        // strip the test module (test doubles) and comment lines
-        let code: String = text.split("#[cfg(test)]").next().unwrap().lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join(
-            "
-",
-        );
-        let code = code.as_str();
+        let code = production_code(&text);
         for (needle, allowed) in [
             ("post_sync(", &["crates/core/src/gate.rs", "crates/core/src/trakt/write.rs"][..]),
             // phase 3c: member_tests drives a live write end to end to check what the server is told afterwards
@@ -420,11 +415,10 @@ fn no_other_write_paths() {
         }
         // every other /sync/ literal must be a GET in read.rs
         if rel != "crates/core/src/trakt/write.rs" {
-            for line in code.lines().filter(|l| l.contains("\"/sync/") || l.contains("(\"/sync/")) {
+            for line in code.lines().filter(|l| l.contains("\"/sync/")) {
                 // 3b fix 1: get_guarded / get_pages are the same GETs with a login guard and a page cap
                 let ok = rel == "crates/core/src/trakt/read.rs"
                     && (line.contains("self.get(")
-                        || line.contains("self.get_all(")
                         || line.contains("self.list(")
                         || line.contains(".list(\"/sync/")
                         || line.contains("self.get_guarded(")
@@ -460,14 +454,13 @@ fn walk(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 fn m1_release_builds_have_no_local_test_theater() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
     let theater = std::fs::read_to_string(root.join("crates/core/src/member/theater.rs")).unwrap();
-    let code = theater.split("#[cfg(test)]").next().unwrap();
+    let code = production_code(&theater);
     // the cookie: only under debug assertions
     let cookie = code.find("return Some(\"yo_media_l\")").expect("the local cookie name");
     assert!(code[..cookie].trim_end().ends_with("#[cfg(debug_assertions)]"), "yo_media_l is for debug builds only");
     assert_eq!(code.matches("yo_media_l").count(), 1, "the local cookie is named in one place");
     // the media origin: the local check exists in debug builds; release has the one that says no
-    let debug_fn = code
-        .find("#[cfg(debug_assertions)]\nfn local_test_media_ok(")
+    code.find("#[cfg(debug_assertions)]\nfn local_test_media_ok(")
         .or_else(|| code.find("#[cfg(debug_assertions)]\r\nfn local_test_media_ok("))
         .expect("the debug-only local media check");
     let release_fn = code
@@ -476,7 +469,6 @@ fn m1_release_builds_have_no_local_test_theater() {
         .expect("the release answer");
     assert!(code[release_fn..].contains("    false\n") || code[release_fn..].contains("    false\r\n"));
     assert_eq!(code.matches("fn local_test_media_ok(").count(), 2);
-    assert!(debug_fn != release_fn);
     assert!(code.contains("return local_test_media_ok(&u);"));
     // nothing turns debug assertions on in release
     for f in ["Cargo.toml", "src-tauri/Cargo.toml", "crates/core/Cargo.toml", "crates/bt/Cargo.toml", ".cargo/config.toml", ".cargo/config"] {

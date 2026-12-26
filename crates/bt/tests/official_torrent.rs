@@ -15,7 +15,7 @@
 //!   `TOS_FILE=<…/tears_of_steel_1080p.webm> MPV=<mpv.exe> cargo test -p
 //!   anime-bt --test official_torrent -- --ignored --nocapture --test-threads 1`
 
-use anime_bt::{check_torrent_bytes, Engine, EngineConfig, Meta, Source, TorrentFile, APP_UPLOAD_LIMIT};
+use anime_bt::{check_torrent_bytes, Engine, EngineConfig, Meta, Source, TorrentFile, APP_UPLOAD_LIMIT, PACE_BURST};
 use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 const TOS_HASH: &str = "02767050e0be2fd4db9a2ad6c12416ac806ed6ed";
 const TOS_LEN: u64 = 571_346_576;
+const TOS_NAME: &str = "tears_of_steel_1080p.webm";
 
 fn torrent_bytes() -> Vec<u8> {
     std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tears_of_steel_1080p.webm.torrent")).unwrap()
@@ -41,7 +42,7 @@ fn the_official_torrent_without_any_network() {
     let meta = e.inspect(&Source::Torrent(torrent_bytes()), &[], Duration::from_secs(10)).unwrap();
     assert_eq!(meta.info_hash, TOS_HASH);
     assert_eq!(meta.files.len(), 1);
-    assert_eq!(meta.files[0].path, "tears_of_steel_1080p.webm");
+    assert_eq!(meta.files[0].path, TOS_NAME);
     assert_eq!(meta.files[0].len, TOS_LEN);
     assert!(e.running().is_empty(), "inspecting adds nothing");
     let dir = tmp.path().join(TOS_HASH);
@@ -67,6 +68,37 @@ fn the_official_torrent_without_any_network() {
     drop(e);
 }
 
+#[test]
+fn failed_initial_check_keeps_the_cache_and_allows_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = Engine::start(offline(tmp.path())).unwrap();
+    // A readable piece with no expected hash fails during the initial check, after insertion.
+    let bytes = b"d4:infod6:lengthi1e4:name5:a.bin12:piece lengthi16384e6:pieces0:ee";
+    let meta = e.inspect(&Source::Torrent(bytes.to_vec()), &[], Duration::from_secs(10)).unwrap();
+    let cached = tmp.path().join("a.bin");
+    std::fs::write(&cached, b"x").unwrap();
+    let err = e.add(&meta, tmp.path(), 0, &[]).unwrap_err();
+    assert!(err.to_string().contains("piece index invalid"), "{err:#}");
+    assert_eq!(e.find(&meta.info_hash), None);
+    assert_eq!(std::fs::read(cached).unwrap(), b"x");
+
+    // In an empty folder there is no cached piece to check.
+    let id = e.add(&meta, &tmp.path().join("retry"), 0, &[]).unwrap();
+    assert_eq!(e.find(&meta.info_hash), Some(id));
+}
+
+#[test]
+fn upload_cap_must_cover_the_session_burst_and_minimum_rate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("cache");
+    for cap in [0, 8192, PACE_BURST] {
+        assert!(Engine::start(EngineConfig { upload_limit_bps: cap, ..offline(&root) }).is_err());
+    }
+    assert!(!root.exists());
+    let e = Engine::start(EngineConfig { upload_limit_bps: PACE_BURST + 1, ..offline(&root) }).unwrap();
+    assert_eq!(e.upload_limit(), PACE_BURST + 1);
+}
+
 // ------------------------------------------------------------ local swarm (by hand)
 
 fn env_path(k: &str) -> Option<PathBuf> {
@@ -77,13 +109,40 @@ fn local(root: &Path, upload: u32) -> EngineConfig {
     EngineConfig { cache_root: root.to_path_buf(), upload_limit_bps: upload, dht: false, trackers: false, listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))) }
 }
 
+fn seed_copy(file: &Path, work: &Path) -> PathBuf {
+    // The engine opens the metadata's file name for writing and may resize it.
+    let root = work.join("seed");
+    std::fs::create_dir(&root).unwrap();
+    let mut source = std::fs::File::open(file).unwrap();
+    let mut copy = std::fs::File::create_new(root.join(TOS_NAME)).unwrap();
+    std::io::copy(&mut source, &mut copy).unwrap();
+    root
+}
+
+#[test]
+fn seeding_uses_an_independent_copy_of_the_supplied_file() {
+    let source = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let file = source.path().join("renamed.webm");
+    let sibling = source.path().join(TOS_NAME);
+    std::fs::write(&file, b"input").unwrap();
+    std::fs::write(&sibling, b"unrelated").unwrap();
+    let root = seed_copy(&file, work.path());
+    assert!(root.starts_with(work.path()));
+    assert_eq!(std::fs::read(root.join(TOS_NAME)).unwrap(), b"input");
+    std::fs::write(root.join(TOS_NAME), b"").unwrap();
+    assert_eq!(std::fs::read(file).unwrap(), b"input");
+    assert_eq!(std::fs::read(sibling).unwrap(), b"unrelated");
+}
+
 /// The seeder: the official file in its own folder (its cache root),
 /// checked against the torrent, uploading at most 2 MiB/s (the prototype's
 /// controlled seeder).
-fn seeder(file: &Path, _work: &Path) -> (Engine, SocketAddr) {
-    let e = Engine::start(local(file.parent().unwrap(), 2 * 1024 * 1024)).unwrap();
+fn seeder(file: &Path, work: &Path) -> (Engine, SocketAddr) {
+    let root = seed_copy(file, work);
+    let e = Engine::start(local(&root, 2 * 1024 * 1024)).unwrap();
     let meta = e.inspect(&Source::Torrent(torrent_bytes()), &[], Duration::from_secs(10)).unwrap();
-    let id = e.add(&meta, file.parent().unwrap(), 0, &[]).unwrap();
+    let id = e.add(&meta, &root, 0, &[]).unwrap();
     let t = Instant::now();
     while !e.stats(id).unwrap().finished {
         assert!(t.elapsed() < Duration::from_secs(300), "the file does not match the torrent");
@@ -112,38 +171,56 @@ impl Mpv {
     }
 
     /// Seconds until mpv's playback position moved 0.5 s past where it started.
-    fn wait_playing(&mut self, timeout: Duration) -> Option<f64> {
+    fn wait_playing(self, timeout: Duration) -> Option<f64> {
         let t0 = Instant::now();
-        let f = loop {
+        let mut pipe = loop {
             match std::fs::OpenOptions::new().read(true).write(true).open(&self.pipe) {
                 Ok(f) => break f,
                 Err(_) if t0.elapsed() < timeout => std::thread::sleep(Duration::from_millis(20)),
                 Err(_) => return None,
             }
         };
-        let mut w = f.try_clone().unwrap();
-        writeln!(w, r#"{{"command":["observe_property",1,"time-pos"]}}"#).unwrap();
-        let mut first: Option<f64> = None;
-        for line in BufReader::new(f).lines() {
-            let Ok(line) = line else { return None };
-            if t0.elapsed() > timeout {
-                return None;
-            }
-            if let Ok(v) = serde_json_lite(&line) {
-                let p = v;
-                let start = *first.get_or_insert(p);
-                if p - start >= 0.5 {
-                    return Some(t0.elapsed().as_secs_f64());
-                }
-            }
-        }
-        None
+        writeln!(pipe, r#"{{"command":["observe_property",1,"time-pos"]}}"#).ok()?;
+        wait_for_position(BufReader::new(pipe), t0, timeout, || drop(self))
     }
+}
 
-    fn quit(mut self) {
+impl Drop for Mpv {
+    fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+fn wait_for_position(reader: impl BufRead + Send, t0: Instant, timeout: Duration, quit: impl FnOnce()) -> Option<f64> {
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let mut first = None;
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                let Ok(p) = serde_json_lite(&line) else { continue };
+                if p - *first.get_or_insert(p) >= 0.5 {
+                    let _ = tx.send(t0.elapsed());
+                    break;
+                }
+            }
+        });
+        let elapsed = rx.recv_timeout(timeout.saturating_sub(t0.elapsed())).ok();
+        // Closing mpv's end of a silent pipe unblocks lines() before the scope joins the reader.
+        quit();
+        elapsed.filter(|d| *d <= timeout).map(|d| d.as_secs_f64())
+    })
+}
+
+#[test]
+fn partial_mpv_event_times_out_and_closes_the_pipe() {
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(b"{").unwrap();
+    let timeout = Duration::from_millis(20);
+    let t0 = Instant::now();
+    assert_eq!(wait_for_position(BufReader::new(reader), t0, timeout, || drop(writer)), None);
+    assert!(t0.elapsed() >= timeout);
 }
 
 /// time-pos out of an mpv event line, without a JSON dependency.
@@ -172,14 +249,11 @@ fn local_swarm_start_up_time_with_mpv() {
         // a cold engine and an empty folder every time
         let root = work.path().join(format!("leech-{run}"));
         let e = Engine::start(local(&root, APP_UPLOAD_LIMIT)).unwrap();
-        let t0 = Instant::now();
         let meta = e.inspect(&Source::Torrent(torrent_bytes()), &[], Duration::from_secs(10)).unwrap();
         let id = e.add(&meta, &root.join(TOS_HASH), 0, &[seed_addr]).unwrap();
         let url = e.stream_url(id, 0).unwrap();
-        let mut m = Mpv::start(&mpv, &url);
+        let m = Mpv::start(&mpv, &url);
         let played = m.wait_playing(Duration::from_secs(60));
-        let total = t0.elapsed().as_secs_f64();
-        m.quit();
         let st = e.stats(id).unwrap();
         e.stop(id).unwrap();
         e.close_all();
@@ -192,7 +266,6 @@ fn local_swarm_start_up_time_with_mpv() {
             st.uploaded_bytes,
             !root.exists()
         );
-        let _ = total;
         times.push(played.expect("mpv started playing"));
     }
     times.sort_by(f64::total_cmp);
@@ -200,9 +273,6 @@ fn local_swarm_start_up_time_with_mpv() {
     assert!(times[2] <= 8.0, "median start-up within the prototype's 8 s bar");
     seed.close_all();
 }
-
-// The upload cap on a real connection: tests/upload_cap.rs (made-up data on
-// 127.0.0.1, every run; it replaced the by-hand swarm measure, fix 2).
 
 // ------------------------------------------------------------ H04 (always runs, offline)
 

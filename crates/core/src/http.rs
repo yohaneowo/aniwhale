@@ -179,7 +179,6 @@ pub fn is_temporary(e: &anyhow::Error) -> bool {
 /// Test double: records every request and answers from a closure.
 pub struct Recorder {
     pub log: Mutex<Vec<Request>>,
-    #[allow(clippy::type_complexity)]
     pub answer: Box<dyn Fn(&Request) -> Response + Send + Sync>,
 }
 

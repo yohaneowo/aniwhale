@@ -2,12 +2,8 @@
 //!
 //! A stand-in for mpv: a named pipe the test serves (mpv's JSON IPC) and a
 //! child process that keeps running (the mpv window left open). The app's
-//! BT end of play is [`follow`] followed by the seeding guard's stop (see
-//! `follow_bt` in `src-tauri/src/media_cmds.rs`); this test runs exactly
-//! that with a fake engine. The started file ends (mpv went on to a file
-//! dropped on its window, or the owner stopped it), the IPC never comes up,
-//! or it breaks: the torrent is out of the session within seconds while the
-//! player process still runs.
+//! Drive follow_with and a fake seeding guard through file changes, stop,
+//! and IPC failures. Seeding must stop even if the player process lingers.
 //!
 //! On b7e96cb `follow` only returned once the pipe closed and the process
 //! exited, so the torrent stayed in the session (and kept uploading).
@@ -102,10 +98,6 @@ fn play_and_measure(pipe: String, ipc_timeout: Duration) -> (Duration, Vec<usize
     (if got.is_ok() { took } else { Duration::MAX }, left, pct, pid)
 }
 
-fn line(s: &str) -> String {
-    s.to_string()
-}
-
 #[test]
 fn h02_the_episode_ends_while_the_mpv_window_stays_open() {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
@@ -113,28 +105,28 @@ fn h02_the_episode_ends_while_the_mpv_window_stays_open() {
         (
             "a file dropped on the mpv window",
             vec![
-                line(r#"{"event":"start-file","playlist_entry_id":1}"#),
+                r#"{"event":"start-file","playlist_entry_id":1}"#.into(),
                 format!(r#"{{"event":"property-change","id":1,"name":"path","data":"{URL}"}}"#),
-                line(r#"{"event":"property-change","id":4,"name":"percent-pos","data":42.0}"#),
-                line(r#"{"event":"end-file","reason":"stop","playlist_entry_id":1}"#),
-                line(r#"{"event":"start-file","playlist_entry_id":2}"#),
-                line(r#"{"event":"property-change","id":1,"name":"path","data":"D:\\other\\film.mkv"}"#),
+                r#"{"event":"property-change","id":4,"name":"percent-pos","data":42.0}"#.into(),
+                r#"{"event":"end-file","reason":"stop","playlist_entry_id":1}"#.into(),
+                r#"{"event":"start-file","playlist_entry_id":2}"#.into(),
+                r#"{"event":"property-change","id":1,"name":"path","data":"D:\\other\\film.mkv"}"#.into(),
             ],
         ),
         (
             "the episode played to its end, the window kept open",
             vec![
                 format!(r#"{{"event":"property-change","id":1,"name":"path","data":"{URL}"}}"#),
-                line(r#"{"event":"property-change","id":4,"name":"percent-pos","data":99.5}"#),
-                line(r#"{"event":"end-file","reason":"eof","playlist_entry_id":1}"#),
+                r#"{"event":"property-change","id":4,"name":"percent-pos","data":99.5}"#.into(),
+                r#"{"event":"end-file","reason":"eof","playlist_entry_id":1}"#.into(),
             ],
         ),
         (
             "another file loaded over the IPC (mpv names a new path)",
             vec![
                 format!(r#"{{"event":"property-change","id":1,"name":"path","data":"{URL}"}}"#),
-                line(r#"{"event":"property-change","id":4,"name":"percent-pos","data":30.0}"#),
-                line(r#"{"event":"property-change","id":1,"name":"path","data":"D:\\other\\film.mkv"}"#),
+                r#"{"event":"property-change","id":4,"name":"percent-pos","data":30.0}"#.into(),
+                r#"{"event":"property-change","id":1,"name":"path","data":"D:\\other\\film.mkv"}"#.into(),
             ],
         ),
     ] {

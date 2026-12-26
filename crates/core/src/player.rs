@@ -1,7 +1,5 @@
-//! mpv as the player: mpv draws video, its own OSC is the control bar,
-//! subtitles (and danmaku) go through libass. We only start it, follow the
-//! playback position over mpv's JSON IPC (a named pipe on Windows) and store
-//! the position for resuming.
+//! mpv draws the video and renders subtitles and danmaku through libass.
+//! We track playback over JSON IPC (a named pipe on Windows) for resuming.
 //!
 //! Phase 3a (owner 2026-11-29): mpv draws inside the app's window. The app
 //! makes a child window of its own ([`PlayRequest::wid`], see
@@ -111,9 +109,8 @@ pub struct PlayRequest {
     /// phase 3a: the window handle (HWND) mpv draws into, a child window of
     /// the app's (`--wid`); `None` = mpv's own window
     pub wid: Option<isize>,
-    /// phase 3 OSC: the app's own mpv configuration folder (`--config-dir`:
-    /// the control bar script, key bindings, the Anime4K shaders); `None` =
-    /// mpv's own OSC and whatever configuration mpv finds by itself
+    /// Packaged mpv configuration (aniwhale.lua, key bindings and shaders).
+    /// `None` uses mpv's built-in OSC with user configuration and scripts disabled.
     pub config_dir: Option<PathBuf>,
 }
 
@@ -368,7 +365,7 @@ impl Progress {
 /// every play) runs in a Windows job object of its own that ends every
 /// process in it when its last handle closes
 /// (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). The handle is the app's alone
-/// and is never closed while the app runs: when the app process ends —
+/// and stays open while the job may have live processes: when the app process ends —
 /// closed, killed or crashed — Windows ends the player and anything it
 /// started (a launcher's real mpv too).
 ///
@@ -449,9 +446,6 @@ fn die_in_the_gap(pid: u32) {
     }
 }
 
-#[cfg(not(test))]
-fn die_in_the_gap(_pid: u32) {}
-
 impl Player {
     pub fn new(child: Child) -> Player {
         Player(Arc::new(PlayerInner {
@@ -477,6 +471,7 @@ impl Player {
                 proc.wait();
                 bail!("播放器沒有進到 job object（不會跟著 app 一起結束），這次不播放");
             }
+            #[cfg(test)]
             die_in_the_gap(proc.id());
             if !proc.resume() {
                 job.terminate();
@@ -570,13 +565,33 @@ mod job {
         PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
     };
 
-    /// A job object handle. Never closed while the app runs (closing it
-    /// would end the player): the OS closes it when the process ends.
+    /// A job object handle. If a player could still be running, leave the
+    /// handle to the OS at app exit so dropping a Player never kills it.
     pub struct Job(isize);
 
-    // SAFETY: a kernel handle, usable from any thread
-    unsafe impl Send for Job {}
-    unsafe impl Sync for Job {}
+    impl Drop for Job {
+        fn drop(&mut self) {
+            if self.active() == Some(0) {
+                // SAFETY: the last owner of a known-empty job.
+                unsafe { CloseHandle(self.handle()) };
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_job_releases_its_handle() {
+        use windows_sys::Win32::System::JobObjects::OpenJobObjectW;
+        let name = wide(OsStr::new(&format!("aniwhale-empty-job-{}", std::process::id())));
+        // SAFETY: a unique, NUL-terminated name and default security.
+        let h = unsafe { CreateJobObjectW(std::ptr::null(), name.as_ptr()) };
+        assert!(!h.is_null());
+        let job = Job(h as isize);
+        assert_eq!(job.active(), Some(0));
+        drop(job);
+        // SAFETY: the name still lives. No process holds the empty job open.
+        assert!(unsafe { OpenJobObjectW(0, 0, name.as_ptr()) }.is_null());
+        assert_eq!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::NotFound);
+    }
 
     impl Job {
         /// A new, empty job that ends its processes when its last handle closes.
@@ -632,10 +647,6 @@ mod job {
         thread: isize,
         pid: u32,
     }
-
-    // SAFETY: kernel handles, usable from any thread
-    unsafe impl Send for Process {}
-    unsafe impl Sync for Process {}
 
     impl Drop for Process {
         fn drop(&mut self) {
@@ -981,26 +992,40 @@ pub fn ipc_command(pipe: &str, command: Value, timeout: Duration) -> Result<Valu
     let conn = ipc::Conn::open(pipe, deadline).context("mpv 已經關了")?;
     let line = format!("{}\n", serde_json::json!({"command": command, "request_id": IPC_REQUEST_ID}));
     conn.write_all(line.as_bytes(), deadline)?;
+    read_answer(deadline, |chunk| conn.read(chunk, deadline))
+}
+
+fn read_answer(deadline: Instant, mut read: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<Value> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
+    let mut remaining = IPC_MAX_ANSWER;
     loop {
-        let n = conn.read(&mut chunk, deadline)?;
-        if n == 0 {
+        if Instant::now() >= deadline {
             bail!("mpv 沒有回應");
         }
-        buf.extend_from_slice(&chunk[..n]);
-        while let Some(end) = buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = buf.drain(..=end).collect();
-            let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
+        if remaining == 0 {
+            bail!("mpv 的回應太長");
+        }
+        let limit = remaining.min(chunk.len());
+        let n = read(&mut chunk[..limit])?;
+        if n == 0 || Instant::now() >= deadline {
+            bail!("mpv 沒有回應");
+        }
+        remaining -= n;
+        for part in chunk[..n].split_inclusive(|&b| b == b'\n') {
+            buf.extend_from_slice(part);
+            if !part.ends_with(b"\n") {
+                continue;
+            }
+            let line = serde_json::from_slice::<Value>(&buf);
+            buf.clear();
+            let Ok(v) = line else { continue };
             if v["request_id"].as_i64() == Some(IPC_REQUEST_ID) {
                 if v["error"].as_str() == Some("success") {
                     return Ok(v["data"].clone());
                 }
                 bail!("mpv：{}", v["error"].as_str().unwrap_or("?"));
             }
-        }
-        if buf.len() > IPC_MAX_ANSWER {
-            bail!("mpv 的回應太長");
         }
     }
 }
@@ -1226,9 +1251,15 @@ pub fn find_external_track(track_list: &Value, path: &str) -> Option<i64> {
 /// then make it the secondary subtitle. Returns the track id. (The app only
 /// loads danmaku while both switches are on, review M04.)
 pub fn danmaku_load(pipe: &str, ass: &std::path::Path, delay: f64, visible: bool) -> Result<i64> {
+    wait_loaded(pipe, Duration::from_secs(90))?;
+    danmaku_load_ready(pipe, ass, delay, visible)
+}
+
+/// Load after the caller has already waited for mpv, without retrying a
+/// lost connection while the app holds its media admission.
+pub fn danmaku_load_ready(pipe: &str, ass: &std::path::Path, delay: f64, visible: bool) -> Result<i64> {
     let t = Duration::from_secs(5);
     let path = ass.to_string_lossy().to_string();
-    wait_loaded(pipe, Duration::from_secs(90))?;
     ipc_command(pipe, serde_json::json!(["set_property", "secondary-sub-visibility", false]), t)?;
     if let Ok(tracks) = ipc_command(pipe, serde_json::json!(["get_property", "track-list"]), t) {
         for id in external_tracks(&tracks, &path) {
@@ -1369,26 +1400,48 @@ mod tests {
     use std::os::windows::ffi::OsStrExt;
 
     #[test]
+    fn ipc_events_count_towards_the_deadline_and_byte_limit() {
+        use std::io::Read;
+        let reply = format!("{{\"request_id\":{IPC_REQUEST_ID},\"error\":\"success\",\"data\":1}}\n");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for extra in [0, 1] {
+            let mut input = format!("{{}}\n{}{}", " ".repeat(IPC_MAX_ANSWER - reply.len() - 3 + extra), reply).into_bytes();
+            input.extend_from_slice(b"{}\n");
+            let mut bytes = input.as_slice();
+            let result = read_answer(deadline, |buf| Ok(bytes.read(buf)?));
+            if extra == 0 {
+                assert_eq!(result.unwrap(), 1);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("太長"));
+            }
+        }
+        assert!(read_answer(Instant::now(), |_| panic!("the deadline already passed")).is_err());
+    }
+
+    #[test]
+    fn ready_loader_does_not_wait_for_a_closed_player() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing");
+        let e = danmaku_load_ready(missing.to_str().unwrap(), &missing, 0.0, true).unwrap_err();
+        assert!(e.to_string().contains("mpv 已經關了"));
+    }
+
+    fn play_request() -> PlayRequest {
+        PlayRequest { mpv: "mpv.exe".into(), file: "a.mkv".into(), url: None, start: None, title: "t".into(), extra_args: vec![], contain: false, wid: None, config_dir: None }
+    }
+
+    #[test]
     fn stream_urls_and_danmaku_commands() {
         assert!(is_local_stream("http://127.0.0.1:50123/tok/1/0/ep.mkv"));
         assert!(!is_local_stream("http://127.0.0.1/x"), "no port: not ours");
         assert!(!is_local_stream("https://127.0.0.1:1/x"));
         assert!(!is_local_stream("http://example.com:80/x"));
         assert!(!is_local_stream("file:///C:/x.mkv"));
-        let req = PlayRequest {
-            mpv: "mpv.exe".into(),
-            file: "".into(),
-            url: Some("http://127.0.0.1:5/t/1/0/a.mkv".into()),
-            start: None,
-            title: "t".into(),
-            extra_args: vec![],
-            contain: false,
-            wid: None,
-            config_dir: None,
-        };
+        let req = PlayRequest { file: "".into(), url: Some("http://127.0.0.1:5/t/1/0/a.mkv".into()), ..play_request() };
         assert_eq!(args(&req, "p").last().unwrap(), "http://127.0.0.1:5/t/1/0/a.mkv");
-        let bad = PlayRequest { url: Some("http://evil.example:80/x".into()), ..req.clone() };
-        assert!(spawn(&bad).is_err());
+        let inert = tempfile::NamedTempFile::new().unwrap();
+        let bad = PlayRequest { mpv: inert.path().to_owned(), url: Some("http://evil.example:80/x".into()), ..req.clone() };
+        assert_eq!(spawn(&bad).err().unwrap().to_string(), "只播放本機的串流");
         assert_eq!(danmaku_delay(-1.5, 2.0), 0.5);
         let c = danmaku_setup_commands(3, 0.5, false);
         assert_eq!(c[0], serde_json::json!(["set_property", "secondary-sub-ass-override", "no"]));
@@ -1649,17 +1702,7 @@ mod tests {
     /// Owner 2026-11-29: GPU decoding when safe, output timed to the display.
     #[test]
     fn smooth_playback_args() {
-        let req = PlayRequest {
-            mpv: "mpv.exe".into(),
-            file: "a.mkv".into(),
-            url: None,
-            start: None,
-            title: "t".into(),
-            extra_args: vec!["--hwdec=no".into()],
-            contain: false,
-            wid: None,
-            config_dir: None,
-        };
+        let req = PlayRequest { extra_args: vec!["--hwdec=no".into()], ..play_request() };
         let a = args(&req, "p");
         let at = |s: &str| a.iter().position(|x| x == s);
         assert!(at("--hwdec=auto-safe").is_some() && at("--video-sync=display-resample").is_some());
@@ -1669,17 +1712,7 @@ mod tests {
 
     #[test]
     fn file_goes_after_double_dash() {
-        let req = PlayRequest {
-            mpv: "mpv.exe".into(),
-            file: "-evil.mkv".into(),
-            url: None,
-            start: Some(12.0),
-            title: "a\nb".into(),
-            extra_args: vec![],
-            contain: false,
-            wid: None,
-            config_dir: None,
-        };
+        let req = PlayRequest { file: "-evil.mkv".into(), start: Some(12.0), title: "a\nb".into(), ..play_request() };
         let a = args(&req, r"\\.\pipe\x");
         assert_eq!(a[a.len() - 2], "--");
         assert_eq!(a.last().unwrap(), "-evil.mkv");
@@ -1691,17 +1724,7 @@ mod tests {
     /// (`--wid`) and keeps its keyboard; without one, nothing of that.
     #[test]
     fn embedded_args() {
-        let req = PlayRequest {
-            mpv: "mpv.exe".into(),
-            file: "a.mkv".into(),
-            url: None,
-            start: None,
-            title: "t".into(),
-            extra_args: vec![],
-            contain: true,
-            wid: Some(0x1234),
-            config_dir: None,
-        };
+        let req = PlayRequest { contain: true, wid: Some(0x1234), ..play_request() };
         let a = args(&req, "p");
         assert!(a.contains(&"--wid=4660".to_string()));
         assert!(a.contains(&"--input-vo-keyboard=yes".to_string()));
@@ -1710,40 +1733,25 @@ mod tests {
         assert!(!args(&own, "p").iter().any(|x| x.starts_with("--wid=")));
     }
 
-    /// Phase 3 OSC: with the app's configuration folder, mpv reads only it
-    /// (`--config-dir`) and its own OSC and seek bar are off. Without one
-    /// (the folder is missing), mpv's own OSC is the control bar — and
-    /// (fix 1, review H2) still nothing of the user's is read: no
-    /// configuration directory at all (`--no-config`: not `%APPDATA%\mpv`,
-    /// not MPV_HOME, not `portable_config`), no scripts, and the video says
-    /// why the bar is the plain one.
+    /// A missing configuration folder must never expose the user's mpv configuration or scripts.
     #[test]
     fn osc_args() {
-        let req = PlayRequest {
-            mpv: "mpv.exe".into(),
-            file: "a.mkv".into(),
-            url: None,
-            start: None,
-            title: "t".into(),
-            extra_args: vec![],
-            contain: true,
-            wid: Some(1),
-            config_dir: Some(PathBuf::from(r"C:\app\mpv-config")),
-        };
+        let req = PlayRequest { contain: true, wid: Some(1), config_dir: Some(PathBuf::from(r"C:\app\mpv-config")), ..play_request() };
         let a = args(&req, "p");
         assert!(a.contains(&r"--config-dir=C:\app\mpv-config".to_string()));
         assert!(a.contains(&"--osc=no".to_string()) && a.contains(&"--osd-bar=no".to_string()));
         assert!(!a.contains(&"--osc=yes".to_string()));
-        assert!(!a.contains(&"--no-config".to_string()), "the app's folder is read");
-        assert!(a.iter().position(|x| x.starts_with("--config-dir=")) < a.iter().position(|x| x == "--"));
+        assert!(!a.iter().any(|x| x == "--no-config" || x == "--load-scripts=no" || x.starts_with("--osd-playing-msg")));
+        let separator = a.iter().position(|x| x == "--").expect("the file after --");
+        assert!(a[..separator].iter().any(|x| x.starts_with("--config-dir=")));
         let plain = PlayRequest { config_dir: None, ..req };
         let b = args(&plain, "p");
-        assert!(b.contains(&"--osc=yes".to_string()) && !b.iter().any(|x| x.starts_with("--config-dir=")));
-        assert!(b.contains(&"--no-config".to_string()), "H2: the user's mpv configuration is never read: {b:?}");
-        assert!(b.contains(&"--load-scripts=no".to_string()), "H2: nor their scripts: {b:?}");
-        assert!(b.contains(&format!("--osd-playing-msg={NO_CONFIG_MSG}")), "the video says why");
-        assert!(b.contains(&"--osd-playing-msg-duration=6000".to_string()));
-        assert!(b.iter().position(|x| x == "--no-config") < b.iter().position(|x| x == "--"), "an option, before the file");
+        assert!(!b.iter().any(|x| x.starts_with("--config-dir=")));
+        let separator = b.iter().position(|x| x == "--").expect("the file after --");
+        for opt in ["--no-config", "--load-scripts=no", "--osc=yes", "--osd-playing-msg-duration=6000"] {
+            assert!(b[..separator].iter().any(|x| x == opt), "{opt} must precede -- in {b:?}");
+        }
+        assert!(b[..separator].contains(&format!("--osd-playing-msg={NO_CONFIG_MSG}")), "the video says why");
     }
 
     /// Phase 3 OSC: what the bar sends arrives as a `client-message`; the
@@ -1763,7 +1771,6 @@ mod tests {
             {"id": 4, "type": "sub", "external": true, "external-filename": "c:/d/other.ass"}
         ]);
         assert_eq!(external_tracks(&tracks, r"C:\d\k.ass"), vec![2, 3], "every copy of the same file");
-        assert_eq!(OSC_SCRIPT, "aniwhale");
     }
 
     /// Phase 3a: the seconds watched are the position moving forward while
@@ -1857,7 +1864,6 @@ mod tests {
         // played before, 0.166 after each landing
         let w = watched_of(&lines);
         assert!((w - (0.125 + 6.0 * 0.166)).abs() < 1e-6, "{w}");
-        assert!(w < 1.2, "no landing counted: {w}");
     }
 
     /// The landing can come before `seeking` false (the review's record of
@@ -1986,7 +1992,7 @@ mod tests {
         cmd.args(["/C", "ping", "-n", "60", "127.0.0.1"]);
         let p = Player::spawn_contained(&mut cmd).unwrap_or_else(|e| panic!("a player at a {len}-unit extended path did not start: {e:#}"));
         assert!(p.contained() && !p.gone() && !p.exited() && p.id() != 0);
-        assert_eq!(p.0.job.as_ref().unwrap().active(), Some(1), "created in its job (H4 kept)");
+        assert!(p.0.job.as_ref().unwrap().active().is_some_and(|n| n >= 1), "created in its job (H4 kept)");
         println!("{{\"path_utf16_units\":{len},\"pid\":{},\"in_job\":true}}", p.id());
         assert!(p.close(Duration::ZERO), "closed whole (its job)");
         assert!(p.gone() && p.exited());

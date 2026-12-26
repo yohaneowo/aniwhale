@@ -221,7 +221,11 @@ impl Feed {
                     (true, Some(k)) => self.url.replace(APIKEY, &enc(k)),
                     (false, _) => self.url.clone(),
                 };
-                Ok(with_key.replace(QUERY, &enc(query)))
+                let mut words = enc(query);
+                if with_key.split('?').next().is_some_and(|path| path.contains(QUERY)) {
+                    words = words.replace('+', "%20");
+                }
+                Ok(with_key.replace(QUERY, &words))
             }
             Kind::Torznab => {
                 let base = self.url.trim_end_matches('/');
@@ -521,6 +525,8 @@ mod tests {
 
     #[test]
     fn search_addresses() {
+        let path = rss("https://feed.example/s/{query}/rss?c=2").unwrap();
+        assert_eq!(path.search_url("A B+C/D", None).unwrap(), "https://feed.example/s/A%20B%2BC%2FD/rss?c=2");
         let f = rss("https://feed.example/rss?q={query}&k={apikey}&c=2").unwrap();
         assert_eq!(f.search_url("葬送 A&B", Some(KEY)).unwrap(), "https://feed.example/rss?q=%E8%91%AC%E9%80%81+A%26B&k=k3y%2Fwith%2Bodd%3Dchars&c=2");
         assert!(f.search_url("A", None).is_err());

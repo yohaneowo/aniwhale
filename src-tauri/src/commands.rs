@@ -27,22 +27,24 @@ use tauri::{AppHandle, State};
 
 type R<T> = Result<T, String>;
 
-fn err(e: anyhow::Error) -> String {
+pub(crate) fn err(e: anyhow::Error) -> String {
     format!("{e:#}")
 }
 
 macro_rules! db {
     ($s:expr) => {
-        $s.db().map_err(err)?
+        $s.db().map_err($crate::commands::err)?
     };
 }
 
 /// Refuse while a write session runs (owner decision 2026-11-27).
 macro_rules! idle {
     ($db:expr) => {
-        gate::ensure_idle(&$db).map_err(err)?
+        ::anime_core::gate::ensure_idle(&$db).map_err($crate::commands::err)?
     };
 }
+
+pub(crate) use {db, idle};
 
 // ------------------------------------------------------------ app & settings
 
@@ -250,7 +252,7 @@ pub fn trakt_login(app: AppHandle, state: State<AppState>) -> R<TraktStatus> {
     };
     let saved = db.immediate(|| {
         gate::ensure_idle(&db)?;
-        attempt.check()?; // cancelled while Trakt was asked whose token it is
+        attempt.settle()?;
         store::set_account(&db, Some((&who.id, &who.name)))?;
         t.keep_token(&tok)
     });
@@ -305,13 +307,25 @@ pub fn bangumi_subject(state: State<AppState>, bgm_id: u64) -> R<store::NewWork>
 
 // ------------------------------------------------------------ shelf
 
+fn parse_shelf(value: Option<&str>) -> R<Option<Shelf>> {
+    value.map(|s| Shelf::parse(s).ok_or_else(|| "無法辨識的書架分類".to_owned())).transpose()
+}
+
+#[test]
+fn invalid_shelf_is_not_a_removal() {
+    assert!(parse_shelf(Some("other")).is_err());
+    assert!(parse_shelf(None).unwrap().is_none());
+    assert!(parse_shelf(Some("want")).unwrap().is_some());
+}
+
 #[tauri::command(async)]
 pub fn add_work(state: State<AppState>, bgm_id: u64, shelf: Option<String>) -> R<Work> {
     let db = db!(state);
     idle!(db);
+    let shelf = parse_shelf(shelf.as_deref())?;
     let w = bangumi::subject(state.http.as_ref(), bgm_id).map_err(err)?;
     let id = store::upsert_work(&db, &w).map_err(err)?;
-    if let Some(s) = shelf.as_deref().and_then(Shelf::parse) {
+    if let Some(s) = shelf {
         store::set_shelf(&db, id, Some(s)).map_err(err)?;
     }
     store::work(&db, id).map_err(err)
@@ -401,7 +415,8 @@ pub fn work_detail(state: State<AppState>, id: i64) -> R<WorkDetail> {
 pub fn set_shelf(state: State<AppState>, id: i64, shelf: Option<String>) -> R<()> {
     let db = db!(state);
     idle!(db);
-    store::set_shelf(&db, id, shelf.as_deref().and_then(Shelf::parse)).map_err(err)
+    let shelf = parse_shelf(shelf.as_deref())?;
+    store::set_shelf(&db, id, shelf).map_err(err)
 }
 
 #[tauri::command(async)]
@@ -626,18 +641,12 @@ pub fn confirm_plan_live(state: State<AppState>, plan_id: i64, hash: String) -> 
     let db = db!(state);
     idle!(db);
     let trakt = state.trakt(&db).map_err(err)?;
-    // phase 3c fix 2 (H3): whose the notifications of this write will be is
-    // fixed now, before the write starts — the member confirmed, the Trakt
-    // account, the token set — as one snapshot under the credentials lock;
-    // whatever changes while Trakt is written does not move them
+    // Fix the member and Trakt account under the credentials lock before the write.
     let snapshot = crate::member_cmds::write_snapshot(&state, &db).unwrap_or(None);
     let r = gate::confirm_live(&db, &trakt, plan_id, &hash).map_err(err);
     // plays that ended while it ran waited in the journal (H06)
     plays::apply_pending(&state);
-    // phase 3c: a member tells the server what Trakt took (display and
-    // statistics only; queued and retried, never part of the write). Fix 1
-    // (H3): queued here and now, not by a later thread, and only when the
-    // gate ran (an error before it sent nothing)
+    // Queue confirmed episodes synchronously. A gate error means nothing was sent.
     if r.is_ok() {
         crate::member_cmds::after_live_write(&state, &db, plan_id, snapshot);
     }

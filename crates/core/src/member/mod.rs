@@ -138,9 +138,12 @@ pub const FIXED_PAIRS: &[(&str, &str)] = &[("https://yohaneowo.com:443", "https:
 /// The website's own test site and its admin (both bare https origins),
 /// given when the app is built (`ANIWHALE_TEST_SITE`, `ANIWHALE_TEST_ADMIN`):
 /// never written here. A build without them knows no test site; a debug
-/// build has a stand-in no DNS answers for (`.test`), which the tests use
-/// (so they run as debug builds without the two variables).
+/// build has a stand-in no DNS answers for (`.test`). Unit tests always
+/// use that stand-in, regardless of the build profile and environment.
 pub fn test_pair() -> Option<(&'static str, &'static str)> {
+    if cfg!(test) {
+        return test_pair_of(None, None, true);
+    }
     test_pair_of(option_env!("ANIWHALE_TEST_SITE"), option_env!("ANIWHALE_TEST_ADMIN"), cfg!(debug_assertions))
 }
 
@@ -478,7 +481,7 @@ impl MemberClient {
         if site::origin(&req.url).as_deref() != Some(self.pairing.admin_origin.as_str()) {
             return Err(NotMember("請求的網址不是這個網站配對的 admin，沒有送出".into()).into());
         }
-        if !req.url.starts_with("https://") {
+        if !self.pairing.admin_origin.starts_with("https://") {
             let bearer = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Authorization")).map(|(_, v)| v.trim_start_matches("Bearer ").to_string());
             if !site::is_local_test(&req.url) || bearer.is_some_and(|t| !site::valid_test_token(&t)) {
                 return Err(NotMember(site::TEST_ONLY.into()).into());
@@ -540,7 +543,11 @@ impl MemberClient {
     /// (fix 2, H3), which admin checks against the token's.
     pub fn notify_watch(&self, w: &watch::WatchEvent, owner: &watch::Owner) -> Result<watch::WatchAnswer> {
         let d = self.send(Method::Post, "/watches", Some(w.body_for(owner)))?;
-        Ok(watch::WatchAnswer { recorded: d["recorded"].as_bool().unwrap_or(false), duplicate: d["duplicate"].as_bool().unwrap_or(false) })
+        let answer = watch::WatchAnswer { recorded: d["recorded"].as_bool().unwrap_or(false), duplicate: d["duplicate"].as_bool().unwrap_or(false) };
+        if !answer.recorded && !answer.duplicate {
+            return Err(MemberError::BadAnswer.into());
+        }
+        Ok(answer)
     }
 }
 
@@ -910,6 +917,8 @@ mod tests {
         assert_eq!(test_pair_of(Some("https://a.example"), None, false), None);
         assert_eq!(test_pair_of(Some("http://a.example"), Some("https://b.example"), false), None);
         assert_eq!(test_pair_of(Some("https://a.example"), Some("https://b.example"), false), Some(("https://a.example", "https://b.example")));
+        assert_eq!(test_pair_of(Some("https://a.example"), Some("https://b.example"), true), Some(("https://a.example", "https://b.example")));
+        assert_eq!(test_pair(), Some((DEV, "https://admin-dev.example.test")));
     }
 
     #[test]
@@ -971,12 +980,20 @@ mod tests {
         );
     }
 
-    /// Fix 1, H1: a site without a fixed pair sends its token to its custom
-    /// admin only once a login bound it to that very admin; the admin
-    /// changed afterwards gets nothing until the owner logs in again.
-    /// Right before anything leaves, the request's scheme, host and port
-    /// are compared with the pair's. Fix 2: the binding names the token set
-    /// too; a token saved anew (another set) is not bound.
+    #[test]
+    fn bound_custom_admin_accepts_uppercase_https() {
+        let http = Arc::new(Recorder::new(|_| envelope(json!({}))));
+        let secrets = MemoryStore::default();
+        let site = "https://other.example";
+        site::store_token(&secrets, site, TOKEN).unwrap();
+        let client = MemberClient::new(http.clone(), &secrets, site, Some("HTTPS://admin.other.example"))
+            .unwrap()
+            .with_credential(Some("set-1"), bound("https://admin.other.example:443", "set-1"));
+        client.progress().unwrap();
+        assert_eq!(http.requests().len(), 1);
+        assert_eq!(site::origin(&http.requests()[0].url).as_deref(), Some("https://admin.other.example:443"));
+    }
+
     #[test]
     fn fix1_h1_a_custom_admin_gets_the_token_only_once_bound_to_it() {
         let http = Arc::new(Recorder::new(|_| envelope(json!({"stage": null, "at": null}))));
@@ -1048,30 +1065,22 @@ mod tests {
         assert_eq!(Binding::parse(r#"{"admin_origin": "https://admin-a.example:443", "token_set": ""}"#), None);
     }
 
-    /// Fix 2, H1: a client is a snapshot of the credential it was made
-    /// with. A token saved to the shared store afterwards (another member's,
-    /// bound by a login to another admin) is never what an older client
-    /// sends: the old client still carries the token it was made with, to
-    /// the admin that token was bound to. Two threads, the order controlled:
-    /// the old client's first request is held at the stand-in until the
-    /// swap is done, then its next request is checked.
     #[test]
     fn fix2_h1_a_client_sends_the_token_it_was_made_with_never_one_saved_later() {
-        use std::sync::{Barrier, Mutex};
+        use std::sync::{mpsc, Mutex};
+        let within = std::time::Duration::from_secs(10);
         let site = "https://other.example";
         let secrets = Arc::new(MemoryStore::default());
         site::store_token(secrets.as_ref(), site, TOKEN).unwrap();
-        // the stand-in: the first request waits at the barrier (the swap happens meanwhile), the rest answer at once
-        let gate = Arc::new(Barrier::new(2));
-        let first = Arc::new(Mutex::new(true));
-        let (g2, f2) = (gate.clone(), first.clone());
+        // Hold the old client's first request across the credential swap, then check its next request.
+        let (left_tx, left) = mpsc::channel();
+        let (swapped_tx, swapped) = mpsc::channel();
+        let first = Mutex::new(Some(swapped));
         let http = Arc::new(Recorder::new(move |_| {
-            let mut first = f2.lock().unwrap();
-            if *first {
-                *first = false;
-                drop(first);
-                g2.wait(); // the request has left with its token; the swap goes on
-                g2.wait(); // the swap is done
+            let wait = first.lock().unwrap().take();
+            if let Some(swapped) = wait {
+                left_tx.send(()).unwrap();
+                swapped.recv_timeout(within).expect("the credential swap should have finished");
             }
             envelope(json!({"stage": null, "at": null}))
         }));
@@ -1086,13 +1095,13 @@ mod tests {
             old.progress().unwrap();
             old
         });
-        gate.wait(); // the first request is at the stand-in
-                     // meanwhile: 設定 → 彈幕 saves B's token for the same site; a login binds it (set-2) to admin-b
+        left.recv_timeout(within).expect("the first request should have left");
+        // meanwhile: 設定 → 彈幕 saves B's token for the same site; a login binds it (set-2) to admin-b
         site::store_token(secrets.as_ref(), site, TOKEN_B).unwrap();
         let new = MemberClient::new(http.clone(), secrets.as_ref(), site, Some("https://admin-b.example"))
             .unwrap()
             .with_credential(Some("set-2"), bound("https://admin-b.example:443", "set-2"));
-        gate.wait(); // let the old client's requests go on
+        swapped_tx.send(()).unwrap();
         let old = worker.join().unwrap();
         let reqs = http.requests();
         assert_eq!(reqs.len(), 2);
@@ -1112,10 +1121,6 @@ mod tests {
         assert_eq!(http.requests().len(), 2, "nothing of B's went to admin-a");
     }
 
-    /// Fix 1, H3: `GET /me` names the member, the Trakt linked on the
-    /// website and the device; an admin without it answers 404 (not
-    /// supported yet); an answer without a member id is no identity. Fix 2:
-    /// the Trakt account is compared by its uuid alone, never by a name.
     #[test]
     fn fix1_h3_me_names_the_member_and_the_trakt_linked_on_the_website() {
         let http = Arc::new(Recorder::new(|_| {

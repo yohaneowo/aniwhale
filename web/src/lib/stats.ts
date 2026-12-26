@@ -1,4 +1,3 @@
-// Phase 3b: words and small numbers for the 統計 page (the numbers themselves come from Rust).
 import { formatTime } from "@/lib/format";
 import type { Bar, ProgressRow, ResumeRow, StalledRow, StatsRange, StatsRefresh, StatsScope, SyncState } from "@/lib/stats-types";
 
@@ -115,7 +114,7 @@ export function boardNotice(fetch: BoardFetch, selected: Selection, shown: Selec
   const sel = selectionText(selected);
   if (fetch.state === "failed") {
     if (shown === null) return { text: `讀不到${sel}的數字：${fetch.error}`, reason: "failed", retry: true };
-    if (other) return { text: `讀不到${sel}的數字（${fetch.error}）。下面仍是${selectionText(shown)}的數字，不是${rangeLabel(selected.range)}的`, reason: "failed", retry: true };
+    if (other) return { text: `讀不到${sel}的數字（${fetch.error}）。下面仍是${selectionText(shown)}的數字`, reason: "failed", retry: true };
     return { text: `重新讀取${sel}失敗（${fetch.error}）。下面是上次讀到的${sel}數字`, reason: "failed", retry: true };
   }
   // loading, or answered for another selection (the read of this one is about to start): the board is another selection's
@@ -123,7 +122,6 @@ export function boardNotice(fetch: BoardFetch, selected: Selection, shown: Selec
   return null;
 }
 
-/** What 重整 says it did. */
 export function refreshMessage(r: StatsRefresh): string {
   switch (r.outcome) {
     case "not_logged_in":
@@ -139,7 +137,6 @@ export function refreshMessage(r: StatsRefresh): string {
   }
 }
 
-/** The 待同步 / 待對照 card's line. */
 export function pendingText(pendingSync: number, unmapped: number): string {
   const parts: string[] = [];
   if (pendingSync > 0) parts.push(`還有 ${pendingSync} 集待同步`);

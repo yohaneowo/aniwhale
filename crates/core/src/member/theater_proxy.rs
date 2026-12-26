@@ -429,7 +429,7 @@ enum Fail {
 }
 
 /// Ask the edge for `[start, end]` and check the answer's head.
-fn fetch(inner: &Inner, start: u64, end: u64) -> Result<Box<dyn Read + Send>, Fail> {
+fn fetch(inner: &Inner, start: u64, end: u64) -> Result<UpstreamAnswer, Fail> {
     if inner.closed.load(Ordering::SeqCst) {
         return Err(Fail::Drop);
     }
@@ -447,7 +447,7 @@ fn fetch(inner: &Inner, start: u64, end: u64) -> Result<Box<dyn Read + Send>, Fa
     if !range_ok || a.content_length.is_some_and(|n| n != len) {
         return Err(Fail::Stop(ProxyStop::BadAnswer));
     }
-    Ok(a.body)
+    Ok(a)
 }
 
 /// What a piece's thread hands to mpv's connection.
@@ -469,8 +469,8 @@ impl Drop for UpSlot {
 
 /// Ask the edge for `[start, end]` on a thread of its own (review 2 M⑤),
 /// which checks the head, then reads exactly that many bytes, one block at
-/// a time and only when the block before was taken (no prefetch). Fewer
-/// bytes: the edge cut the piece short (a bad answer). When mpv's side is
+/// a time and only when the block before was taken (no prefetch). Too few
+/// or too many bytes are a bad answer. When mpv's side is
 /// gone the next block cannot be handed on, and the thread drops the
 /// answer, which ends the upstream request.
 fn ask(inner: &Arc<Inner>, start: u64, end: u64) -> Result<Receiver<Up>, Fail> {
@@ -485,7 +485,7 @@ fn ask(inner: &Arc<Inner>, start: u64, end: u64) -> Result<Receiver<Up>, Fail> {
     let (tx, rx) = sync_channel(0);
     let spawned = std::thread::Builder::new().name("theater-proxy-up".into()).spawn(move || {
         let inner = &slot.0;
-        let mut body = match fetch(inner, start, end) {
+        let mut answer = match fetch(inner, start, end) {
             Ok(b) => b,
             Err(f) => {
                 let _ = tx.send(Up::Fail(f));
@@ -499,7 +499,7 @@ fn ask(inner: &Arc<Inner>, start: u64, end: u64) -> Result<Receiver<Up>, Fail> {
         let mut buf = vec![0u8; 64 * 1024];
         while left > 0 {
             let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-            let up = match body.read(&mut buf[..want]) {
+            let mut up = match answer.body.read(&mut buf[..want]) {
                 Ok(0) => Up::Fail(Fail::Stop(ProxyStop::BadAnswer)),
                 Ok(n) => {
                     left -= n as u64;
@@ -507,6 +507,15 @@ fn ask(inner: &Arc<Inner>, start: u64, end: u64) -> Result<Receiver<Up>, Fail> {
                 }
                 Err(_) => Up::Fail(Fail::Drop),
             };
+            // pass stops receiving after the last block. Check EOF before
+            // handing it over, under the same piece deadline.
+            if left == 0 && answer.content_length.is_none() {
+                match answer.body.read(&mut [0u8; 1]) {
+                    Ok(0) => {}
+                    Ok(_) => up = Up::Fail(Fail::Stop(ProxyStop::BadAnswer)),
+                    Err(_) => up = Up::Fail(Fail::Drop),
+                }
+            }
             let last = matches!(up, Up::Fail(_));
             if tx.send(up).is_err() || last {
                 return;
@@ -707,6 +716,8 @@ mod tests {
         TotalOff,
         NoRange,
         LengthOff,
+        NoLength,
+        Long,
         Short,
         Garbled,
         /// review 2 M⑤: the head does not come until `release`
@@ -823,6 +834,11 @@ mod tests {
                 Mode::TotalOff => t += 1,
                 Mode::NoRange => status = 200,
                 Mode::LengthOff => length = Some(end - start),
+                Mode::NoLength => length = None,
+                Mode::Long => {
+                    body_end += 1;
+                    length = None;
+                }
                 Mode::Short => {
                     body_end = end;
                     length = None;
@@ -984,16 +1000,27 @@ mod tests {
         // dropped: the port closes
         let port = play.proxy.port();
         drop(play);
-        assert!(wait(|| {
-            match TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), Duration::from_millis(500)) {
-                Err(_) => true,
-                Ok(mut c) => {
-                    let _ = c.set_read_timeout(Some(Duration::from_millis(500)));
-                    let mut b = [0u8; 1];
-                    matches!(c.read(&mut b), Ok(0) | Err(_))
-                }
-            }
-        }));
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        assert!(wait(|| TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)));
+    }
+
+    #[test]
+    fn unknown_length_pieces_require_eof_before_their_last_block() {
+        let fake = Fake::new(10_000_011, 10);
+        let range = "Range: bytes=9999990-10000009\r\n";
+        fake.set(Mode::NoLength);
+        let play = start(&fake, || true);
+        assert_eq!(get(&play.proxy, range).1, fake.data[9_999_990..10_000_010]);
+        assert!(play.proxy.stopped().is_none());
+
+        fake.set(Mode::Long);
+        for (bad_from, delivered) in [(0, 0), (10_000_000, 10)] {
+            *fake.bad_from.lock().unwrap() = bad_from;
+            let play = start(&fake, || true);
+            let (_, body) = get(&play.proxy, range);
+            assert_eq!(body, fake.data[9_999_990..9_999_990 + delivered]);
+            assert!(wait(|| play.proxy.stopped() == Some(ProxyStop::BadAnswer)));
+        }
     }
 
     #[test]
@@ -1049,8 +1076,7 @@ mod tests {
     fn d3_when_mpv_goes_away_the_upstream_answer_is_dropped_and_nothing_is_fetched_ahead() {
         let fake = Fake::new(SIZE, 16 * 1024);
         let play = start(&fake, || true);
-        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, play.proxy.port())).unwrap();
-        write!(s, "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nRange: bytes=0-\r\n\r\n", path(&play.proxy), play.proxy.port()).unwrap();
+        let mut s = ask_open(&play.proxy, "0-");
         let mut buf = vec![0u8; 200_000];
         s.read_exact(&mut buf).unwrap();
         // mpv reads slowly: the proxy does not run ahead to the next piece
@@ -1371,9 +1397,7 @@ mod tests {
     fn d3_a_redirect_from_the_edge_stops_the_play_through_the_real_upstream() {
         let (port, _heads, t) = stand_in(vec!["HTTP/1.1 302 Found\r\nLocation: https://evil.example/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()]);
         let url = format!("http://127.0.0.1:{port}/Videos/0123456789abcdef0123456789abcdef/stream");
-        let stops = Arc::new(Mutex::new(vec![]));
-        let s = stops.clone();
-        let proxy = TheaterProxy::start(Media::new(&url, COOKIE, 100, "mp4"), Arc::new(UreqUpstream::default()), || true, move |w| s.lock().unwrap().push(w)).unwrap();
+        let proxy = TheaterProxy::start(Media::new(&url, COOKIE, 100, "mp4"), Arc::new(UreqUpstream::default()), || true, |_| {}).unwrap();
         let (h, _) = get(&proxy, "");
         assert!(!h.starts_with("HTTP/1.1 2"), "{h}");
         assert!(wait(|| proxy.stopped().is_some()));

@@ -1,9 +1,8 @@
 //! The show-rating origin (ADR §3 `anime_show_rating_origin`): the show
 //! rating Trakt had right before the app first overwrote it, put back when
 //! the last season rating is removed in the app. This module is the only
-//! place that creates, confirms, withdraws or forgets it (review rounds 4–6).
-//! The invariants it keeps are in docs/fix-round3.md §12.1; the model
-//! checker `tests/origin_model.rs` checks them after every step.
+//! place that creates, confirms, withdraws or forgets it.
+//! `tests/origin_model.rs` checks the invariants after each transition.
 //!
 //! Per Trakt account and show the origin is one row of `show_origins`. A
 //! waiting origin belongs to exactly one request: `pending` says what it
@@ -118,13 +117,12 @@ pub fn answer_of_2xx(response: &Value, atom: &Atom) -> Option<Answer> {
     };
     let counts = response.get(key)?.as_object()?;
     let mut shows = None;
-    let mut others = 0u64;
     for (k, v) in counts {
         let n = v.as_u64()?;
         if k == "shows" {
             shows = Some(n);
-        } else {
-            others += n;
+        } else if n != 0 {
+            return None;
         }
     }
     let not_found = response.get("not_found")?.as_object()?;
@@ -132,12 +130,21 @@ pub fn answer_of_2xx(response: &Value, atom: &Atom) -> Option<Answer> {
     for v in not_found.values() {
         missing += v.as_array()?.len();
     }
-    let missing_shows = not_found.get("shows")?.as_array()?.len();
-    match (shows?, others, missing) {
-        (1, 0, 0) => Some(Answer::Applied),
-        (0, 0, m) if m > 0 && missing_shows == m => Some(Answer::NotApplied),
+    let missing_shows = not_found.get("shows")?.as_array()?;
+    match (shows?, missing, missing_shows.as_slice()) {
+        (1, 0, []) => Some(Answer::Applied),
+        (0, 1, [show]) if show["ids"]["trakt"].as_u64().is_some_and(|id| id != 0) => Some(Answer::NotApplied),
         _ => None,
     }
+}
+
+/// Only settle a rejection when the one missing show is the submitted show.
+pub(crate) fn answer_of_2xx_for_show(response: &Value, atom: &Atom, show_id: u64) -> Option<Answer> {
+    let answer = answer_of_2xx(response, atom)?;
+    if answer == Answer::NotApplied && response["not_found"]["shows"][0]["ids"]["trakt"].as_u64() != Some(show_id) {
+        return None;
+    }
+    Some(answer)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,27 +275,17 @@ pub fn on_answer(db: &Db, account: &str, show_id: u64, request_id: &str, a: Opti
 
 /// In the transaction that ends the `rating:show` hold of `request_id`
 /// because a read-back taken after the request shows it
-/// (`store::resolve_holds`): the request was applied.
+/// (`store::resolve_holds`). The request was applied regardless of
+/// which season ratings the read-back shows.
 pub fn on_read_back(db: &Db, account: &str, show_id: u64, request_id: &str) -> Result<()> {
-    let to = match waits_on(db, account, show_id, request_id)? {
-        None => return Ok(()),
-        Some(Pending::Overwrite) => To::Confirmed,
-        // whatever season ratings the read-back shows (4H2)
-        Some(Pending::Restore) => To::Forgotten,
-    };
-    move_to(db, account, show_id, request_id, to)
+    on_answer(db, account, show_id, request_id, Some(Answer::Applied))
 }
 
 /// In the transaction that ends the `rating:show` hold of `request_id`
 /// because the owner checked Trakt and found it is not there
 /// (`store::release_hold`): the request was not applied.
 pub fn on_release(db: &Db, account: &str, show_id: u64, request_id: &str) -> Result<()> {
-    let to = match waits_on(db, account, show_id, request_id)? {
-        None => return Ok(()),
-        Some(Pending::Overwrite) => To::Forgotten,
-        Some(Pending::Restore) => To::Confirmed,
-    };
-    move_to(db, account, show_id, request_id, to)
+    on_answer(db, account, show_id, request_id, Some(Answer::NotApplied))
 }
 
 /// A waiting origin whose request is neither held nor still out cannot be
@@ -385,6 +382,18 @@ mod tests {
             assert_eq!(answer_of_2xx(&unreadable, atom), None, "{unreadable}");
         }
         assert_eq!(answer_of_2xx(&json!({"added": counts(json!(1)), "not_found": nf(json!([]))}), &Atom::SeasonRating { season: 1, value: 8 }), None);
+    }
+
+    #[test]
+    fn rejection_must_identify_only_the_submitted_show() {
+        let set = Atom::ShowRating { value: 8 };
+        let missing = |shows: Value| json!({"added":{"shows":0}, "not_found":{"shows":shows}});
+        let one = missing(json!([{"ids":{"trakt":5}}]));
+        assert_eq!(answer_of_2xx_for_show(&one, &set, 5), Some(Answer::NotApplied));
+        assert_eq!(answer_of_2xx_for_show(&one, &set, 6), None);
+        for shows in [json!([null]), json!([{}]), json!([{"ids":{"trakt":5}}, {"ids":{"trakt":6}}])] {
+            assert_eq!(answer_of_2xx_for_show(&missing(shows), &set, 5), None);
+        }
     }
 
     /// Every arrow of the diagram above, each by its own request.

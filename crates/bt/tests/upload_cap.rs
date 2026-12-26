@@ -6,16 +6,14 @@
 //! The acceptance rule, straight from the owner's cap: in no window of one
 //! second are more than 102,400 bytes of shared data written to sockets.
 //!
-//! On c68b7bc the limiter gave out permits when a request was queued; a
-//! peer whose connection stalled collected permitted chunks in an unbounded
-//! queue and they went out together when it resumed, and requests were
-//! queued without any limit (see docs/evidence/fix2_bt_on_c68b7bc.rs).
+//! Permits issued at enqueue time used to accumulate without bound while
+//! a peer was stalled and burst onto the wire when it resumed.
 
 mod common;
 
 use anime_bt::{paced_rate, Engine, APP_UPLOAD_LIMIT, PACE_BURST};
 use common::*;
-use librqbit::upload_pace::{write_all_paced, PaceClock, Paced, UploadPace, MAX_QUEUED_PER_PEER, MAX_QUEUED_PER_SESSION};
+use librqbit::upload_pace::{write_all_paced, PaceClock, Paced, UploadPace, UploadQueue, UploadTicket, MAX_QUEUED_PER_PEER, MAX_QUEUED_PER_SESSION};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -38,17 +36,16 @@ struct FakeSocket {
 
 impl AsyncWrite for FakeSocket {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
-        let now = self.t0.elapsed().as_secs_f64();
         if let Some((a, b)) = self.stall {
+            let now = self.t0.elapsed().as_secs_f64();
             if now >= a && now < b {
                 let wake = self.t0 + Duration::from_secs_f64(b);
                 let t = self.timer.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(wake.into())));
-                let _ = t.as_mut().poll(cx);
-                return Poll::Pending;
+                std::task::ready!(t.as_mut().poll(cx));
             }
         }
         let n = buf.len().min(4096);
-        self.took.lock().unwrap().push((now, n as u64));
+        self.took.lock().unwrap().push((self.t0.elapsed().as_secs_f64(), n as u64));
         Poll::Ready(Ok(n))
     }
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -57,6 +54,15 @@ impl AsyncWrite for FakeSocket {
     fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Poll::Ready(Ok(()))
     }
+}
+
+#[tokio::test]
+async fn a_stall_timer_already_ready_on_poll_allows_the_write() {
+    // Model a deadline that passed between sampling the stall and polling the timer.
+    let timer = tokio::time::sleep_until(tokio::time::Instant::now() - Duration::from_secs(1));
+    let mut socket = FakeSocket { t0: Instant::now(), stall: Some((0.0, 60.0)), took: Arc::default(), timer: Some(Box::pin(timer)) };
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    assert!(matches!(Pin::new(&mut socket).poll_write(&mut cx, &[1]), Poll::Ready(Ok(1))));
 }
 
 /// Three peers (two of one torrent, one of another) share the session's
@@ -145,7 +151,7 @@ fn h03_r2h12_the_seeder_shares_at_most_the_cap_and_queues_little() {
     assert!(total as f64 / until <= CAP as f64);
     assert!(total >= CAP * 3, "the seeder does share: {total} B in {until} s");
     assert!(most_queued <= MAX_QUEUED_PER_SESSION, "{most_queued} requests waiting");
-    // the flooder's 400 requests: at most its queue's worth are ever served
+    // Allow for requests that arrive after a previous write has completed.
     assert!(flood <= MAX_QUEUED_PER_PEER + 2, "the flooding peer got {flood} pieces");
     assert!(!p2_pieces.is_empty() && p2_pieces.iter().any(|(t, _)| *t > 5.0), "the stalled peer is served again after it resumes");
 }
@@ -153,8 +159,7 @@ fn h03_r2h12_the_seeder_shares_at_most_the_cap_and_queues_little() {
 /// H03 alone: one peer pipelines 32 requests, stops reading for 7 s (long
 /// enough for the socket buffers to fill), then reads again. What the engine
 /// hands to the network stays within the cap in every second, also when the
-/// peer resumes (c68b7bc: 442,368 B in the second it resumed,
-/// see docs/evidence/phase2a_fix2_on_c68b7bc.log).
+/// peer resumes (previously 442,368 B in the first second).
 #[test]
 fn h03_a_peer_that_stalls_gets_no_burst_when_it_resumes() {
     let tmp = tempfile::tempdir().unwrap();
@@ -177,8 +182,6 @@ fn h03_a_peer_that_stalls_gets_no_burst_when_it_resumes() {
     assert!(worst <= CAP, "handed to the network from {at:.2} s: {worst} B > {CAP} B");
     assert!(p2.pieces.lock().unwrap().iter().any(|(t, _)| *t > 8.0), "served again after it resumed");
 }
-
-// ------------------------------------------------------------------ fix 3
 
 /// A clock the test moves.
 struct TestClock {
@@ -230,7 +233,7 @@ fn r3_03_with_a_controlled_clock_paused_writers_never_exceed_the_cap() {
                             // descheduled in the middle of the write
                             clock.advance(Duration::from_millis(300 + 150 * w));
                         }
-                        if i % 5 == 0 {
+                        if i.is_multiple_of(5) {
                             return Poll::Pending; // the socket is full: takes nothing
                         }
                         let k = n.min(4096 * (1 + (i % 4) as usize));
@@ -336,6 +339,7 @@ fn r3_03_writers_held_up_after_their_tokens_never_land_in_one_second() {
     let (at, worst) = worst_window(&took, 1.0);
     let after: u64 = took.iter().filter(|(t, _)| *t >= 2.0 && *t < 3.0).map(|(_, b)| b).sum();
     println!("{{\"writers\":12,\"worst_second\":{worst},\"at_s\":{at:.2},\"second_after_the_release\":{after},\"cap\":{CAP}}}");
+    assert!(took.iter().any(|&(t, bytes)| t >= release.duration_since(t0).as_secs_f64() && bytes > 0), "writers sent data after release");
     assert!(worst <= CAP, "the second from {at:.2} s: {worst} B > {CAP} B");
 }
 
@@ -354,8 +358,7 @@ fn r3_03_control_messages_go_through_the_pace() {
     let mut hs = vec![19u8];
     hs.extend_from_slice(b"BitTorrent protocol");
     hs.extend_from_slice(&[0, 0, 0, 0, 0, 0x10, 0, 0]); // extended messages
-    let info: Vec<u8> = (0..20).map(|i| u8::from_str_radix(&ma.info_hash[i * 2..i * 2 + 2], 16).unwrap()).collect();
-    hs.extend_from_slice(&info);
+    hs.extend_from_slice(&hash20(&ma.info_hash));
     hs.extend_from_slice(b"-XX0001-controlonly1");
     sock.write_all(&hs).unwrap();
     sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -378,20 +381,55 @@ fn r3_03_control_messages_go_through_the_pace() {
     assert!(counted as usize >= got, "every byte the peer got was counted by the pace: {got} B got, {counted} B counted");
 }
 
-/// R3-M01: an upload request that is being written keeps its place in the
-/// bounded queue until its write is over, so a peer that sends 400 requests
-/// at once gets at most what its queue holds (8), not one more.
+#[test]
+fn upload_tickets_enforce_both_limits_and_release_capacity() {
+    let session = UploadQueue::default();
+    let mut tickets = Vec::new();
+    while tickets.len() < MAX_QUEUED_PER_SESSION {
+        let peer = UploadQueue::default();
+        for _ in 0..MAX_QUEUED_PER_PEER {
+            tickets.push(UploadTicket::take(&peer, &session).unwrap());
+        }
+        assert!(UploadTicket::take(&peer, &session).is_none());
+        assert_eq!(peer.len(), MAX_QUEUED_PER_PEER);
+        assert_eq!(session.len(), tickets.len());
+    }
+    let extra = UploadQueue::default();
+    assert!(UploadTicket::take(&extra, &session).is_none());
+    assert!(extra.is_empty());
+    tickets.pop();
+    tickets.push(UploadTicket::take(&extra, &session).unwrap());
+    drop(tickets);
+    assert!(extra.is_empty() && session.is_empty());
+}
+
+/// Observe a write in progress. Total chunks received over several seconds
+/// can exceed the queue capacity as completed writes free their slots.
 #[test]
 fn r3_m01_a_request_being_written_keeps_its_place() {
     let tmp = tempfile::tempdir().unwrap();
     let cache = tmp.path().join("bt-cache");
-    let e = Arc::new(Engine::start(seeder_config(&cache)).unwrap());
-    let (_a, ma) = seed(&e, &cache, "a.bin", 4 * 1024 * 1024, 1);
+    let mut config = seeder_config(&cache);
+    config.upload_limit_bps = 24 * 1024;
+    let e = Engine::start(config).unwrap();
+    let (_, ma) = seed(&e, &cache, "a.bin", PIECE as usize, 1);
     let t0 = Instant::now();
-    let (p, h) = fake_peer(e.listen_addr().unwrap(), &ma, Plan { burst: 400, in_flight: 0, stall: None, until: 4.0 }, t0, 3);
+    let (p, h) = fake_peer(e.listen_addr().unwrap(), &ma, Plan { burst: 2, in_flight: 0, stall: None, until: 7.0 }, t0, 3);
+    // The 16 KiB burst may cover the first chunk. A further 2 KiB exceeds
+    // the handshake and framing, so the second chunk must be in flight.
+    let mut during = None;
+    while !h.is_finished() {
+        if e.upload_sent() > u64::from(CHUNK) + 2048 {
+            let queued = e.upload_queue_len();
+            if e.upload_sent() < 2 * u64::from(CHUNK) {
+                during = Some(queued);
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     h.join().unwrap();
-    let got = p.pieces.lock().unwrap().len();
-    println!("{{\"requested\":{},\"got\":{got},\"queue_per_peer\":{MAX_QUEUED_PER_PEER}}}", p.requested.load(Ordering::SeqCst));
-    assert!(got > 0);
-    assert!(got <= MAX_QUEUED_PER_PEER, "the flooding peer got {got} pieces");
+    assert_eq!(during, Some(1), "the second write must retain its ticket");
+    assert_eq!(p.pieces.lock().unwrap().len(), 2);
+    assert_eq!(e.upload_queue_len(), 0);
 }

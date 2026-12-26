@@ -23,12 +23,12 @@ export function theaterLoader<T>(fetch: Fetch<T>, show: (s: Shown<T> | null) => 
       show(null);
       fail(null);
     },
-    load(workId: number, episode: number): number {
+    load(workId: number, episode: number): void {
       const id = ++current;
       const who = identity;
       show(null);
       fail(null);
-      if (who === null) return id;
+      if (who === null) return;
       fetch(workId, episode, who).then(
         (value) => {
           if (id === current && who === identity) show({ identity: who, workId, episode, value });
@@ -37,7 +37,6 @@ export function theaterLoader<T>(fetch: Fetch<T>, show: (s: Shown<T> | null) => 
           if (id === current && who === identity) fail(e);
         },
       );
-      return id;
     },
     /** The panel closed or the page moved on: drop what is on the way. */
     cancel() {

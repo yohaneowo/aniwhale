@@ -79,7 +79,6 @@ pub fn escape(text: &str) -> String {
             '{' => '｛',
             '}' => '｝',
             '\\' => '＼',
-            '\r' | '\n' | '\t' => ' ',
             c if c.is_control() => ' ',
             c => c,
         })
@@ -212,7 +211,7 @@ mod tests {
         // a lane frees up again once its comment is far enough
         let later = render(&[c(0.0, Mode::Scroll, "a"), c(5.0, Mode::Scroll, "b")], &st);
         let lines: Vec<&str> = later.ass.lines().filter(|l| l.contains("\\move(")).collect();
-        assert!(lines[0].contains(",0)}") || lines[0].contains(",0,"), "{lines:?}");
+        assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines.iter().all(|l| l.contains("\\move(1920,0,")), "both in the first lane: {lines:?}");
     }
 

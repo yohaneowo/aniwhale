@@ -88,7 +88,11 @@ pub fn parse_calendar(v: &Value) -> Vec<CalendarDay> {
 
 /// `GET /calendar`: this season's airing anime by weekday.
 pub fn calendar(http: &dyn Http) -> Result<Vec<CalendarDay>> {
-    Ok(parse_calendar(&get(http, "/calendar")?))
+    let days = get(http, "/calendar")?;
+    if !days.is_array() {
+        bail!("Bangumi /calendar 回應不是陣列");
+    }
+    Ok(parse_calendar(&days))
 }
 
 const CALENDAR_KEY: &str = "bangumi_calendar";
@@ -270,6 +274,19 @@ mod tests {
     fn user_agent_has_developer_app_and_version() {
         assert!(USER_AGENT.starts_with("yohaneowo/anime-desktop/"));
         assert!(USER_AGENT.contains(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn calendar_rejects_invalid_envelopes_but_accepts_an_empty_week() {
+        for body in ["", "null", r#"{"error":"unavailable"}"#] {
+            let http = Recorder::new(move |_| {
+                let mut response = json_response(200, Value::Null);
+                response.body = body.into();
+                response
+            });
+            assert!(calendar(&http).is_err());
+        }
+        assert!(calendar(&Recorder::new(|_| json_response(200, json!([])))).unwrap().is_empty());
     }
 
     #[test]

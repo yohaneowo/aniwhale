@@ -1,21 +1,6 @@
-//! 放映廳 (phase 3d part 1, docs/phase3d-1-spec.md §7.1, §7.3, §7.4, §10.3)
-//! through the app's own code: the website (admin `/me` and the theater API)
-//! is a stand-in behind the app's HTTP transport, the edge is a stand-in
-//! behind the proxy's upstream, mpv is the stand-in of `crate::testkit`.
-//! Nothing leaves the machine.
-//!
-//! What is checked: outside member mode every command answers
-//! `theater-not-member` and asks nothing; a play asks `plans` with the
-//! owner's `ack` and the member, starts mpv on the local proxy's URL with
-//! the preload limits, serves the edge's bytes with the media cookie, and
-//! its end goes out with `played` while nothing of it is journaled or
-//! written to SQLite but its resume row; pressed again it comes to the
-//! front; `renew` repeats a report not taken and counts only the seconds
-//! actually played; a refusal of `renew` stops the play with why; the
-//! position of one play is where the next one starts; past the link's 6
-//! hours `end` goes out before the note; no play starts while Trakt is
-//! written to; a purchase to confirm is `theater-confirm-required` and
-//! nothing starts.
+//! Offline 放映廳 tests. The HTTP recorder serves admin `/me` and the
+//! theater API. The proxy uses a fake edge server and playback uses
+//! the stand-in mpv from `crate::testkit`.
 
 use crate::media_cmds;
 use crate::member_cmds;
@@ -55,6 +40,7 @@ fn envelope(data: Value) -> Response {
 
 /// The website: admin's `/me` (member A) and the theater API, whose next
 /// answers of `plans` and `renew` can be set.
+#[derive(Default)]
 struct Site {
     /// what `/me` answers (None: 404, not deployed: not confirmed)
     me: Mutex<Option<Value>>,
@@ -109,13 +95,21 @@ fn me_json(member_id: &str) -> Value {
 }
 
 fn bearer(r: &Request) -> Option<String> {
-    r.headers.iter().find(|(k, _)| k == "Authorization").map(|(_, v)| v.trim_start_matches("Bearer ").to_string())
+    r.headers.iter().find(|(k, _)| k == "Authorization").and_then(|(_, v)| v.strip_prefix("Bearer ").map(str::to_string))
 }
 
 fn plan_json(link_expires_at: &str, member_id: &str, grant_expires_at: &str, plan_id: &str) -> Value {
     json!({"planId": plan_id, "memberId": member_id, "url": MEDIA_URL, "mediaKey": KEY, "cookieName": "yo_media_d",
            "size": SIZE, "container": "mkv", "runtimeSeconds": 1420.5, "grantExpiresAt": grant_expires_at,
            "linkExpiresAt": link_expires_at, "renewEverySeconds": 300, "charged": true})
+}
+
+fn hold_once(slot: &Mutex<Option<Arc<Barrier>>>) {
+    let held = slot.lock().unwrap().take();
+    if let Some(barrier) = held {
+        barrier.wait(); // The request has reached the site.
+        barrier.wait(); // The test has finished changing the state.
+    }
 }
 
 impl Site {
@@ -132,40 +126,27 @@ impl Site {
         let member_id = self.member_of(r).and_then(|v| v["memberId"].as_str().map(String::from)).unwrap_or_default();
         // review 2 M2: the first custom admin of the local test site refuses the token, late
         if r.url.starts_with(LOCAL_ADMIN_1) && r.url.ends_with("/me") {
-            let held = self.me_hold.lock().unwrap().take();
-            if let Some(b) = held {
-                b.wait();
-                b.wait();
-            }
+            hold_once(&self.me_hold);
             return json_response(401, json!({"code": 401, "msg": "Unauthorized", "success": false, "data": null}));
         }
         if let Some(path) = r.url.strip_prefix(ADMIN) {
             return match (r.method, path) {
                 (Method::Get, "/me") if bearer(r).as_deref() == Some(TOKEN_REVOKED) => {
-                    let held = self.me_hold.lock().unwrap().take();
-                    if let Some(b) = held {
-                        b.wait();
-                        b.wait();
-                    }
+                    hold_once(&self.me_hold);
                     json_response(401, json!({"code": 401, "msg": "Unauthorized", "success": false, "data": null}))
                 }
-                (Method::Get, "/me") => match {
-                    // who the token is when the request comes: a slow answer says so late
+                (Method::Get, "/me") => {
+                    // A delayed response must identify the member at request time.
                     let who = self.member_of(r);
-                    let held = self.me_hold.lock().unwrap().take();
-                    if let Some(b) = held {
-                        b.wait();
-                        b.wait();
+                    hold_once(&self.me_hold);
+                    match who {
+                        Some(v) => envelope(v),
+                        None => json_response(404, json!({"code": 404, "msg": "Not Found", "success": false, "data": null})),
                     }
-                    who
-                } {
-                    Some(v) => envelope(v),
-                    None => json_response(404, json!({"code": 404, "msg": "Not Found", "success": false, "data": null})),
-                },
+                }
                 // review 3 A2: the calendar, named after whom the token is now
                 (Method::Get, p) if p.starts_with("/calendar?") => {
-                    let who = self.member_of(r).and_then(|v| v["memberId"].as_str().map(String::from)).unwrap_or_default();
-                    envelope(json!({"items": [{"airsAt": "2026-12-12T12:00:00Z", "isAnime": true, "source": "tmdb", "showTitle": who}], "updatedAt": "2026-12-12T00:00:00Z"}))
+                    envelope(json!({"items": [{"airsAt": "2026-12-12T12:00:00Z", "isAnime": true, "source": "tmdb", "showTitle": member_id}], "updatedAt": "2026-12-12T00:00:00Z"}))
                 }
                 (Method::Get, "/picks?kind=anime") => {
                     envelope(json!({"kind": "anime", "today": "2026-12-12", "quota": 5, "remainingToday": 4, "bonus": 13, "discordLinked": true, "todayPicks": [], "recent": []}))
@@ -211,27 +192,15 @@ impl Site {
                         (None, None) => json_response(404, json!({"error": "notFound"})),
                     }
                 };
-                let held = self.read_hold.lock().unwrap().take();
-                if let Some(b) = held {
-                    b.wait(); // the read was answered (its answer taken)
-                    b.wait(); // the test did its part
-                }
+                hold_once(&self.read_hold);
                 answer
             }
             (Method::Get, p) if p.starts_with("/search?") => {
-                let held = self.search_hold.lock().unwrap().take();
-                if let Some(b) = held {
-                    b.wait(); // the search was asked
-                    b.wait(); // the test changed the identity
-                }
+                hold_once(&self.search_hold);
                 json_response(200, json!({"items": [{"id": ITEM, "type": "Series", "name": format!("{member_id} 的結果"), "year": 2026}]}))
             }
             (_, "/plans") => {
-                let held = self.plans_hold.lock().unwrap().take();
-                if let Some(b) = held {
-                    b.wait(); // the plan was asked for
-                    b.wait(); // the test changed the identity
-                }
+                hold_once(&self.plans_hold);
                 let plan_id = match self.plan_seq.lock().unwrap().as_mut() {
                     Some(n) => {
                         *n += 1;
@@ -302,21 +271,9 @@ fn world() -> World {
     let tmp = tempfile::tempdir().unwrap();
     let site = Arc::new(Site {
         me: Mutex::new(Some(me_json("member-a"))),
-        plans_next: Mutex::default(),
-        renew_next: Mutex::default(),
         link_expires_at: Mutex::new("2099-01-01T00:00:00Z".into()),
-        ended_at: Mutex::default(),
-        plans_hold: Mutex::default(),
-        search_hold: Mutex::default(),
-        me_hold: Mutex::default(),
         grant_in: Mutex::new(Duration::from_secs(15 * 60)),
-        renew_delay: Mutex::default(),
-        plan_seq: Mutex::default(),
-        danmaku_matches: Mutex::default(),
-        renew_same: Mutex::default(),
-        items: Mutex::default(),
-        series: Mutex::default(),
-        read_hold: Mutex::default(),
+        ..Default::default()
     });
     let s2 = site.clone();
     let http = Arc::new(Recorder::new(move |r| s2.answer(r)));
@@ -340,6 +297,11 @@ fn member_world() -> World {
 
 fn theater_requests(w: &World, ends_with: &str) -> Vec<Request> {
     w.http.requests().into_iter().filter(|r| r.url.starts_with(THEATER) && r.url.ends_with(ends_with)).collect()
+}
+
+fn stop_and_wait(st: &AppState, what: &str) {
+    assert!(media_cmds::player_stop_of(st));
+    wait(what, 10.0, || st.plays.all().is_empty());
 }
 
 fn args(st: &AppState, ack: bool) -> PlayArgs {
@@ -490,8 +452,7 @@ fn d4_a_play_goes_through_the_proxy_and_its_end_is_sent_and_never_journaled() {
     assert_eq!(w.st.theater.jobs().len(), 1);
     assert_eq!(w.st.theater.jobs()[0].plan_id(), PLAN);
     // stopped
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "the play ended");
     wait("end was sent", 10.0, || theater_requests(&w, "/end").len() == 1);
     let end = &theater_requests(&w, "/end")[0];
     assert_eq!(end.url, format!("{THEATER}/plans/{PLAN}/end"));
@@ -524,22 +485,7 @@ fn d4_renew_repeats_a_report_not_taken_and_counts_only_what_was_played() {
     play_shown(&w.st, &args(&w.st, false)).unwrap();
     assert!(theater_requests(&w, "/plans")[0].body.as_ref().unwrap().get("ack").is_none(), "no ack unless confirmed");
     let mpv = mpv_now(&w.st);
-    let pos = |t: f64| mpv.say(&format!(r#"{{"event":"property-change","name":"time-pos","data":{t}}}"#));
-    mpv.say(r#"{"event":"property-change","name":"duration","data":1400.0}"#);
-    pos(100.0);
-    pos(100.5);
-    pos(101.0); // 1.0
-    mpv.say(r#"{"event":"property-change","name":"pause","data":true}"#);
-    pos(101.0);
-    mpv.say(r#"{"event":"property-change","name":"pause","data":false}"#);
-    pos(101.5); // 1.5
-                // a seek as mpv reports it: the target, then where it landed
-    mpv.say(r#"{"event":"seek"}"#);
-    pos(699.5); // a jump: nothing
-    mpv.say(r#"{"event":"playback-restart"}"#);
-    pos(700.0); // the landing: nothing
-    pos(700.5); // 2.0
-    pos(701.0); // 2.5
+    mpv.watch_with_pause_and_seek();
     wait("mpv's reports arrived", 5.0, || w.st.now.lock().unwrap().as_ref().is_some_and(|n| n.position == Some(701.0)));
     wait("three renewals", 10.0, || theater_requests(&w, "/renew").len() >= 3);
     assert!(w.st.theater.jobs()[0].renewals() >= 3, "the worker counted what it sent");
@@ -569,36 +515,64 @@ fn d4_a_refused_renewal_stops_the_play_with_why() {
             grant: Duration::from_secs(60),
         });
         w.site.renew_next.lock().unwrap().push(answer);
-        play_shown(&w.st, &args(&w.st, true)).unwrap();
+        let id = play_shown(&w.st, &args(&w.st, true)).unwrap().play_id;
         let mpv = mpv_now(&w.st);
         wait("the play ended", 10.0, || w.st.plays.all().is_empty());
         // asked by the stop, and again by the end's closing of the player (as for a BT play)
         assert!(mpv.quits.load(std::sync::atomic::Ordering::SeqCst) >= 1, "mpv was asked to quit");
-        assert!(ended_notes(&w).iter().any(|n| n.contains(note)), "{:?}", ended_notes(&w));
+        assert_ended_note(&w, id, note);
         wait("end was sent", 10.0, || theater_requests(&w, "/end").len() == 1);
         assert_eq!(theater_requests(&w, "/renew").len(), 1, "a refusal is not retried");
     }
+}
+
+fn play_to_resume_point(st: &AppState) {
+    play_shown(st, &args(st, true)).unwrap();
+    let mpv = mpv_now(st);
+    mpv.say(r#"{"event":"property-change","name":"duration","data":1400.0}"#);
+    mpv.say(r#"{"event":"property-change","name":"time-pos","data":600.0}"#);
+    wait("mpv's report arrived", 5.0, || st.now.lock().unwrap().as_ref().is_some_and(|n| n.position == Some(600.0)));
 }
 
 /// §7.3.10: where one play stopped is where the next play of the item starts.
 #[test]
 fn d4_the_next_play_starts_where_the_last_one_stopped() {
     let w = member_world();
-    play_shown(&w.st, &args(&w.st, true)).unwrap();
-    let mpv = mpv_now(&w.st);
-    mpv.say(r#"{"event":"property-change","name":"duration","data":1400.0}"#);
-    mpv.say(r#"{"event":"property-change","name":"time-pos","data":600.0}"#);
-    wait("mpv's report arrived", 5.0, || w.st.now.lock().unwrap().as_ref().is_some_and(|n| n.position == Some(600.0)));
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    play_to_resume_point(&w.st);
+    stop_and_wait(&w.st, "the play ended");
     let s = play_shown(&w.st, &args(&w.st, true)).unwrap();
     let expected = player::resume_position(Some(600.0), Some(1400.0), None);
     assert!(expected.is_some());
     assert_eq!(s.resume_from, expected);
     assert_eq!(mpv_now(&w.st).start, expected, "mpv starts there");
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "the play ended");
     assert_eq!(count(&w.st, "theater_items"), 1, "one row per item and source");
+}
+
+#[test]
+fn a_paused_duration_change_during_or_after_a_resume_write_is_saved() {
+    let w = member_world();
+    w.st.theater.set_timing(Timing { resume: Duration::from_millis(100), ..Timing::default() });
+    let b = Arc::new(Barrier::new(2));
+    *w.st.theater.holds.resume_write.lock().unwrap() = Some(b.clone());
+    play_shown(&w.st, &args(&w.st, true)).unwrap();
+    let job = w.st.theater.jobs()[0].clone();
+    let mut sample = player::Progress::default();
+    sample.position = Some(600.0);
+    job.sample(&sample);
+    b.wait(); // the write took the position before mpv knew the duration
+    sample.duration = Some(1400.0);
+    job.sample(&sample);
+    b.wait();
+    let db = w.st.db().unwrap();
+    let duration = || db.conn.query_row("SELECT duration_sec FROM theater_items", [], |r| r.get::<_, Option<f64>>(0)).unwrap();
+    wait("duration updated at the same position", 5.0, || duration() == Some(1400.0));
+    sample.duration = Some(620.0);
+    job.sample(&sample);
+    stop_and_wait(&w.st, "the play ended");
+    assert_eq!(duration(), Some(620.0));
+    assert_eq!(play_shown(&w.st, &args(&w.st, true)).unwrap().resume_from, None);
+    stop_and_wait(&w.st, "the play ended");
 }
 
 /// §7.3.8: past the signed link's 6 hours the edge refuses: `end` goes out
@@ -607,13 +581,13 @@ fn d4_the_next_play_starts_where_the_last_one_stopped() {
 fn d4_past_six_hours_end_goes_out_before_the_note() {
     let w = member_world();
     *w.site.link_expires_at.lock().unwrap() = "2026-01-01T00:00:00Z".into();
-    play_shown(&w.st, &args(&w.st, true)).unwrap();
+    let id = play_shown(&w.st, &args(&w.st, true)).unwrap().play_id;
     let mpv = mpv_now(&w.st);
     *w.edge.refuse.lock().unwrap() = Some(403);
     let (status, _) = get(&mpv.file, "bytes=0-99").expect("the proxy listens");
     assert!(!status.contains("206"), "{status}");
     wait("the play ended", 10.0, || w.st.plays.all().is_empty());
-    assert!(ended_notes(&w).iter().any(|n| n.contains(SIX_HOURS_NOTE)), "{:?}", ended_notes(&w));
+    assert_ended_note(&w, id, SIX_HOURS_NOTE);
     let ended = w.site.ended_at.lock().unwrap().clone();
     assert_eq!(ended.len(), 1, "end once");
     let quit = mpv.sent("\"quit\"");
@@ -637,8 +611,7 @@ fn d4_no_play_starts_while_trakt_is_written_to() {
     drop(lock);
     // the slot is free again: the next press plays
     assert!(!play_shown(&w.st, &args(&w.st, true)).unwrap().already);
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "the play ended");
 }
 
 /// §7.4: the holding changed since the reminder — `confirmRequired` with
@@ -696,7 +669,7 @@ fn change(w: &World, how: Change) {
 fn d5_every_identity_change_stops_the_play_and_ends_it_with_the_old_snapshot() {
     for how in [Change::Logout, Change::NewToken, Change::AnotherSite, Change::MeIsSomeoneElse] {
         let w = member_world();
-        play_shown(&w.st, &args(&w.st, true)).unwrap();
+        let id = play_shown(&w.st, &args(&w.st, true)).unwrap().play_id;
         let mpv = mpv_now(&w.st);
         let url = mpv.file.clone();
         let gen = w.st.theater.gen();
@@ -707,7 +680,7 @@ fn d5_every_identity_change_stops_the_play_and_ends_it_with_the_old_snapshot() {
         assert!(w.st.theater.jobs().is_empty(), "{how:?}");
         wait("the play stopped", 10.0, || w.st.plays.all().is_empty());
         assert!(mpv.quits.load(std::sync::atomic::Ordering::SeqCst) >= 1, "{how:?}: mpv was told to stop");
-        assert!(ended_notes(&w).iter().any(|n| n.contains(theater::IDENTITY_NOTE)), "{how:?}: {:?}", ended_notes(&w));
+        assert_ended_note(&w, id, theater::IDENTITY_NOTE);
         wait("end was sent", 10.0, || theater_requests(&w, "/end").len() == 1);
         std::thread::sleep(Duration::from_millis(200));
         let ends = theater_requests(&w, "/end");
@@ -745,8 +718,7 @@ fn d5_a_logout_before_the_registration_registers_nothing_and_ends_the_plan() {
     // and the slot is free: logged in again, it plays
     member_cmds::login(&w.st, &db, DEV, TOKEN, "x").unwrap();
     assert!(!play_shown(&w.st, &args(&w.st, true)).unwrap().already);
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "the play ended");
 }
 
 /// §7.6, §10.3: the next member never sees the one before's resume point
@@ -755,13 +727,8 @@ fn d5_a_logout_before_the_registration_registers_nothing_and_ends_the_plan() {
 fn d5_the_next_member_does_not_see_the_resume_point_of_the_one_before() {
     let w = member_world();
     let db = w.st.db().unwrap();
-    play_shown(&w.st, &args(&w.st, true)).unwrap();
-    let mpv = mpv_now(&w.st);
-    mpv.say(r#"{"event":"property-change","name":"duration","data":1400.0}"#);
-    mpv.say(r#"{"event":"property-change","name":"time-pos","data":600.0}"#);
-    wait("mpv's report arrived", 5.0, || w.st.now.lock().unwrap().as_ref().is_some_and(|n| n.position == Some(600.0)));
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    play_to_resume_point(&w.st);
+    stop_and_wait(&w.st, "the play ended");
     // member B logs in with its own token
     member_cmds::login(&w.st, &db, DEV, TOKEN_B, "x").unwrap();
     let s = play_shown(&w.st, &args(&w.st, true)).unwrap();
@@ -770,15 +737,13 @@ fn d5_the_next_member_does_not_see_the_resume_point_of_the_one_before() {
     let plans = theater_requests(&w, "/plans");
     assert_eq!(plans.last().unwrap().body.as_ref().unwrap()["expectedMemberId"], "member-b");
     assert_eq!(bearer(plans.last().unwrap()).as_deref(), Some(TOKEN_B));
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "the play ended");
     assert_eq!(count(&w.st, "theater_items"), 2, "one row per member");
     // A again: its own point is still there
     member_cmds::login(&w.st, &db, DEV, TOKEN, "x").unwrap();
     let s = play_shown(&w.st, &args(&w.st, true)).unwrap();
     assert_eq!(s.resume_from, player::resume_position(Some(600.0), Some(1400.0), None));
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "the play ended");
 }
 
 /// §7.5, §10.3: 200 rounds of token swaps (each confirmed by `/me`) while
@@ -880,7 +845,11 @@ fn d5_stress_identity_changes_against_snapshots_and_plays() {
     wait("every plan ended", 20.0, || theater_requests(&w, "/end").len() >= plans.len());
     std::thread::sleep(Duration::from_millis(300));
     // each plan (its own id) ended exactly once, with the token and the member it was asked with
-    let member_of = |token: Option<String>| if token.as_deref() == Some(TOKEN_B) { "member-b" } else { "member-a" };
+    let member_of = |request: &Request| match bearer(request).as_deref() {
+        Some(TOKEN) => "member-a",
+        Some(TOKEN_B) => "member-b",
+        _ => panic!("missing or unrecognized bearer on {}", request.url),
+    };
     let ends = theater_requests(&w, "/end");
     assert_eq!(ends.len(), plans.len(), "each plan ended exactly once");
     for (n, p) in plans.iter().enumerate() {
@@ -888,8 +857,8 @@ fn d5_stress_identity_changes_against_snapshots_and_plays() {
         let mine: Vec<&Request> = ends.iter().filter(|e| e.url == format!("{THEATER}/plans/{id}/end")).collect();
         assert_eq!(mine.len(), 1, "plan {n} ended once");
         assert_eq!(bearer(mine[0]), bearer(p), "plan {n}: its own token");
-        assert_eq!(p.body.as_ref().unwrap()["expectedMemberId"], member_of(bearer(p)), "plan {n}: asked for its token's member");
-        assert_eq!(mine[0].body.as_ref().unwrap()["expectedMemberId"], member_of(bearer(p)), "plan {n}: ended for the same member");
+        assert_eq!(p.body.as_ref().unwrap()["expectedMemberId"], member_of(p), "plan {n}: asked for its token's member");
+        assert_eq!(mine[0].body.as_ref().unwrap()["expectedMemberId"], member_of(mine[0]), "plan {n}: ended for the same member");
     }
     println!("{{\"rounds\":200,\"generations\":{},\"plans\":{},\"plays\":{started}}}", seen.len(), plans.len());
 }
@@ -1052,8 +1021,7 @@ fn h1_an_old_members_play_still_ending_never_comes_back_for_the_next_member() {
     let plans = theater_requests(&w, "/plans");
     assert_eq!(plans.len(), 2);
     assert_eq!(bearer(&plans[1]).as_deref(), Some(TOKEN_B));
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("B's play stopped", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "B's play stopped");
     assert_eq!(ends_with_token(&w, TOKEN), 1, "A's end once");
 }
 
@@ -1069,18 +1037,10 @@ fn h1_a_play_retired_after_registration_takes_no_video_area_and_starts_no_mpv() 
     let _host = with_host(&w);
     let db = w.st.db().unwrap();
     // the file that plays first (not the theater's: no identity of its own)
-    let work = anime_core::store::upsert_work(&db, &anime_core::store::NewWork { bgm_id: Some(7), name: "テスト".into(), eps: Some(12), ..Default::default() }).unwrap();
-    let path = w._tmp.path().join("[G] テスト - 05 [1080p].mkv");
-    std::fs::write(&path, vec![9u8; 4096]).unwrap();
-    let folder = anime_core::store::add_folder(&db, &w._tmp.path().to_string_lossy(), Some(work)).unwrap();
-    let file = anime_core::store::upsert_file(&db, folder, &path.to_string_lossy(), 4096, Some(5), &json!({})).unwrap();
-    let local = {
-        let _adm = anime_core::gate::admit_media(&db, Duration::from_secs(5)).unwrap();
-        media_cmds::play_local(&w.st, &db, file).unwrap()
-    };
+    let (file, _) = crate::osc_tests::episode_file(&db, w._tmp.path(), 5);
+    crate::osc_tests::play(&w.st, &db, file);
     let local_id = w.st.now.lock().unwrap().as_ref().unwrap().id;
     let mpv_local = mpv_now(&w.st);
-    assert!(!local.already());
     let b = Arc::new(Barrier::new(2));
     *w.st.theater.holds.before_switch.lock().unwrap() = Some(b.clone());
     let (st, a) = (w.st.clone(), args(&w.st, true));
@@ -1102,8 +1062,7 @@ fn h1_a_play_retired_after_registration_takes_no_video_area_and_starts_no_mpv() 
     wait("A's plan ended", 10.0, || ends_with_token(&w, TOKEN) == 1);
     let end = theater_requests(&w, "/end").into_iter().find(|r| bearer(r).as_deref() == Some(TOKEN)).unwrap();
     assert_eq!(end.body.as_ref().unwrap()["expectedMemberId"], "member-a");
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the file's play stopped", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "the file's play stopped");
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(ends_with_token(&w, TOKEN), 1, "A's end once");
 }
@@ -1275,7 +1234,7 @@ fn h3_a_last_position_refused_during_a_trakt_write_is_written_after_it() {
             resume: Duration::from_millis(100),
             grant: Duration::from_secs(60),
         });
-        play_shown(&w.st, &args(&w.st, true)).unwrap();
+        let id = play_shown(&w.st, &args(&w.st, true)).unwrap().play_id;
         let mpv = mpv_now(&w.st);
         mpv.say(r#"{"event":"property-change","name":"duration","data":1400.0}"#);
         mpv.say(r#"{"event":"property-change","name":"time-pos","data":120.0}"#);
@@ -1294,7 +1253,7 @@ fn h3_a_last_position_refused_during_a_trakt_write_is_written_after_it() {
         }
         wait("the play ended", 10.0, || w.st.plays.all().is_empty());
         if !exit {
-            assert!(ended_notes(&w).iter().any(|n| n.contains(theater::RESUME_PENDING_NOTE)), "{:?}", ended_notes(&w));
+            assert_ended_note(&w, id, theater::RESUME_PENDING_NOTE);
         }
         assert_eq!(kept_position(&w.st), Some(120.0), "the guard held: nothing written during the session");
         assert_eq!(pending(&w.st), 1, "720 s waits on disk");
@@ -1311,8 +1270,7 @@ fn h3_a_last_position_refused_during_a_trakt_write_is_written_after_it() {
         if !exit {
             let s = play_shown(&w.st, &args(&w.st, true)).unwrap();
             assert_eq!(s.resume_from, player::resume_position(Some(720.0), Some(1400.0), None));
-            assert!(media_cmds::player_stop_of(&w.st));
-            wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+            stop_and_wait(&w.st, "the play ended");
         }
     }
 }
@@ -1365,14 +1323,12 @@ fn m2_a_lost_plans_answer_is_asked_again_with_the_same_operation_id() {
     play_shown(&w.st, &args(&w.st, true)).unwrap();
     assert_eq!(request_ids(&w), vec![first.clone(), first.clone()]);
     assert_eq!(theater::pending_request_id(&db), None, "answered: not kept");
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "the play ended");
     // the next play is a new operation
     play_shown(&w.st, &args(&w.st, true)).unwrap();
     let ids = request_ids(&w);
     assert_ne!(ids[2], first);
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "the play ended");
     // lost again, then another purchase is confirmed: another operation
     w.site.plans_next.lock().unwrap().push(json_response(504, Value::Null));
     play_shown(&w.st, &args(&w.st, true)).unwrap_err();
@@ -1454,8 +1410,7 @@ fn m3_a_late_refusal_of_an_older_credential_stops_nothing_of_the_member_now() {
     assert_eq!(w.st.theater.gen(), gen);
     assert!(theater::identity_of(&w.st).unwrap().member);
     assert_eq!(w.st.plays.all().len(), 1, "B's play goes on");
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "the play ended");
 }
 
 /// Review M4: another custom admin (a local test site: the only kind that
@@ -1465,10 +1420,9 @@ fn m3_a_late_refusal_of_an_older_credential_stops_nothing_of_the_member_now() {
 #[test]
 fn m4_another_admin_moves_the_generation_on() {
     const LOCAL: &str = "http://127.0.0.1:47801";
-    const TEST_TOKEN: &str = "ydtest_0123456789abcdefghijk";
     let w = world();
     let db = w.st.db().unwrap();
-    media_cmds::save_site(&w.st, &db, LOCAL, TEST_TOKEN).unwrap();
+    media_cmds::save_site(&w.st, &db, LOCAL, LOCAL_TOKEN).unwrap();
     let gen = w.st.theater.gen();
     let published = events_named(&w, "theater-identity");
     member_cmds::set_admin_base(&w.st, &db, "http://127.0.0.1:47802").unwrap();
@@ -1506,24 +1460,28 @@ fn m6_the_grant_ends_when_the_server_says() {
     *w.site.grant_in.lock().unwrap() = Duration::from_secs(3);
     w.site.renew_next.lock().unwrap().extend((0..200).map(|_| json_response(503, json!({"error": "busy"}))));
     let t = Instant::now();
-    play_shown(&w.st, &args(&w.st, true)).unwrap();
+    let id = play_shown(&w.st, &args(&w.st, true)).unwrap().play_id;
     wait("the play stopped when the grant ended", 15.0, || w.st.plays.all().is_empty());
     let took = t.elapsed();
-    assert!(lapsed(&w), "{:?}", ended_notes(&w));
+    assert_ended_note(&w, id, theater::RENEW_LAPSED_NOTE);
     assert!(took >= Duration::from_millis(1500) && took < Duration::from_secs(8), "stopped near the server's end, not 60 s: {took:?}");
     assert!(theater_requests(&w, "/renew").len() >= 3, "retried while the grant had time");
 
-    // a renewal answered with a 2 s grant, then the server is busy: it stops ~2 s after that renewal
+    // The first renewal extends the two-second plan well beyond GRANT_STEP.
+    // Script every answer before playback so the recorder cannot race the first success.
     let w = member_world();
     w.st.theater.set_timing(Timing { renew: Some(Duration::from_millis(500)), ..fast });
     *w.site.grant_in.lock().unwrap() = Duration::from_secs(2);
-    play_shown(&w.st, &args(&w.st, true)).unwrap();
-    wait("the first renewal", 10.0, || theater_requests(&w, "/renew").len() == 1);
-    let renewed = Instant::now();
+    let t = Instant::now();
+    w.site.renew_next.lock().unwrap().push(json_response(200, json!({"grantExpiresAt": grant_at(Duration::from_secs(6))})));
     w.site.renew_next.lock().unwrap().extend((0..200).map(|_| json_response(503, json!({"error": "busy"}))));
+    let id = play_shown(&w.st, &args(&w.st, true)).unwrap().play_id;
+    let mpv = mpv_now(&w.st);
     wait("the play stopped when the renewed grant ended", 15.0, || w.st.plays.all().is_empty());
-    assert!(lapsed(&w), "{:?}", ended_notes(&w));
-    assert!(renewed.elapsed() < Duration::from_secs(6), "{:?}", renewed.elapsed());
+    let took = mpv.sent("\"quit\"")[0].duration_since(t);
+    assert_ended_note(&w, id, theater::RENEW_LAPSED_NOTE);
+    assert!(took >= Duration::from_secs(4) && took < Duration::from_secs(8), "renewed grant ends at 6 s: {took:?}");
+    assert!(theater_requests(&w, "/renew").len() >= 2, "retried after the extension");
 
     // a renewal that hangs past the grant's end: not waited for beyond it
     let w = member_world();
@@ -1531,9 +1489,9 @@ fn m6_the_grant_ends_when_the_server_says() {
     *w.site.grant_in.lock().unwrap() = Duration::from_secs(2);
     *w.site.renew_delay.lock().unwrap() = Duration::from_secs(8);
     let t = Instant::now();
-    play_shown(&w.st, &args(&w.st, true)).unwrap();
+    let id = play_shown(&w.st, &args(&w.st, true)).unwrap().play_id;
     wait("the play stopped when the grant ended", 15.0, || w.st.plays.all().is_empty());
-    assert!(lapsed(&w), "{:?}", ended_notes(&w));
+    assert_ended_note(&w, id, theater::RENEW_LAPSED_NOTE);
     assert!(t.elapsed() < Duration::from_secs(6), "not the 8 s of the hanging call: {:?}", t.elapsed());
     *w.site.renew_delay.lock().unwrap() = Duration::ZERO;
 }
@@ -1556,6 +1514,7 @@ fn r2_h1_a_player_started_while_the_identity_changes_is_never_published() {
     let h = std::thread::spawn(move || play_shown(&st, &a).map_err(|e| format!("{e:#}")));
     b.wait(); // A's mpv runs; spawn has not returned
     let job = w.st.theater.jobs().first().cloned().expect("A's play is registered");
+    let mpv = testkit::mpv_for(&job.proxy_url());
     let db = w.st.db().unwrap();
     member_cmds::login(&w.st, &db, DEV, TOKEN_B, "x").unwrap();
     assert!(w.st.plays.all().is_empty(), "the retirement found no player to stop");
@@ -1565,8 +1524,9 @@ fn r2_h1_a_player_started_while_the_identity_changes_is_never_published() {
     assert!(w.st.plays.all().is_empty(), "never in the list");
     assert!(w.st.now.lock().unwrap().as_ref().is_none(), "never the 正在播放 record");
     assert!(events_named(&w, "show-now-playing") == 0);
-    let mpv = testkit::mpv_by_pipe(&job.pipe_now().expect("its mpv was started"));
+    assert_eq!(job.pipe_now().as_deref(), Some(mpv.pipe.as_str()));
     wait("A's mpv is closed", 10.0, || mpv.player.gone());
+    wait("A's command pipe is gone", 5.0, || mpv.unregistered());
     wait("A's plan ended", 10.0, || ends_with_token(&w, TOKEN) == 1);
     let end = theater_requests(&w, "/end").into_iter().find(|r| bearer(r).as_deref() == Some(TOKEN)).unwrap();
     assert_eq!(end.body.as_ref().unwrap()["expectedMemberId"], "member-a");
@@ -1604,8 +1564,7 @@ fn r2_h6_a_plans_waiting_for_the_admission_is_never_sent_after_the_identity_chan
     let plans = theater_requests(&w, "/plans");
     assert_eq!(plans.len(), 1);
     assert_eq!(bearer(&plans[0]).as_deref(), Some(TOKEN_B));
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("B's play stopped", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "B's play stopped");
 }
 
 /// The identity kept now for the dev site: its member id.
@@ -1646,8 +1605,7 @@ fn r2_h5_of_two_me_of_one_token_only_the_one_sent_last_writes() {
     assert_eq!(events_named(&w, "theater-identity"), published, "nothing published");
     assert_eq!(w.st.plays.all().len(), 1, "B's play goes on");
     assert!(ended_notes(&w).is_empty(), "{:?}", ended_notes(&w));
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "the play ended");
 }
 
 /// Review 2 M2: a local test site's login with a custom admin; that admin's
@@ -1711,8 +1669,7 @@ fn r2_h3_the_ends_position_is_the_last_one_written() {
     assert_eq!(pending(&w.st), 0);
     let s = play_shown(&w.st, &args(&w.st, true)).unwrap();
     assert_eq!(s.resume_from, player::resume_position(Some(720.0), Some(1400.0), None));
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "the play ended");
 }
 
 /// The danmaku proxy's match requests: (token, fileName) of each.
@@ -1742,8 +1699,7 @@ fn r2_h2_two_members_danmaku_of_the_same_item_are_each_their_own() {
     a.title = "甲的作品 第 3 集".into();
     play_shown(&w.st, &a).unwrap();
     wait("A's danmaku matched", 10.0, || anime_core::media::danmaku(&db, &a_key).unwrap().is_some_and(|r| r.state == anime_core::media::DanmakuState::Matched));
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("A's play stopped", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "A's play stopped");
     let a_row = anime_core::media::danmaku(&db, &a_key).unwrap().unwrap();
     assert!(a_row.file_name.contains("甲"), "{}", a_row.file_name);
     // B: another token, the same item, source and size, another title
@@ -1772,8 +1728,7 @@ fn r2_h2_two_members_danmaku_of_the_same_item_are_each_their_own() {
     assert_eq!(danmaku_matches_asked(&w).len(), asked + 1);
     let a_after = anime_core::media::danmaku(&db, &a_key).unwrap().unwrap();
     assert_eq!((a_after.updated_at.clone(), a_after.file_name.clone()), (a_row.updated_at.clone(), a_row.file_name.clone()), "A's row unchanged");
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("B's play stopped", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "B's play stopped");
 }
 
 /// Review 2 M1: the operation is the purchase's, not the reminder's. A
@@ -1787,14 +1742,13 @@ fn r2_h2_two_members_danmaku_of_the_same_item_are_each_their_own() {
 fn r2_m1_an_operation_is_its_purchases_whatever_the_reminder_says_now() {
     let w = member_world();
     let db = w.st.db().unwrap();
-    let ack_of = |r: &Request| r.body.as_ref().unwrap().get("ack").cloned();
     // lost, then pressed again with no reminder (no ack): the same operation and its ack
     w.site.plans_next.lock().unwrap().push(json_response(504, Value::Null));
     play_shown(&w.st, &args(&w.st, true)).unwrap_err();
     w.site.plans_next.lock().unwrap().push(json_response(504, Value::Null));
     let mut item2 = args(&w.st, true);
     item2.item_id = "abcdefabcdefabcdefabcdefabcdefab".into();
-    item2.ack = Some(self::ack_of("h-9", "2026-12-02T00:00:00Z", 1));
+    item2.ack = Some(ack_of("h-9", "2026-12-02T00:00:00Z", 1));
     item2.holding = item2.ack.as_ref().map(held);
     play_shown(&w.st, &item2).unwrap_err();
     let ids = request_ids(&w);
@@ -1803,10 +1757,9 @@ fn r2_m1_an_operation_is_its_purchases_whatever_the_reminder_says_now() {
     play_shown(&w.st, &args(&w.st, false)).unwrap();
     let plans = theater_requests(&w, "/plans");
     assert_eq!(request_ids(&w)[2], ids[0], "the first item's own operation");
-    assert_eq!(ack_of(&plans[2]), ack_of(&plans[0]), "with the ack it was first sent with");
-    assert!(ack_of(&plans[2]).is_some());
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    assert_eq!(ack_sent(&plans[2]), ack_sent(&plans[0]), "with the ack it was first sent with");
+    assert!(ack_sent(&plans[2]).is_some());
+    stop_and_wait(&w.st, "the play ended");
     assert_eq!(theater::pending_plans_raw(&db).len(), 1, "the second item's still waits");
     // the second item: still its own id
     play_shown(&w.st, &{
@@ -1816,8 +1769,7 @@ fn r2_m1_an_operation_is_its_purchases_whatever_the_reminder_says_now() {
     })
     .unwrap();
     assert_eq!(request_ids(&w)[3], ids[1]);
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "the play ended");
     assert!(theater::pending_plans_raw(&db).is_empty());
     // planPending: the website still works on this id — kept, asked again with it
     w.site.plans_next.lock().unwrap().push(json_response(409, json!({"error": "planPending"})));
@@ -1827,8 +1779,7 @@ fn r2_m1_an_operation_is_its_purchases_whatever_the_reminder_says_now() {
     assert_eq!(theater::pending_request_id(&db).as_deref(), Some(pending.as_str()));
     play_shown(&w.st, &args(&w.st, true)).unwrap();
     assert_eq!(request_ids(&w)[5], pending);
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "the play ended");
     // a new token of the same member: another operation
     w.site.plans_next.lock().unwrap().push(json_response(504, Value::Null));
     play_shown(&w.st, &args(&w.st, true)).unwrap_err();
@@ -1836,8 +1787,7 @@ fn r2_m1_an_operation_is_its_purchases_whatever_the_reminder_says_now() {
     member_cmds::login(&w.st, &db, DEV, TOKEN, "x").unwrap();
     play_shown(&w.st, &args(&w.st, true)).unwrap();
     assert_ne!(request_ids(&w)[7], lost, "another token set, another operation");
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "the play ended");
 }
 
 /// Review 2 M3: every `renew` is answered 200 with the same end of the
@@ -1888,10 +1838,7 @@ fn r2_l1_the_end_of_a_retired_play_is_sent_by_the_retirements_own_deadline_befor
     std::thread::sleep(Duration::from_millis(3300));
     late.wait(); // the stop thread runs, past the retirement's 3 s
     stops.wait(); // its senders are out; the stops are held
-    let t = Instant::now();
-    while ends_with_token(&w, TOKEN) == 0 && t.elapsed() < Duration::from_secs(2) {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait("A's end arrived before the held stops", 2.0, || ends_with_token(&w, TOKEN) > 0);
     assert_eq!(ends_with_token(&w, TOKEN), 1, "A's end, before the stops and without another 3 s");
     assert_eq!(w.st.plays.all().len(), 1, "A's play is not stopped yet");
     stops.wait();
@@ -1915,11 +1862,32 @@ fn r2_l2_a_theater_plays_danmaku_name_is_its_title_whole() {
     assert_eq!(danmaku_matches_asked(&w)[0].1, "Dr.STONE 第 5 集");
     // (the stand-in answers 第 3 集: a candidate to confirm, kept under the title)
     wait("the row", 10.0, || anime_core::media::danmaku(&db, &key).unwrap().is_some_and(|r| r.file_name == "Dr.STONE 第 5 集"));
+    let before = danmaku_matches_asked(&w).len();
     media_cmds::danmaku_recheck_of(&w.st, &db, &key, None, None).unwrap();
     let all = danmaku_matches_asked(&w);
-    assert_eq!(all.last().unwrap().1, "Dr.STONE 第 5 集");
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play stopped", 10.0, || w.st.plays.all().is_empty());
+    assert_eq!(all.len(), before + 1);
+    assert_eq!(all[before].1, "Dr.STONE 第 5 集");
+    stop_and_wait(&w.st, "the play stopped");
+}
+
+#[test]
+fn renewal_waiting_to_send_cannot_outlive_the_grant() {
+    let w = member_world();
+    *w.site.grant_in.lock().unwrap() = Duration::from_secs(2);
+    w.st.theater.set_timing(Timing { renew: Some(Duration::from_millis(200)), ..Timing::default() });
+    let b = Arc::new(Barrier::new(2));
+    *w.st.theater.holds.renew_thread.lock().unwrap() = Some(b.clone());
+    let id = play_shown(&w.st, &args(&w.st, true)).unwrap().play_id;
+    let job = w.st.theater.jobs()[0].clone();
+    b.wait();
+    // The worker timed out. The player is still closing and has the same identity.
+    wait("grant timed out", 5.0, || job.note().as_deref() == Some(theater::RENEW_LAPSED_NOTE));
+    assert!(!job.is_over());
+    b.wait();
+    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    assert_ended_note(&w, id, theater::RENEW_LAPSED_NOTE);
+    assert_eq!(job.renewals(), 0);
+    assert!(theater_requests(&w, "/renew").is_empty());
 }
 
 /// Review 2, side-effect table (renew): a renewal's thread is made, then
@@ -2026,9 +1994,19 @@ fn r3_a2_an_old_check_of_another_site_never_voids_the_current_sites_confirmation
     assert_eq!(m.item_id, None, "B's mapping, not A's");
 }
 
-/// The last `playback-ended` the page was sent.
-fn last_ended(w: &World) -> Value {
-    w.events.lock().unwrap().iter().rev().find(|(n, _)| n == "playback-ended").map(|(_, p)| p.clone()).expect("an end")
+/// The play leaves the list before the page receives its end event.
+fn ended(w: &World, id: u64) -> Value {
+    let mut event = None;
+    wait(&format!("playback-ended for play {id}"), 10.0, || {
+        event = w.events.lock().unwrap().iter().find(|(n, p)| n == "playback-ended" && p["play_id"].as_u64() == Some(id)).map(|(_, p)| p.clone());
+        event.is_some()
+    });
+    event.unwrap()
+}
+
+fn assert_ended_note(w: &World, id: u64, note: &str) {
+    let event = ended(w, id);
+    assert!(event["note"].as_str().is_some_and(|text| text.contains(note)), "{event}");
 }
 
 /// Review 3 A1: a 放映廳 play's end names the generation it was played as —
@@ -2041,29 +2019,21 @@ fn r3_a1_a_theater_plays_end_names_its_generation_and_a_files_names_none() {
     let db = w.st.db().unwrap();
     // 正常結束: A's own generation, the one now
     let gen_a = w.st.theater.gen();
-    play_shown(&w.st, &args(&w.st, true)).unwrap();
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("A's play ended", 10.0, || w.st.plays.all().is_empty());
-    assert_eq!(last_ended(&w)["theater_gen"], json!(gen_a));
+    let id = play_shown(&w.st, &args(&w.st, true)).unwrap().play_id;
+    stop_and_wait(&w.st, "A's play ended");
+    assert_eq!(ended(&w, id)["theater_gen"], json!(gen_a));
     // 換會員→晚到的結束: A's play ends after B logged in — it still names A's generation
-    play_shown(&w.st, &args(&w.st, true)).unwrap();
+    let id = play_shown(&w.st, &args(&w.st, true)).unwrap().play_id;
     member_cmds::login(&w.st, &db, DEV, TOKEN_B, "x").unwrap();
     assert_ne!(w.st.theater.gen(), gen_a);
     wait("A's play ended", 10.0, || w.st.plays.all().is_empty());
-    assert_eq!(last_ended(&w)["theater_gen"], json!(gen_a));
+    assert_eq!(ended(&w, id)["theater_gen"], json!(gen_a));
     // a file: none
-    let work = anime_core::store::upsert_work(&db, &anime_core::store::NewWork { bgm_id: Some(7), name: "テスト".into(), eps: Some(12), ..Default::default() }).unwrap();
-    let path = w._tmp.path().join("[G] テスト - 05 [1080p].mkv");
-    std::fs::write(&path, vec![9u8; 4096]).unwrap();
-    let folder = anime_core::store::add_folder(&db, &w._tmp.path().to_string_lossy(), Some(work)).unwrap();
-    let file = anime_core::store::upsert_file(&db, folder, &path.to_string_lossy(), 4096, Some(5), &json!({})).unwrap();
-    {
-        let _adm = anime_core::gate::admit_media(&db, Duration::from_secs(5)).unwrap();
-        media_cmds::play_local(&w.st, &db, file).unwrap();
-    }
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the file's play ended", 10.0, || w.st.plays.all().is_empty());
-    let ev = last_ended(&w);
+    let (file, _) = crate::osc_tests::episode_file(&db, w._tmp.path(), 5);
+    crate::osc_tests::play(&w.st, &db, file);
+    let id = w.st.now.lock().unwrap().as_ref().unwrap().id;
+    stop_and_wait(&w.st, "the file's play ended");
+    let ev = ended(&w, id);
     assert!(ev["file_id"].as_i64().is_some_and(|f| f > 0) && ev["theater_gen"].is_null(), "{ev}");
 }
 
@@ -2129,13 +2099,25 @@ fn r3_m5_a_danmaku_control_applies_only_to_the_play_and_identity_it_was_pressed_
     // pressed while the admission is held; B logs in before it comes
     let adm = anime_core::gate::admit_media(&db, Duration::from_secs(5)).unwrap();
     let st = w.st.clone();
-    let h = std::thread::spawn(move || media_cmds::danmaku_set_offset_of(&st, a.play_id, Some(gen), 9.0).map(|_| ()));
-    std::thread::sleep(Duration::from_millis(300));
+    let retired = Arc::new(Barrier::new(2));
+    *w.st.theater.holds.retired_stop.lock().unwrap() = Some(retired.clone());
+    let (tx, arrived) = std::sync::mpsc::channel();
+    let h = std::thread::spawn(move || {
+        // Prove this worker reached the occupied gate for A before changing identity.
+        let busy = anime_core::gate::admit_media(&st.db().unwrap(), Duration::ZERO).err().expect("admission held");
+        assert_eq!(busy.to_string(), anime_core::gate::MEDIA_BUSY);
+        tx.send(()).unwrap();
+        media_cmds::danmaku_set_offset_of(&st, a.play_id, Some(gen), 9.0).map(|_| ())
+    });
+    arrived.recv_timeout(Duration::from_secs(5)).unwrap();
     member_cmds::login(&w.st, &db, DEV, TOKEN_B, "x").unwrap();
+    retired.wait();
     drop(adm);
-    assert!(h.join().unwrap().is_err(), "refused once the admission came");
+    let result = h.join().unwrap();
     let row = anime_core::media::danmaku(&db, &key).unwrap().unwrap();
+    assert_eq!(result.unwrap_err(), theater::IdentityChanged.to_string());
     assert_eq!(row.offset_sec, 2.0, "nothing written");
+    retired.wait();
     wait("A's play stopped", 10.0, || w.st.plays.all().is_empty());
 }
 
@@ -2192,23 +2174,20 @@ fn n52_the_same_row_in_the_same_second_is_two_purchases_two_operations() {
     assert_ne!(request_ids(&w)[1], first, "never purchase 1's id");
     assert_eq!(ack_sent(&plans[1]), Some(json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 2})));
     assert_eq!(theater::pending_request_id(&db).as_deref(), Some(first.as_str()), "purchase 1's lost one is still its own");
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "the play ended");
     // purchase 2 again, no reminder now: a new operation (its own was answered), no ack at all
     play_shown(&w.st, &press_of(&w.st, 2, false)).unwrap();
     let plans = theater_requests(&w, "/plans");
     assert_ne!(request_ids(&w)[2], first);
     assert_eq!(ack_sent(&plans[2]), None, "purchase 1's kept ack is not purchase 2's");
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "the play ended");
     // purchase 1's operation, pressed for purchase 1: its id and its own ack (number 1)
     play_shown(&w.st, &press_of(&w.st, 1, false)).unwrap();
     let plans = theater_requests(&w, "/plans");
     assert_eq!(request_ids(&w)[3], first);
     assert_eq!(ack_sent(&plans[3]), Some(json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 1})));
     assert!(theater::pending_settings_raw(&db).is_empty());
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "the play ended");
 }
 
 /// Design v3 2.3 point 2: with an `ack`, the holding is the very purchase it
@@ -2227,6 +2206,7 @@ fn n52_an_ack_and_a_holding_of_another_purchase_are_refused_before_anything() {
         ("ack number 0", Some(ack_of("h-1", T1, 0)), Some(holding_of("h-1", T1, Some(0)))),
         ("ack number 2147483648", Some(ack_of("h-1", T1, 2_147_483_648)), Some(holding_of("h-1", T1, Some(2_147_483_648)))),
         ("ack number 0, no holding", Some(ack_of("h-1", T1, 0)), None),
+        ("valid ack without a holding", Some(ack_of("h-1", T1, 3)), None),
         ("holding number 0", None, Some(holding_of("h-1", T1, Some(0)))),
         ("holding number u32::MAX", None, Some(holding_of("h-1", T1, Some(u32::MAX)))),
     ];
@@ -2240,19 +2220,8 @@ fn n52_an_ack_and_a_holding_of_another_purchase_are_refused_before_anything() {
         assert!(theater::pending_settings_raw(&db).is_empty(), "{what}: nothing kept");
         assert!(w.st.plays.all().is_empty() && w.st.theater.jobs().is_empty(), "{what}");
     }
-    // review of 941c87ef, level 2 #1: an ack with no holding given is refused (the ack is never its own holding)
-    let mut a = args(&w.st, false);
-    a.ack = Some(ack_of("h-1", T1, 3));
-    a.holding = None;
-    w.site.plans_next.lock().unwrap().push(json_response(504, Value::Null));
-    let e = play_shown(&w.st, &a).unwrap_err();
-    assert_eq!(theater_error_of(&e), Some(TheaterError::BadRequest), "{e:#}");
-    assert!(theater_requests(&w, "/plans").is_empty(), "nothing sent");
-    assert!(theater::pending_settings_raw(&db).is_empty(), "nothing kept");
-    w.site.plans_next.lock().unwrap().clear();
     // a holding with no number and no ack (a settled item of a site before #52): a setting whose number part is empty
     let mut b = args(&w.st, false);
-    b.ack = None;
     b.holding = Some(holding_of("h-7", T1, None));
     w.site.plans_next.lock().unwrap().push(json_response(504, Value::Null));
     play_shown(&w.st, &b).unwrap_err();
@@ -2367,9 +2336,7 @@ fn n52_operations_kept_by_0_1_1_go_at_the_next_start_and_nothing_else_does() {
     db2.set_setting(&old_key, &old_value).unwrap();
     // after the restart, the lost purchase-1 operation: its id and its number, no reminder needed now
     member_cmds::status_of(&again, &db2, true).unwrap();
-    let mut p = press_of(&again, 1, false);
-    p.gen = again.theater.gen();
-    play_shown(&again, &p).unwrap();
+    play_shown(&again, &press_of(&again, 1, false)).unwrap();
     let plans = theater_requests(&w, "/plans");
     let last = plans.last().unwrap();
     assert_eq!(last.body.as_ref().unwrap()["requestId"], json!(lost), "the lost operation's own id");
@@ -2377,23 +2344,16 @@ fn n52_operations_kept_by_0_1_1_go_at_the_next_start_and_nothing_else_does() {
     assert!(plans.iter().all(|r| r.body.as_ref().unwrap()["requestId"] != json!(old_id)), "0.1.1's id is never sent");
     assert!(plans.iter().all(|r| ack_sent(r).is_none_or(|a| a.get("purchaseNo").is_some())), "no two-field ack is ever sent");
     assert_eq!(db2.setting(&old_key).unwrap(), None);
-    assert!(media_cmds::player_stop_of(&again));
-    wait("the play ended", 10.0, || again.plays.all().is_empty());
+    stop_and_wait(&again, "the play ended");
     // 0.1.1's operation of the same purchase never comes back: a press for it is a new operation
     db2.set_setting(&old_key, &old_value).unwrap();
-    play_shown(&again, &{
-        let mut p = press_of(&again, 1, true);
-        p.gen = again.theater.gen();
-        p
-    })
-    .unwrap();
+    play_shown(&again, &press_of(&again, 1, true)).unwrap();
     let plans = theater_requests(&w, "/plans");
     let last = plans.last().unwrap();
     assert_ne!(last.body.as_ref().unwrap()["requestId"], json!(old_id));
     assert_ne!(last.body.as_ref().unwrap()["requestId"], json!(lost));
     assert_eq!(db2.setting(&old_key).unwrap(), None);
-    assert!(media_cmds::player_stop_of(&again));
-    wait("the play ended", 10.0, || again.plays.all().is_empty());
+    stop_and_wait(&again, "the play ended");
 }
 
 /// Review v2 second level 2: a kept operation whose own fields do not make
@@ -2415,8 +2375,7 @@ fn n52_a_kept_operation_that_disagrees_with_itself_is_never_sent() {
     let plans = theater_requests(&w, "/plans");
     assert_ne!(plans[1].body.as_ref().unwrap()["requestId"], json!(lost));
     assert_eq!(ack_sent(&plans[1]), None, "the bad ack is not sent; this press confirmed nothing");
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "the play ended");
     // its holding changed to another time: the same
     w.site.plans_next.lock().unwrap().push(json_response(504, Value::Null));
     play_shown(&w.st, &press_of(&w.st, 1, true)).unwrap_err();
@@ -2430,8 +2389,7 @@ fn n52_a_kept_operation_that_disagrees_with_itself_is_never_sent() {
     let plans = theater_requests(&w, "/plans");
     assert_ne!(plans[3].body.as_ref().unwrap()["requestId"], json!(lost));
     assert_eq!(ack_sent(&plans[3]), Some(json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 1})));
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "the play ended");
 }
 
 /// Design v3 3.2, the app's side of the four cells it can run: 0.1.2 and a
@@ -2523,72 +2481,45 @@ fn nothing_asked_kept_or_started(w: &World, what: &str) {
 fn fix1_l1_a_direct_press_plays_only_what_the_page_could() {
     let w = member_world();
     // (what, the item the site sends, blocked as parsed, how the press differs from the page's)
-    type Case = (&'static str, Value, bool, Box<dyn Fn(&mut PlayArgs)>);
+    type Case = (&'static str, Value, bool, fn(&mut PlayArgs));
+    let unchanged = |_: &mut PlayArgs| {};
+    let without_ack = |a: &mut PlayArgs| a.ack = None;
+    let ack_one = |a: &mut PlayArgs| a.ack = Some(ack_of("h-1", T1, 1));
     let refused: Vec<Case> = vec![
-        ("a charge with no number (a site before #52), no reminder", site_item(lock_of("charge", None), Value::Null), true, Box::new(|_| {})),
+        ("a charge with no number (a site before #52), no reminder", site_item(lock_of("charge", None), Value::Null), true, unchanged),
         (
             "a charge with no number, its old reminder sent back",
             site_item(lock_of("charge", None), json!({"holderId": "h-1", "unlockedAt": T1, "class": "charge"})),
             true,
-            Box::new(|a| {
-                a.ack = None;
-            }),
+            without_ack,
         ),
         (
             "a bad reminder (number 1.5), no ack",
             site_item(lock_of("charge", Some(1)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 1.5, "class": "charge"})),
             true,
-            Box::new(|_| {}),
+            unchanged,
         ),
         (
             "a bad reminder (number 1.5), an ack of number 1",
             site_item(lock_of("charge", Some(1)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 1.5, "class": "charge"})),
             true,
-            Box::new(|a| {
-                a.ack = Some(ack_of("h-1", T1, 1));
-            }),
+            ack_one,
         ),
-        (
-            "a reminder on a settled lock",
-            site_item(lock_of("settled", Some(1)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 1, "class": "charge"})),
-            true,
-            Box::new(|_| {}),
-        ),
-        (
-            "a reminder of class settled",
-            site_item(lock_of("charge", Some(1)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 1, "class": "settled"})),
-            true,
-            Box::new(|a| {
-                a.ack = Some(ack_of("h-1", T1, 1));
-            }),
-        ),
-        (
-            "a reminder of class ' charge'",
-            site_item(lock_of("charge", Some(1)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 1, "class": " charge"})),
-            true,
-            Box::new(|a| {
-                a.ack = Some(ack_of("h-1", T1, 1));
-            }),
-        ),
-        ("a class this app does not know", site_item(lock_of("brandNew", Some(1)), Value::Null), false, Box::new(|_| {})),
+        ("a reminder on a settled lock", site_item(lock_of("settled", Some(1)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 1, "class": "charge"})), true, unchanged),
+        ("a reminder of class settled", site_item(lock_of("charge", Some(1)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 1, "class": "settled"})), true, ack_one),
+        ("a reminder of class ' charge'", site_item(lock_of("charge", Some(1)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 1, "class": " charge"})), true, ack_one),
+        ("a class this app does not know", site_item(lock_of("brandNew", Some(1)), Value::Null), false, unchanged),
         // review of 9ef1222d, level 2 #1: the reading has a reminder, the press confirmed nothing
-        (
-            "a reminder read, no ack",
-            site_item(lock_of("charge", Some(2)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 2, "class": "charge"})),
-            false,
-            Box::new(|a| {
-                a.ack = None;
-            }),
-        ),
+        ("a reminder read, no ack", site_item(lock_of("charge", Some(2)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 2, "class": "charge"})), false, without_ack),
         // review of 9ef1222d, item 7: what the page's blockState does not play
         (
             "locked",
             site_item(json!({"locked": true, "class": "none", "status": "none", "price": 50, "refund": null, "holderId": null, "unlockedAt": null}), Value::Null),
             false,
-            Box::new(|_| {}),
+            unchanged,
         ),
-        ("moved", site_item(lock_of("moved", Some(1)), Value::Null), false, Box::new(|_| {})),
-        ("legacyActive", site_item(lock_of("legacyActive", Some(1)), Value::Null), false, Box::new(|_| {})),
+        ("moved", site_item(lock_of("moved", Some(1)), Value::Null), false, unchanged),
+        ("legacyActive", site_item(lock_of("legacyActive", Some(1)), Value::Null), false, unchanged),
         (
             "no source",
             {
@@ -2597,49 +2528,21 @@ fn fix1_l1_a_direct_press_plays_only_what_the_page_could() {
                 v
             },
             false,
-            Box::new(|_| {}),
+            unchanged,
         ),
-        (
-            "another purchase than the one read (number 2 for 1)",
-            site_item(lock_of("charge", Some(1)), Value::Null),
-            false,
-            Box::new(|a| {
-                a.holding = Some(holding_of("h-1", T1, Some(2)));
-            }),
-        ),
-        (
-            "no number where the reading had one",
-            site_item(lock_of("charge", Some(1)), Value::Null),
-            false,
-            Box::new(|a| {
-                a.holding = Some(holding_of("h-1", T1, None));
-            }),
-        ),
-        (
-            "an ack the reading did not ask for",
-            site_item(lock_of("charge", Some(1)), Value::Null),
-            false,
-            Box::new(|a| {
-                a.ack = Some(ack_of("h-1", T1, 1));
-            }),
-        ),
+        ("another purchase than the one read (number 2 for 1)", site_item(lock_of("charge", Some(1)), Value::Null), false, |a| a.holding = Some(holding_of("h-1", T1, Some(2)))),
+        ("no number where the reading had one", site_item(lock_of("charge", Some(1)), Value::Null), false, |a| a.holding = Some(holding_of("h-1", T1, None))),
+        ("an ack the reading did not ask for", site_item(lock_of("charge", Some(1)), Value::Null), false, ack_one),
         (
             "an ack of another number than the reminder",
             site_item(lock_of("charge", Some(2)), json!({"holderId": "h-1", "unlockedAt": T1, "purchaseNo": 2, "class": "charge"})),
             false,
-            Box::new(|a| {
+            |a| {
                 a.holding = Some(holding_of("h-1", T1, Some(1)));
                 a.ack = Some(ack_of("h-1", T1, 1));
-            }),
+            },
         ),
-        (
-            "a source the item does not list",
-            site_item(lock_of("settled", None), Value::Null),
-            false,
-            Box::new(|a| {
-                a.media_source_id = "abababababababababababababababab".into();
-            }),
-        ),
+        ("a source the item does not list", site_item(lock_of("settled", None), Value::Null), false, |a| a.media_source_id = "abababababababababababababababab".into()),
     ];
     for (what, v, blocked, change) in refused {
         let item = read_item(&w, v);
@@ -2680,8 +2583,7 @@ fn fix1_l1_a_direct_press_plays_only_what_the_page_could() {
         let plans = theater_requests(&w, "/plans");
         assert_eq!(plans.len(), i + 1, "{what}");
         assert_eq!(ack_sent(&plans[i]), ack, "{what}");
-        assert!(media_cmds::player_stop_of(&w.st));
-        wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+        stop_and_wait(&w.st, "the play ended");
     }
 }
 
@@ -2698,8 +2600,7 @@ fn fix1_l1_pressed_again_an_open_play_only_comes_to_the_front() {
     let again = theater::play(&w.st, &a).unwrap();
     assert!(again.already, "{again:?}");
     assert_eq!(theater_requests(&w, "/plans").len(), 1, "nothing asked");
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "the play ended");
 }
 
 /// Review of 941c87ef, level 1: when the reading stops being a basis — the
@@ -2714,28 +2615,24 @@ fn fix1_l1_a_reading_stops_being_a_basis() {
     let db = w.st.db().unwrap();
     let v = site_item(lock_of("charge", Some(1)), Value::Null);
     // never read: no read id, then a read id never issued
-    *w.site.items.lock().unwrap() = vec![v.clone()];
     let mut item = anime_core::member::theater::parse_item(&v).unwrap();
     let e = theater::play(&w.st, &press_as_page(&w.st, &item, false)).unwrap_err();
     assert_eq!(theater_error_of(&e), Some(TheaterError::BadRequest), "no read id");
     nothing_asked_kept_or_started(&w, "no read id");
     item.read_id = 999;
-    let e = theater::play(&w.st, &press_as_page(&w.st, &item, false)).unwrap_err();
-    assert_eq!(theater_error_of(&e), Some(TheaterError::PlanChanged));
+    refused_as_changed(&w, &item, "never read");
     nothing_asked_kept_or_started(&w, "never read");
     // the identity changed (logged out and in again): the reading of the generation before is none
     let item = read_item(&w, v.clone());
     change(&w, Change::Logout);
     member_cmds::login(&w.st, &db, DEV, TOKEN, "x").unwrap();
-    let e = theater::play(&w.st, &press_as_page(&w.st, &item, false)).unwrap_err();
-    assert_eq!(theater_error_of(&e), Some(TheaterError::PlanChanged));
+    refused_as_changed(&w, &item, "another generation");
     nothing_asked_kept_or_started(&w, "another generation");
     // expired
     w.st.theater.set_reading_life(Duration::from_millis(50));
     let item = read_item(&w, v.clone());
     std::thread::sleep(Duration::from_millis(120));
-    let e = theater::play(&w.st, &press_as_page(&w.st, &item, false)).unwrap_err();
-    assert_eq!(theater_error_of(&e), Some(TheaterError::PlanChanged));
+    refused_as_changed(&w, &item, "expired");
     nothing_asked_kept_or_started(&w, "expired");
     w.st.theater.set_reading_life(Duration::from_secs(3600));
     // the site answers planChanged, then confirmRequired: the same press again sends nothing until it is read again
@@ -2753,8 +2650,7 @@ fn fix1_l1_a_reading_stops_being_a_basis() {
     // read again: it plays
     let item = read_item(&w, v);
     theater::play(&w.st, &press_as_page(&w.st, &item, false)).unwrap();
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "the play ended");
 }
 
 /// Review of 941c87ef, level 2 #1: an ack needs its own whole holding —
@@ -2805,12 +2701,10 @@ fn fix1_l2_an_ack_needs_a_whole_holding_of_its_own() {
     // no ack needed (registered, or settled with no number): it plays with its holding
     for (what, holding) in [("registered, number 1", holding_of("h-1", T1, Some(1))), ("settled, no number", holding_of("h-1", T1, None))] {
         let mut a = args(&w.st, false);
-        a.ack = None;
         a.holding = Some(holding);
         play_shown(&w.st, &a).unwrap_or_else(|e| panic!("{what}: {e:#}"));
         assert_eq!(ack_sent(theater_requests(&w, "/plans").last().unwrap()), None, "{what}");
-        assert!(media_cmds::player_stop_of(&w.st));
-        wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+        stop_and_wait(&w.st, "the play ended");
     }
     assert_eq!(db.setting(&junk).unwrap(), None, "cleaned by the press that went on");
 }
@@ -2870,8 +2764,7 @@ fn refused_as_changed(w: &World, item: &anime_core::member::theater::Item, what:
 
 fn plays_then_stops(w: &World, item: &anime_core::member::theater::Item, what: &str) {
     theater::play(&w.st, &press_as_page(&w.st, item, true)).unwrap_or_else(|e| panic!("{what}: {e:#}"));
-    assert!(media_cmds::player_stop_of(&w.st));
-    wait("the play ended", 10.0, || w.st.plays.all().is_empty());
+    stop_and_wait(&w.st, "the play ended");
 }
 
 /// Review of 9ef1222d, level 1: two reads of one item answer copies whose
@@ -2916,6 +2809,7 @@ fn fix2_l1_each_press_is_its_own_reads_and_only_the_newest_goes_on() {
 /// Starts a read of [`ITEM`] (by `item`, or `lookup`) whose answer is taken
 /// now and held until the barrier's second wait: an earlier read answered late.
 fn held_read(w: &World, by_lookup: bool) -> (Arc<Barrier>, std::thread::JoinHandle<Result<anime_core::member::theater::Item, String>>) {
+    *w.site.items.lock().unwrap() = vec![old_site("settled")];
     let b = Arc::new(Barrier::new(2));
     *w.site.read_hold.lock().unwrap() = Some(b.clone());
     let st = w.st.clone();
@@ -2946,7 +2840,6 @@ fn fix2_l1_an_earlier_read_answered_late_is_never_the_basis() {
     let db = w.st.db().unwrap();
     for by_lookup in [false, true] {
         // the earlier read says settled; the newer says charge with no number (blocked); the earlier's answer comes last
-        *w.site.items.lock().unwrap() = vec![old_site("settled")];
         let (b, t) = held_read(&w, by_lookup);
         let newer = read_item(&w, old_site("charge"));
         assert!(newer.blocked);
@@ -2959,7 +2852,6 @@ fn fix2_l1_an_earlier_read_answered_late_is_never_the_basis() {
         nothing_asked_kept_or_started(&w, "late answer");
     }
     // around a 409: an earlier read held, a newer read pressed and answered planChanged, then the earlier's answer
-    *w.site.items.lock().unwrap() = vec![old_site("settled")];
     let (b, t) = held_read(&w, false);
     let newer = read_item(&w, old_site("settled"));
     w.site.plans_next.lock().unwrap().push(json_response(409, json!({"error": "planChanged"})));
@@ -2975,7 +2867,6 @@ fn fix2_l1_an_earlier_read_answered_late_is_never_the_basis() {
     let after = read_item(&w, old_site("settled"));
     plays_then_stops(&w, &after, "read after the 409");
     // the generation before: its read answered after the new identity's own read
-    *w.site.items.lock().unwrap() = vec![old_site("settled")];
     let (b, t) = held_read(&w, false);
     change(&w, Change::Logout);
     member_cmds::login(&w.st, &db, DEV, TOKEN, "x").unwrap();
@@ -3037,7 +2928,6 @@ fn fix2_order_what_was_trimmed_away_lets_no_earlier_read_back() {
     let other = "33333333333333333333333333333333";
     *w.site.series.lock().unwrap() = vec![series_of(other, 0x3000_0000, 2)];
     // the newer read pushed out by the cap
-    *w.site.items.lock().unwrap() = vec![old_site("settled")];
     let (b, t) = held_read(&w, false);
     let newer = read_item(&w, old_site("charge"));
     assert!(newer.blocked);
@@ -3047,7 +2937,6 @@ fn fix2_order_what_was_trimmed_away_lets_no_earlier_read_back() {
     refused_as_changed(&w, &late, "the newer read went by the cap");
     nothing_asked_kept_or_started(&w, "the newer read went by the cap");
     // the floor of a 409 pushed out by the cap
-    *w.site.items.lock().unwrap() = vec![old_site("settled")];
     let (b, t) = held_read(&w, false);
     let pressed = read_item(&w, old_site("settled"));
     w.site.plans_next.lock().unwrap().push(json_response(409, json!({"error": "planChanged"})));
@@ -3059,7 +2948,6 @@ fn fix2_order_what_was_trimmed_away_lets_no_earlier_read_back() {
     assert_eq!(theater_requests(&w, "/plans").len(), 1, "nothing more sent");
     // the newer read gone by its life
     w.st.theater.set_reading_life(Duration::from_millis(300));
-    *w.site.items.lock().unwrap() = vec![old_site("settled")];
     let (b, t) = held_read(&w, false);
     let newer = read_item(&w, old_site("charge"));
     assert!(newer.blocked);
@@ -3085,7 +2973,6 @@ fn fix2_order_a_read_out_during_a_409_or_an_identity_change_is_no_basis() {
     let db = w.st.db().unwrap();
     // read B; read C sent (held); B pressed, answered 409; C's answer comes
     let b_item = read_item(&w, old_site("settled"));
-    *w.site.items.lock().unwrap() = vec![old_site("settled")];
     let (b, t) = held_read(&w, false);
     w.site.plans_next.lock().unwrap().push(json_response(409, json!({"error": "planChanged"})));
     refused_as_changed(&w, &b_item, "answered planChanged");
@@ -3098,7 +2985,6 @@ fn fix2_order_a_read_out_during_a_409_or_an_identity_change_is_no_basis() {
     let after = read_item(&w, old_site("settled"));
     plays_then_stops(&w, &after, "read after the 409");
     // a read of the identity before, answered after the change and before any read of the new one
-    *w.site.items.lock().unwrap() = vec![old_site("settled")];
     let (b, t) = held_read(&w, false);
     change(&w, Change::Logout);
     member_cmds::login(&w.st, &db, DEV, TOKEN, "x").unwrap();
@@ -3137,7 +3023,6 @@ fn fix2_l1_two_differing_copies_of_an_item_in_one_answer_play_neither() {
     nothing_asked_kept_or_started(&w, "two copies");
     // read again with one copy: it plays
     let mut one = series_of(sid, 0x4000_0000, 1);
-    one["seasons"][0]["episodes"][0]["lock"] = lock_of("settled", None);
     one["seasons"][0]["episodes"][0]["id"] = json!(ITEM);
     *w.site.series.lock().unwrap() = vec![one];
     let anime_core::member::theater::Detail::Series { seasons, .. } = theater::item_of(&w.st, gen, sid).unwrap() else { panic!("a series") };

@@ -34,6 +34,48 @@ fn bundle_is_agpl_nsis() {
     assert_eq!(c["bundle"]["targets"], serde_json::json!(["nsis"]));
 }
 
+fn lf(src: &str) -> String {
+    src.replace("\r\n", "\n")
+}
+
+fn function_body<'a>(src: &'a str, name: &str) -> &'a str {
+    let (_, body) = src.split_once(&format!("pub fn {name}(")).unwrap_or_else(|| panic!("missing function {name}"));
+    body.split("\n}\n").next().unwrap()
+}
+
+// Media commands can delegate the guard to the function exercised by the app tests.
+fn body<'a>(src: &'a str, name: &str) -> &'a str {
+    let body = function_body(src, name);
+    if body.contains(&format!("{name}_of(")) {
+        function_body(src, &format!("{name}_of"))
+    } else {
+        body
+    }
+}
+
+enum Guard {
+    Direct,
+    FollowDelegates,
+    ReadOnly,
+}
+
+fn check_commands(src: &str, read_only: &[&str], guard: Guard) -> usize {
+    let src = lf(src);
+    let mut seen = 0;
+    for part in src.split("#[tauri::command").skip(1) {
+        let name = part.split("pub fn ").nth(1).and_then(|r| r.split('(').next()).unwrap().trim();
+        let command = if matches!(guard, Guard::FollowDelegates) { body(&src, name) } else { part.split("\n}\n").next().unwrap() };
+        if read_only.contains(&name) {
+            assert!(!command.contains("idle!("), "{name} is listed as read-only");
+        } else {
+            assert!(!matches!(guard, Guard::ReadOnly), "{name} is not listed as read-only");
+            assert!(command.contains("idle!("), "{name} changes something but does not refuse while sending");
+        }
+        seen += 1;
+    }
+    seen
+}
+
 /// Owner decision 2026-11-27: while a write session runs, every command that
 /// changes something is refused. Source scan: each Tauri command either only
 /// reads (or is the session's own abort), or starts with `idle!`.
@@ -60,18 +102,7 @@ fn every_changing_command_is_refused_while_sending() {
         "trakt_login_cancel",
         "trakt_login_reopen",
     ];
-    let src = include_str!("commands.rs");
-    let mut seen = 0;
-    for part in src.split("#[tauri::command").skip(1) {
-        let name = part.split("pub fn ").nth(1).and_then(|r| r.split('(').next()).unwrap().trim();
-        let body = part.split("\n}\n").next().unwrap();
-        seen += 1;
-        if READ_ONLY.contains(&name) {
-            assert!(!body.contains("idle!("), "{name} is listed as read-only");
-        } else {
-            assert!(body.contains("idle!("), "{name} changes something but does not refuse while sending");
-        }
-    }
+    let seen = check_commands(include_str!("commands.rs"), READ_ONLY, Guard::Direct);
     assert!(seen >= 40, "found {seen} commands");
     // phase 2A commands (media_cmds.rs), same rule
     const MEDIA_READ_ONLY: &[&str] = &[
@@ -90,43 +121,11 @@ fn every_changing_command_is_refused_while_sending() {
         "player_fullscreen",
         "player_stop",
     ];
-    let src = include_str!("media_cmds.rs");
-    let mut seen = 0;
-    for part in src.split("#[tauri::command").skip(1) {
-        let name = part.split("pub fn ").nth(1).and_then(|r| r.split('(').next()).unwrap().trim();
-        let body = part.split("\n}\n").next().unwrap();
-        // review 3 M5: a command that only hands over to its `<name>_of` (which tests call) is checked there
-        let body = if body.contains(&format!("{name}_of(")) {
-            src.split(&format!("pub fn {name}_of(")).nth(1).unwrap_or_else(|| panic!("{name}_of")).split("\n}\n").next().unwrap()
-        } else {
-            body
-        };
-        seen += 1;
-        if MEDIA_READ_ONLY.contains(&name) {
-            assert!(!body.contains("idle!("), "{name} is listed as read-only");
-        } else {
-            assert!(body.contains("idle!("), "{name} changes something but does not refuse while sending");
-        }
-    }
+    let seen = check_commands(include_str!("media_cmds.rs"), MEDIA_READ_ONLY, Guard::FollowDelegates);
     assert!(seen >= 18, "found {seen} media commands");
     // phase 3b (stats_cmds.rs): the 統計 page only reads; the refresh writes the (unguarded) cache table
     const STATS_READ_ONLY: &[&str] = &["stats_dashboard", "stats_refresh", "stats_open_moviehub"];
-    let src = include_str!("stats_cmds.rs");
-    let mut seen = 0;
-    for part in src.split("#[tauri::command").skip(1) {
-        let name = part.split("pub fn ").nth(1).and_then(|r| r.split('(').next()).unwrap().trim();
-        let body = part
-            .split(
-                "
-}
-",
-            )
-            .next()
-            .unwrap();
-        seen += 1;
-        assert!(STATS_READ_ONLY.contains(&name), "{name} is not listed as read-only");
-        assert!(!body.contains("idle!("), "{name} is listed as read-only");
-    }
+    let seen = check_commands(include_str!("stats_cmds.rs"), STATS_READ_ONLY, Guard::ReadOnly);
     assert_eq!(seen, 3, "found {seen} stats commands");
 }
 
@@ -137,18 +136,7 @@ fn every_changing_command_is_refused_while_sending() {
 /// the danmaku loader takes it before it writes a file or touches the player.
 #[test]
 fn every_media_side_effect_holds_the_admission() {
-    let lf = |s: &str| s.replace("\r\n", "\n");
     let (media, commands) = (lf(include_str!("media_cmds.rs")), lf(include_str!("commands.rs")));
-    let one = |src: &str, cmd: &str| src.split(&format!("pub fn {cmd}(")).nth(1).unwrap_or_else(|| panic!("{cmd}")).split("\n}\n").next().unwrap().to_string();
-    // review 3 M5: a command that only hands over to its `<cmd>_of` (which tests call) is checked there
-    let body = |src: &str, cmd: &str| {
-        let b = one(src, cmd);
-        if b.contains(&format!("{cmd}_of(")) {
-            one(src, &format!("{cmd}_of"))
-        } else {
-            b
-        }
-    };
     for cmd in ["set_media_flag", "bt_play", "cache_play", "cache_delete", "danmaku_set_offset", "danmaku_set_enabled", "danmaku_pick", "danmaku_recheck"] {
         let b = body(&media, cmd);
         let at = b.find("admit!(db)").unwrap_or_else(|| panic!("{cmd} does not hold the admission"));
@@ -173,7 +161,6 @@ fn every_media_side_effect_holds_the_admission() {
 #[test]
 fn bt_starts_only_through_the_owners_switch() {
     // checked out with either line ending
-    let lf = |s: &str| s.replace("\r\n", "\n");
     let (state, media, commands) = (lf(include_str!("state.rs")), lf(include_str!("media_cmds.rs")), lf(include_str!("commands.rs")));
     let (state, media, commands) = (state.as_str(), media.as_str(), commands.as_str());
     assert_eq!(state.matches("Engine::start(").count(), 1, "one place makes the engine");
@@ -191,7 +178,7 @@ fn bt_starts_only_through_the_owners_switch() {
     // a torrent is added only as a step of a permit
     assert!(media.contains("st.bt.step(&permit, |e| e.add("));
     // H11: a release is bound only after the file for the episode was chosen
-    let release = media.split("pub fn play_release(").nth(1).unwrap().split("\n}\n").next().unwrap();
+    let release = function_body(media, "play_release");
     assert!(release.find("pick_file(").unwrap() < release.find("media::upsert_bt_item(").unwrap());
     // the app's engine: upload capped at 100 KiB/s for the whole session (H03)
     let engine = lf(include_str!("../../crates/bt/src/engine.rs"));

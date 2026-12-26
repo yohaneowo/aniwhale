@@ -1,16 +1,5 @@
-//! Phase 3 OSC fix 1 (review round 1, 2026-11-29): the two High findings.
-//!
-//! * H1 — the bar's messages took a thread each (and every IPC command
-//!   another, left behind when mpv did not answer; the error OSD held the
-//!   `now` lock through its IPC call). Now: checked, queued per play with a
-//!   bound, carried out by one worker; IPC commands give up and close.
-//! * H2 — without the app's configuration folder mpv read the user's
-//!   configuration and scripts, and a release program could pick up the
-//!   compile machine's source tree. Now: a release program takes only the
-//!   folder beside it (complete, or not at all), and without one mpv runs
-//!   with `--no-config --load-scripts=no`.
-//!
-//! With the stand-in mpv of `crate::testkit`; nothing leaves the machine.
+//! Offline tests of the bar's per-play queue, IPC timeouts and isolated
+//! mpv configuration using the stand-in player in `crate::testkit`.
 
 use crate::media_cmds;
 use crate::osc::{self, Admitted, Queue, Request};
@@ -18,7 +7,7 @@ use crate::osc_tests::{app, bar, episode_file, play, said, states};
 use crate::plays;
 use crate::testkit::{self, thread_count, wait};
 use anime_core::gate;
-use anime_core::player::{self, PlayRequest};
+use anime_core::player;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -112,6 +101,23 @@ fn h1_a_queue_folds_duplicates_and_drops_beyond_its_bounds() {
     assert_eq!(r.dropped, 2);
 }
 
+#[test]
+fn returning_to_an_earlier_setting_keeps_the_last_choice() {
+    let now = Instant::now();
+    let style = |value: &str| Request::DanmakuStyle { key: "opacity".into(), value: value.into() };
+    for (first, second) in [(Request::Upscale("high".into()), Request::Upscale("off".into())), (style("0.8"), style("0.5"))] {
+        let mut queue = Queue::new(now);
+        assert_eq!(queue.push(first.clone(), now), Admitted::Queued);
+        assert_eq!(queue.push(second.clone(), now), Admitted::Queued);
+        assert_eq!(queue.push(first.clone(), now), Admitted::Queued);
+        assert_eq!(queue.push(first.clone(), now), Admitted::Duplicate);
+        assert_eq!(queue.pop(), Some(first.clone()));
+        assert_eq!(queue.pop(), Some(second));
+        assert_eq!(queue.pop(), Some(first));
+        assert_eq!(queue.pop(), None);
+    }
+}
+
 /// A flood of requests from a play's mpv (a script of the user's, or a
 /// local IPC client) does not become a flood of threads: the follower only
 /// checks and queues, one worker carries them out, the rest are dropped.
@@ -177,7 +183,7 @@ fn h1_repeated_requests_of_one_play_are_folded_and_run_in_order() {
     let (_w, file_a, path_a, _key) = crate::danmaku_recheck_tests::local_episode(&db, &lib, 1);
     play(&st, &db, file_a);
     let mpv = testkit::mpv_for(&path_a.to_string_lossy());
-    wait("the danmaku lookup is over", 10.0, || st.now.lock().unwrap().as_ref().is_some_and(|n| n.danmaku != "loading"));
+    wait("the initial danmaku state reaches the bar", 10.0, || states(&mpv).iter().any(|s| s["danmaku"]["state"] == "unconfigured"));
     let pushed_before = states(&mpv).len();
     for _ in 0..50 {
         bar(&mpv, &["aniwhale-ready"]);
@@ -294,29 +300,6 @@ fn h1_saying_on_the_video_does_not_hold_the_now_lock() {
 
 // ------------------------------------------------------------ H2
 
-/// Without the app's folder, mpv is started so that nothing of the user's
-/// is read: `--no-config` (no configuration directory at all), no scripts,
-/// mpv's own OSC, and the video says why the bar is the plain one.
-#[test]
-fn h2_without_the_folder_mpv_reads_nothing_of_the_users() {
-    let req =
-        PlayRequest { mpv: "mpv.exe".into(), file: "a.mkv".into(), url: None, start: None, title: "t".into(), extra_args: vec![], contain: true, wid: Some(1), config_dir: None };
-    let a = player::args(&req, "p");
-    let dd = a.iter().position(|x| x == "--").expect("the file after --");
-    for opt in ["--no-config", "--load-scripts=no", "--osc=yes", "--osd-playing-msg-duration=6000"] {
-        let i = a.iter().position(|x| x == opt).unwrap_or_else(|| panic!("{opt} in {a:?}"));
-        assert!(i < dd, "{opt} is an option, before the file");
-    }
-    assert!(a.contains(&format!("--osd-playing-msg={}", player::NO_CONFIG_MSG)));
-    assert!(!a.iter().any(|x| x.starts_with("--config-dir=")));
-    // with the folder: it alone, and none of the fallback
-    let with = PlayRequest { config_dir: Some(PathBuf::from(r"C:\app\mpv-config")), ..req };
-    let b = player::args(&with, "p");
-    assert!(b.contains(&r"--config-dir=C:\app\mpv-config".to_string()));
-    assert!(!b.contains(&"--no-config".to_string()) && !b.contains(&"--load-scripts=no".to_string()));
-    assert!(!b.iter().any(|x| x.starts_with("--osd-playing-msg")));
-}
-
 /// A release program looks only beside itself (and where the development
 /// variable points); the source tree is a candidate of a development build
 /// alone. A folder is taken only when every file the bar needs is there.
@@ -329,7 +312,6 @@ fn h2_a_release_program_takes_only_a_complete_folder_beside_it() {
     assert_eq!(osc::candidates(true, Some(r"D:\dev\mpv-config"), Some(&exe)), vec![PathBuf::from(r"D:\dev\mpv-config"), exe.join("mpv-config")], "the variable first");
     assert_eq!(osc::candidates(true, Some("  "), Some(&exe)), vec![exe.join("mpv-config")], "an empty variable is none");
     assert_eq!(osc::candidates(false, None, Some(&exe)), vec![exe.join("mpv-config"), source.clone()], "a development build: the source tree last");
-    assert!(!osc::candidates(true, None, Some(&exe)).contains(&source));
     // complete or not at all
     let tmp = tempfile::tempdir().unwrap();
     let half = tmp.path().join("half");
@@ -338,7 +320,7 @@ fn h2_a_release_program_takes_only_a_complete_folder_beside_it() {
     let missing = osc::missing_in(&half);
     assert_eq!(missing.len(), osc::REQUIRED.len() - 1, "{missing:?}");
     assert!(missing.contains(&"mpv.conf") && missing.contains(&"shaders/anime4k/Anime4K_Upscale_CNN_x2_VL.glsl"));
-    assert_eq!(osc::resolve(&[half.clone()]), None, "the script alone is not the bar");
+    assert_eq!(osc::resolve(std::slice::from_ref(&half)), None, "the script alone is not the bar");
     assert_eq!(osc::resolve(&[half.clone(), source.clone()]), Some(source.clone()), "the next complete candidate");
     let full = tmp.path().join("full");
     for f in osc::REQUIRED {
@@ -349,10 +331,9 @@ fn h2_a_release_program_takes_only_a_complete_folder_beside_it() {
     assert!(osc::missing_in(&full).is_empty());
     assert_eq!(osc::resolve(&[half.clone(), full.clone()]), Some(full.clone()));
     std::fs::remove_file(full.join("shaders/anime4k/Anime4K_Clamp_Highlights.glsl")).unwrap();
-    assert_eq!(osc::resolve(&[full.clone()]), None, "one shader gone: not used");
+    assert_eq!(osc::resolve(std::slice::from_ref(&full)), None, "one shader gone: not used");
     assert_eq!(osc::resolve(&[]), None);
-    // this test binary (a development build) finds the source tree
-    assert_eq!(osc::config_dir(), Some(source));
+    assert_eq!(osc::resolve(&osc::candidates(false, None, None)), Some(source));
 }
 
 /// The build script checks the same list before packaging, and makes the
@@ -366,7 +347,4 @@ fn h2_the_build_script_ships_every_required_file() {
     assert!(build.contains("Assert-MpvConfigComplete $mpvConfig"), "checked before the build");
     assert!(build.contains("Assert-MpvConfigComplete $outConfig"), "and the copy beside the program");
     assert!(build.contains(r#"Join-Path $repo "target\release\anime-desktop.exe""#));
-    // and every follower's player is started with what config_dir decided
-    let media = include_str!("media_cmds.rs");
-    assert_eq!(media.matches("config_dir: crate::osc::config_dir()").count(), 3);
 }

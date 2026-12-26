@@ -147,15 +147,48 @@ impl Journal {
 
     /// Every play in the journal (unreadable files are left alone).
     pub fn all(&self) -> Vec<Entry> {
-        let Ok(rd) = std::fs::read_dir(&self.dir) else { return vec![] };
-        let mut out: Vec<Entry> = rd
-            .flatten()
-            .filter(|d| d.path().extension().is_some_and(|x| x == "json"))
-            .filter_map(|d| serde_json::from_slice::<Entry>(&std::fs::read(d.path()).ok()?).ok())
-            .filter(|e| valid_token(&e.token))
-            .collect();
+        self.scan(None).unwrap_or_default()
+    }
+
+    /// Recovery also closes sessions without a file, so it needs a complete
+    /// listing. A transient read failure must leave those sessions intact.
+    fn scan(&self, recovering: Option<&Db>) -> Result<Vec<Entry>> {
+        let rd = match std::fs::read_dir(&self.dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(e).with_context(|| format!("讀取播放紀錄目錄 {}", self.dir.display())),
+        };
+        let mut out = vec![];
+        for file in rd {
+            let path = match file {
+                Ok(file) => file.path(),
+                Err(e) if recovering.is_some() => return Err(e.into()),
+                Err(_) => continue,
+            };
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let Some(token) = path.file_stem().and_then(|s| s.to_str()).filter(|s| valid_token(s)) else { continue };
+            let bytes = std::fs::read(&path);
+            if let Some(entry) = bytes.as_ref().ok().and_then(|b| serde_json::from_slice::<Entry>(b).ok()).filter(|e| e.token == token) {
+                out.push(entry);
+                continue;
+            }
+            let Some(db) = recovering else { continue };
+            let active: bool =
+                db.conn.query_row("SELECT EXISTS(SELECT 1 FROM play_sessions WHERE token=?1 UNION ALL SELECT 1 FROM bt_plays WHERE token=?1)", [token], |r| r.get(0))?;
+            if active {
+                // An I/O failure can be retried. Isolate malformed bytes instead of
+                // blocking every startup or applying progress to a different play.
+                bytes.with_context(|| format!("讀取播放紀錄 {}", path.display()))?;
+                let bad = path.with_extension("json.bad");
+                if !bad.try_exists()? {
+                    std::fs::rename(&path, &bad).with_context(|| format!("隔離損壞的播放紀錄 {}", path.display()))?;
+                }
+            }
+        }
         out.sort_by(|a, b| a.token.cmp(&b.token));
-        out
+        Ok(out)
     }
 
     pub fn remove(&self, token: &str) {
@@ -302,6 +335,12 @@ impl Writer {
         self.shared.lock().plays.values().all(|s| s.next.is_none() && !s.writing)
     }
 
+    /// Wait for outstanding writes while media admission prevents new
+    /// plays. Keep the writer usable if the installer cannot start.
+    pub fn drain(&self, wait: Duration) {
+        drop(self.shared.cv.wait_timeout_while(self.shared.lock(), wait, |g| g.plays.values().any(|s| s.next.is_some() || s.writing)).unwrap_or_else(|p| p.into_inner()));
+    }
+
     /// The app closes: every play's writer writes what waits for it, then
     /// stops (all of them at most `wait`; one stuck on its file holds back
     /// no other).
@@ -438,10 +477,10 @@ pub fn recover(db: &Db, journal: &Journal) -> Result<Vec<Applied>> {
     let mut out = vec![];
     {
         let _one = journal.apply_lock.lock().unwrap_or_else(|p| p.into_inner());
-        for e in journal.all() {
+        for e in journal.scan(Some(db))? {
             match apply_unlocked(db, journal, &e)? {
                 Some(a) => out.push(a),
-                None => break,
+                None => anyhow::bail!(crate::db::BUSY),
             }
         }
     }
@@ -474,6 +513,38 @@ mod tests {
             item: None,
             until_restart: false,
         }
+    }
+
+    #[test]
+    fn unreadable_journal_preserves_the_session_for_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let j = Journal::new(tmp.path());
+        db.conn.execute("INSERT INTO bt_plays(token,item_id,source,started_at) VALUES ('tok',1,'cache','now')", []).unwrap();
+        // A directory at the entry path reliably fails read() on Windows and Unix.
+        std::fs::create_dir(j.path("tok")).unwrap();
+        assert!(recover(&db, &j).is_err());
+        assert_eq!(db.conn.query_row("SELECT count(*) FROM bt_plays WHERE token='tok'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        std::fs::remove_dir(j.path("tok")).unwrap();
+        j.write(&entry("tok", 42.0)).unwrap();
+        let recovered = recover(&db, &j).unwrap();
+        assert_eq!(recovered[0].percent, Some(42.0));
+        assert!(recover(&db, &j).unwrap().is_empty());
+    }
+
+    #[test]
+    fn mismatched_journal_token_cannot_transfer_progress() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let j = Journal::new(tmp.path());
+        db.conn.execute("INSERT INTO bt_plays(token,item_id,source,started_at) VALUES ('tok',1,'cache','now')", []).unwrap();
+        let bad = serde_json::to_vec(&entry("another", 96.0)).unwrap();
+        std::fs::write(j.path("tok"), &bad).unwrap();
+        let recovered = recover(&db, &j).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].token, "tok");
+        assert_eq!(recovered[0].percent, None);
+        assert_eq!(std::fs::read(tmp.path().join("tok.json.bad")).unwrap(), bad);
     }
 
     #[test]

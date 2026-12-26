@@ -1,21 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { shownFor, theaterLoader, type Shown } from "@/lib/theater-loader";
-
-/** A request whose answer the test hands over when it wants. */
-function deferred() {
-  const pending: { workId: number; ep: number; resolve: (v: string) => void; reject: (e: unknown) => void }[] = [];
-  const fetch = (workId: number, ep: number) =>
-    new Promise<string>((resolve, reject) => {
-      pending.push({ workId, ep, resolve, reject });
-    });
-  return { fetch, pending };
-}
-
-const flush = () => new Promise((r) => setTimeout(r, 0));
+import { deferred, flush } from "@/test/deferred";
 
 describe("theaterLoader (§7.2, 3c-M8)", () => {
   it("the last request of an episode wins; a late answer is dropped", async () => {
-    const { fetch, pending } = deferred();
+    const { fetch, pending } = deferred<string>();
     let shown: Shown<string> | null = null;
     const l = theaterLoader(fetch, (s) => (shown = s), () => undefined);
     l.setIdentity("site|admin|set-A");
@@ -31,7 +20,7 @@ describe("theaterLoader (§7.2, 3c-M8)", () => {
   });
 
   it("another identity clears what is shown and drops what is on the way, errors too", async () => {
-    const { fetch, pending } = deferred();
+    const { fetch, pending } = deferred<string>();
     let shown: Shown<string> | null = null;
     let error: unknown = null;
     const l = theaterLoader(fetch, (s) => (shown = s), (e) => (error = e));
@@ -61,7 +50,7 @@ describe("theaterLoader (§7.2, 3c-M8)", () => {
   });
 
   it("not a member: nothing is asked", async () => {
-    const { fetch, pending } = deferred();
+    const { fetch, pending } = deferred<string>();
     let shown: Shown<string> | null = null;
     const l = theaterLoader(fetch, (s) => (shown = s), () => undefined);
     l.setIdentity(null);
@@ -73,7 +62,7 @@ describe("theaterLoader (§7.2, 3c-M8)", () => {
   });
 
   it("closing the panel drops what is on the way", async () => {
-    const { fetch, pending } = deferred();
+    const { fetch, pending } = deferred<string>();
     let shown: Shown<string> | null = null;
     const l = theaterLoader(fetch, (s) => (shown = s), () => undefined);
     l.setIdentity("A");

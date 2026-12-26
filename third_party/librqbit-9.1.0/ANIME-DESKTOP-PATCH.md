@@ -58,3 +58,22 @@ when TCP lets them. Measured on Windows loopback (2026-11-28): with the peer not
 socket takes 64–190 KB before it blocks, even with `SO_SNDBUF` = 4 KB. So after a peer stops
 reading and resumes, it can receive up to that much at once; those bytes were handed to the
 network earlier, inside the cap.
+
+## Live streaming and piece verification
+
+- `src/piece_tracker.rs` and `src/chunk_tracker.rs` keep a completed piece reserved
+  while its checksum is checked. Stream priorities cannot reserve it again, and
+  changing file selection preserves chunks owned by peers or the verifier. Pausing
+  requeues unfinished verification so a resumed torrent can retry.
+- `src/torrent_state/live/mod.rs` clears the failed piece and wakes requesters on
+  a checksum read error as well as on a mismatch.
+- `src/torrent_state/streaming.rs` registers streams before reconnecting peers.
+  Readers acquire a blocking permit only once the piece is available, leaving
+  capacity for writers. `src/torrent_state/mod.rs` wakes waiting readers after
+  publishing a fatal error.
+
+Regression tests are in `src/piece_tracker.rs` and `src/torrent_state/streaming.rs`.
+The public streaming API and session upload limits are unchanged.
+
+The upload queue uses bounded atomic increments. Rejected requests never
+publish a count above either limit to concurrent observers.

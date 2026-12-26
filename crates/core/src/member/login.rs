@@ -151,7 +151,7 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::collections::HashMap;
     use std::io::Read;
-    use std::sync::{mpsc, Arc, Mutex};
+    use std::sync::{mpsc, Arc};
 
     const SITE: &str = "https://site.example";
     const TOKEN: &str = "ydt_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
@@ -180,10 +180,9 @@ mod tests {
         let ctl = LoginControl::default();
         let attempt = ctl.begin().unwrap();
         let (tx, rx) = mpsc::channel();
-        let opened = Arc::new(Mutex::new(String::new()));
-        let seen = opened.clone();
-        let open = move |url: &str| {
-            *seen.lock().unwrap() = url.to_string();
+        let mut page = String::new();
+        let open = |url: &str| {
+            page = url.to_string();
             let q = query(url);
             std::thread::spawn(move || tx.send(visit(q)).unwrap());
             Ok(())
@@ -193,7 +192,6 @@ mod tests {
             assert!(ctl.begin().is_err() && ctl.pending(), "and no other login takes its place");
             keep(t)
         });
-        let page = opened.lock().unwrap().clone();
         (got, http.requests(), rx.recv_timeout(Duration::from_secs(10)).unwrap(), page)
     }
 
@@ -305,8 +303,8 @@ mod tests {
     fn cancelling_ends_the_wait_and_closes_the_port() {
         let ctl = Arc::new(LoginControl::default());
         let http = Recorder::new(|_| panic!("nothing is sent"));
-        let port = Arc::new(Mutex::new(String::new()));
-        let (c, p) = (ctl.clone(), port.clone());
+        let mut port = String::new();
+        let c = ctl.clone();
         let attempt = ctl.begin().unwrap();
         let e = sign_in_within(
             &http,
@@ -314,8 +312,8 @@ mod tests {
             "PC",
             &attempt,
             Duration::from_secs(10),
-            move |url| {
-                *p.lock().unwrap() = query(url)["port"].clone();
+            |url| {
+                port = query(url)["port"].clone();
                 assert_eq!(c.authorize_url().as_deref(), Some(url), "it can be opened again");
                 std::thread::spawn(move || c.cancel());
                 Ok(())
@@ -324,7 +322,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(format!("{e:#}"), CANCELLED);
-        assert!(TcpStream::connect(format!("127.0.0.1:{}", port.lock().unwrap())).is_err());
+        assert!(TcpStream::connect(format!("127.0.0.1:{port}")).is_err());
     }
 
     #[test]

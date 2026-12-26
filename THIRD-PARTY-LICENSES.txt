@@ -188,7 +188,7 @@ keyring 3.6.3 (crates.io): MIT OR Apache-2.0
 lazy_static 1.5.1 (crates.io): MIT OR Apache-2.0
 leaky-bucket 1.1.3 (crates.io): MIT OR Apache-2.0
 libc 0.2.191 (crates.io): MIT OR Apache-2.0
-librqbit 9.1.0 (crates.io): Apache-2.0
+librqbit 9.1.0 (crates.io, modified locally in third_party/librqbit-9.1.0): Apache-2.0
 librqbit-bencode 9.1.0 (crates.io): Apache-2.0
 librqbit-buffers 9.1.0 (crates.io): Apache-2.0
 librqbit-clone-to-owned 9.1.0 (crates.io): Apache-2.0
@@ -3771,7 +3771,7 @@ at your option. All files in the project carrying such
 notice may not be copied, modified, or distributed except
 according to those terms.
 ==============================================================================
-Used by: chardetng 1.0.0 (crates.io), encoding_rs 0.8.44 (crates.io), librqbit 9.1.0 (crates.io), librqbit-bencode 9.1.0 (crates.io), librqbit-buffers 9.1.0 (crates.io), librqbit-clone-to-owned 9.1.0 (crates.io), librqbit-core 9.1.0 (crates.io), librqbit-dht 9.1.0 (crates.io), librqbit-lsd 9.1.0 (crates.io), librqbit-peer-protocol 9.1.0 (crates.io), librqbit-sha1-wrapper 9.1.0 (crates.io), librqbit-tracker-comms 9.1.0 (crates.io), librqbit-upnp 9.1.0 (crates.io), lru-slab 0.1.3 (crates.io), multiversion_no_op 1.0.0 (crates.io), quinn 0.11.12 (crates.io), quinn-proto 0.11.19 (crates.io), quinn-udp 0.5.16 (crates.io), rustls-platform-verifier 0.7.1 (crates.io), serialize-to-javascript 0.1.2 (crates.io), serialize-to-javascript-impl 0.1.2 (crates.io), siphasher 1.0.4 (crates.io), spinning_top 0.3.1 (crates.io), tinyvec 1.13.3 (crates.io), ureq 2.12.1 (crates.io), utf8_iter 1.1.0 (crates.io), utf_types 1.0.0 (crates.io), zeroize 1.9.2 (crates.io), zeroize_derive 1.5.0 (crates.io)
+Used by: chardetng 1.0.0 (crates.io), encoding_rs 0.8.44 (crates.io), librqbit 9.1.0 (crates.io, modified locally in third_party/librqbit-9.1.0), librqbit-bencode 9.1.0 (crates.io), librqbit-buffers 9.1.0 (crates.io), librqbit-clone-to-owned 9.1.0 (crates.io), librqbit-core 9.1.0 (crates.io), librqbit-dht 9.1.0 (crates.io), librqbit-lsd 9.1.0 (crates.io), librqbit-peer-protocol 9.1.0 (crates.io), librqbit-sha1-wrapper 9.1.0 (crates.io), librqbit-tracker-comms 9.1.0 (crates.io), librqbit-upnp 9.1.0 (crates.io), lru-slab 0.1.3 (crates.io), multiversion_no_op 1.0.0 (crates.io), quinn 0.11.12 (crates.io), quinn-proto 0.11.19 (crates.io), quinn-udp 0.5.16 (crates.io), rustls-platform-verifier 0.7.1 (crates.io), serialize-to-javascript 0.1.2 (crates.io), serialize-to-javascript-impl 0.1.2 (crates.io), siphasher 1.0.4 (crates.io), spinning_top 0.3.1 (crates.io), tinyvec 1.13.3 (crates.io), ureq 2.12.1 (crates.io), utf8_iter 1.1.0 (crates.io), utf_types 1.0.0 (crates.io), zeroize 1.9.2 (crates.io), zeroize_derive 1.5.0 (crates.io)
 
 Apache License
                            Version 2.0, January 2004

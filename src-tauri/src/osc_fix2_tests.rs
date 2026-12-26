@@ -1,23 +1,8 @@
-//! Phase 3 OSC fix 2 (review round 2, 2026-11-29): the two High findings.
-//!
-//! * H1 — a play's end could fall between the bar worker's check of the
-//!   closed flag and its wait: the one wake-up was lost and the worker (with
-//!   its `AppState`) stayed for good, one per play that ended so. Now the
-//!   closed flag lives under the queue's own mutex, the worker checks and
-//!   waits in one step, the follower closes the bar before the play's end
-//!   and waits for the worker to be gone after it; every app counts its
-//!   live workers.
-//! * H2 — `tools/build.ps1` removed whatever `mpv-config\` was in `-Out`
-//!   before copying, the source tree's own folder included when `-Out`
-//!   pointed at `src-tauri`. Now an output folder overlapping the source
-//!   tree is refused before anything is built, the copy is prepared in a new
-//!   folder of the run's own, and an `mpv-config\` already in `-Out` is
-//!   replaced only when it is this script's own untouched output.
-//!
-//! With the stand-in mpv of `crate::testkit`; nothing leaves the machine.
+//! Bar worker shutdown and safe packaging of the mpv configuration.
+//! Playback uses the offline stand-in in `crate::testkit`.
 
 use crate::osc::{self, Admitted, Queue, Request};
-use crate::osc_tests::{app, bar, play};
+use crate::osc_tests::{app, play};
 use crate::plays;
 use crate::testkit::{self, wait};
 use anime_core::gate;
@@ -158,8 +143,9 @@ fn h1_the_end_of_a_bar_confirms_its_worker_is_gone() {
     let hold = gate::admit_media(&db, Duration::from_secs(5)).unwrap();
     let b = osc::Bar::new(&st, id);
     wait("both workers run", 5.0, || st.bar_workers.live() == 2);
+    let rx = st.bar_workers.next_episode_admission();
     assert_eq!(b.on_message(&["aniwhale-play-episode".to_string(), "9".to_string()]), Admitted::Queued);
-    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), id);
     let t = Instant::now();
     assert!(!b.end(Duration::from_millis(500)), "the request in hand waits for the admission: not gone yet");
     assert!(t.elapsed() >= Duration::from_millis(450) && t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
@@ -172,7 +158,6 @@ fn h1_the_end_of_a_bar_confirms_its_worker_is_gone() {
     mpv.say(r#"{"event":"end-file","reason":"quit","playlist_entry_id":1}"#);
     wait("the play ends", 20.0, || st.plays.all().is_empty());
     wait("no worker left", 5.0, || st.bar_workers.live() == 0);
-    bar(&mpv, &["aniwhale-ready"]);
     plays::end_all_at_exit(&st);
 }
 
@@ -181,7 +166,6 @@ fn h1_the_end_of_a_bar_confirms_its_worker_is_gone() {
 #[test]
 fn h1_the_followers_close_the_bar_first_and_see_the_worker_gone_last() {
     let media = include_str!("media_cmds.rs").replace("\r\n", "\n");
-    assert_eq!(media.matches("let bar = crate::osc::Bar::new(&st, a.id);").count(), 2);
     assert_eq!(media.matches("bar.close();").count(), 2, "both followers close the bar before the play ends");
     assert_eq!(media.matches("bar.end(crate::osc::WORKER_END_WAIT);").count(), 2, "and see the worker gone after");
     assert_eq!(media.matches("drop(bar);").count(), 0);
@@ -346,13 +330,15 @@ fn h2_the_program_copy_is_made_in_a_new_folder_and_never_over_someone_elses() {
     let driver = tmp.path().join("copy.ps1");
     std::fs::write(
         &driver,
-        format!(
-            "param([string] $OutDir, [string] $Exe, [string] $MpvConfig)\n$ErrorActionPreference = \"Stop\"\n. \"{}\"\n$c = Copy-ProgramBeside -OutDir $OutDir -Exe $Exe -MpvConfig $MpvConfig -Verify {{ param($d) if (-not (Test-Path (Join-Path $d \"mpv.conf\"))) {{ throw \"incomplete\" }} }}\nWrite-Output \"copied to $c\"\n",
-            lib.to_string_lossy()
-        ),
+        r#"param([string] $OutDir, [string] $Exe, [string] $MpvConfig, [string] $Library)
+$ErrorActionPreference = "Stop"
+. $Library
+$c = Copy-ProgramBeside -OutDir $OutDir -Exe $Exe -MpvConfig $MpvConfig -Verify { param($d) if (-not (Test-Path (Join-Path $d "mpv.conf"))) { throw "incomplete" } }
+Write-Output "copied to $c"
+"#,
     )
     .unwrap();
-    let run = |out: &Path| powershell(tmp.path(), &driver, &[&out.to_string_lossy(), &exe.to_string_lossy(), &config.to_string_lossy()]);
+    let run = |out: &Path| powershell(tmp.path(), &driver, &[&out.to_string_lossy(), &exe.to_string_lossy(), &config.to_string_lossy(), &lib.to_string_lossy()]);
     let entries = |dir: &Path| -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
         v.sort();

@@ -3,12 +3,17 @@
 //! and a process that keeps running like an open mpv window), and torrents
 //! of made-up data. Nothing leaves the machine.
 
+use crate::media_cmds;
 use crate::state::AppState;
+use anime_core::db::Db;
+use anime_core::gate;
+use anime_core::media::{self, BtState, NewBtItem};
 use anime_core::player::{self, PlayRequest, Player, Session};
-use std::path::Path;
+use anime_core::store::{self, NewWork};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::ServerOptions;
 
@@ -38,6 +43,72 @@ pub fn app_with_http(dir: &Path, http: Arc<dyn anime_core::http::Http>) -> AppSt
     st
 }
 
+pub const HASH_A: &str = "02767050e0be2fd4db9a2ad6c12416ac806ed6ed";
+
+pub fn work(db: &Db) -> i64 {
+    store::upsert_work(db, &NewWork { bgm_id: Some(7), name: "テスト".into(), eps: Some(12), ..Default::default() }).unwrap()
+}
+
+pub fn episode(db: &Db, dir: &Path, ep: u32, fill: u8) -> (i64, i64, PathBuf) {
+    let w = work(db);
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join(format!("[G] テスト - {ep:02} [1080p].mkv"));
+    std::fs::write(&path, vec![fill; 4096]).unwrap();
+    let folder = store::add_folder(db, &dir.to_string_lossy(), Some(w)).unwrap();
+    let file = store::upsert_file(db, folder, &path.to_string_lossy(), 4096, Some(ep), &serde_json::json!({})).unwrap();
+    (w, file, path)
+}
+
+pub fn leases(db: &Db) -> i64 {
+    db.conn.query_row("SELECT COUNT(*) FROM bt_plays", [], |r| r.get(0)).unwrap()
+}
+
+/// A finished episode in the cache (as a play would have left it).
+pub fn cached(st: &AppState, db: &Db, w: i64, ep: u32, hash: &str) -> (i64, PathBuf) {
+    cached_with_data(st, db, w, ep, hash, &[1; 4096])
+}
+
+pub fn cached_with_data(st: &AppState, db: &Db, w: i64, ep: u32, hash: &str, data: &[u8]) -> (i64, PathBuf) {
+    let it = media::upsert_bt_item(
+        db,
+        &st.cache_root,
+        &NewBtItem {
+            work_id: Some(w),
+            episode: Some(ep),
+            site: "feed".into(),
+            title: format!("[G] テスト - {ep:02}"),
+            parsed: serde_json::json!({}),
+            source_url: format!("magnet:?xt=urn:btih:{hash}"),
+            info_hash: Some(hash.into()),
+        },
+    )
+    .unwrap();
+    let dir = PathBuf::from(&it.dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let name = format!("ep{ep:02}.mkv");
+    let size = data.len() as u64;
+    std::fs::write(dir.join(&name), data).unwrap();
+    media::set_bt_file(db, it.id, hash, &dir, 0, &name, size).unwrap();
+    media::set_bt_progress(db, it.id, size, 0).unwrap();
+    media::set_bt_state(db, it.id, BtState::Complete, None).unwrap();
+    (it.id, dir.join(name))
+}
+
+/// Play it from the cache, as the 「播放」 button does: its stand-in mpv and play token.
+pub fn play_cached(st: &AppState, db: &Db, item: i64, file: &Path) -> (FakeMpv, String) {
+    {
+        let _adm = gate::admit_media(db, Duration::from_secs(1)).unwrap();
+        assert_eq!(media_cmds::play_cache_item(st, db, item).unwrap().source(), "cache");
+    }
+    let token = st.plays.all().iter().find(|a| a.item_id == Some(item)).expect("playing").token.clone();
+    (mpv_for(&file.to_string_lossy()), token)
+}
+
+pub fn percent(m: &FakeMpv, p: f64) {
+    m.say(&format!(r#"{{"event":"property-change","name":"percent-pos","data":{p}}}"#));
+    m.say(&format!(r#"{{"event":"property-change","name":"time-pos","data":{}}}"#, p * 14.0));
+}
+
 fn rt() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap())
@@ -45,7 +116,6 @@ fn rt() -> &'static tokio::runtime::Runtime {
 
 /// One stand-in mpv the app started.
 #[derive(Clone)]
-#[allow(dead_code)]
 pub struct FakeMpv {
     pub pipe: String,
     pub file: String,
@@ -77,11 +147,35 @@ impl FakeMpv {
         let _ = self.events.send(line.to_string());
     }
 
+    /// Report 2.5 seconds of viewing across a pause and a seek.
+    pub fn watch_with_pause_and_seek(&self) {
+        let pos = |t: f64| self.say(&format!(r#"{{"event":"property-change","name":"time-pos","data":{t}}}"#));
+        self.say(r#"{"event":"property-change","name":"duration","data":1400.0}"#);
+        pos(100.0);
+        pos(100.5);
+        pos(101.0); // 1.0 watched
+        self.say(r#"{"event":"property-change","name":"pause","data":true}"#);
+        pos(101.0);
+        self.say(r#"{"event":"property-change","name":"pause","data":false}"#);
+        pos(101.5); // 1.5
+                    // A seek as mpv reports it: the target, then where it landed
+        self.say(r#"{"event":"seek"}"#);
+        pos(699.5); // a jump: nothing
+        self.say(r#"{"event":"playback-restart"}"#);
+        pos(700.0); // the landing: nothing
+        pos(700.5); // 2.0
+        pos(701.0); // 2.5
+    }
+
     /// The IPC connection to the app's follower breaks (fix 4, R3-07)
     /// while the player keeps running: nothing more is reported, the pipe
     /// closes, the player's processes go on.
     pub fn hang_up(&self) {
         let _ = self.events.send(HANG_UP.to_string());
+    }
+
+    pub fn unregistered(&self) -> bool {
+        !started().lock().unwrap().iter().any(|m| m.pipe == self.pipe)
     }
 
     /// The commands so far that contain `what`, with when they came.
@@ -190,7 +284,8 @@ pub fn spawn(req: &PlayRequest) -> anyhow::Result<Session> {
     let (name, q) = (pipe.clone(), quits.clone());
     let (ld, cm, vfs) = (loaded.clone(), commands.clone(), vf.clone());
     let (quit_tx, mut quit_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-    rt().spawn(async move {
+    let player = lingering(req.contain);
+    let server = rt().spawn(async move {
         // the app's follower is the client that observes properties; a
         // command (`ipc_command`, one connection each) may connect before it
         // under load — it is answered and the next client is waited for
@@ -226,14 +321,16 @@ pub fn spawn(req: &PlayRequest) -> anyhow::Result<Session> {
         };
         // every later client is one command (ipc_command): answered "success"
         let cmd_name = name.clone();
-        tokio::spawn(async move {
+        let commands = async move {
+            let mut clients = tokio::task::JoinSet::new();
             loop {
                 let Ok(s) = ServerOptions::new().create(&cmd_name) else { return };
                 if s.connect().await.is_err() {
                     return;
                 }
                 let (q, quit_tx, ld, cm, subs, vfs) = (q.clone(), quit_tx.clone(), ld.clone(), cm.clone(), subs.clone(), vfs.clone());
-                tokio::spawn(async move {
+                while clients.try_join_next().is_some() {}
+                clients.spawn(async move {
                     let mut r = BufReader::new(s);
                     let mut line = String::new();
                     if r.read_line(&mut line).await.unwrap_or(0) > 0 {
@@ -247,27 +344,30 @@ pub fn spawn(req: &PlayRequest) -> anyhow::Result<Session> {
                     }
                 });
             }
-        });
-        loop {
-            tokio::select! {
-                l = rx.recv() => match l {
-                    Some(l) if l == HANG_UP => return,
-                    Some(l) => {
-                        if follower.write_all(format!("{l}\n").as_bytes()).await.is_err() {
-                            return;
+        };
+        let events = async move {
+            loop {
+                tokio::select! {
+                    l = rx.recv() => match l {
+                        Some(l) if l == HANG_UP => return,
+                        Some(l) => {
+                            if follower.write_all(format!("{l}\n").as_bytes()).await.is_err() {
+                                return;
+                            }
                         }
+                        None => return,
+                    },
+                    _ = quit_rx.recv() => {
+                        // mpv quits: its last report, then the pipe closes
+                        let _ = follower.write_all(b"{\"event\":\"end-file\",\"reason\":\"quit\",\"playlist_entry_id\":1}\n").await;
+                        return;
                     }
-                    None => return,
-                },
-                _ = quit_rx.recv() => {
-                    // mpv quits: its last report, then the pipe closes
-                    let _ = follower.write_all(b"{\"event\":\"end-file\",\"reason\":\"quit\",\"playlist_entry_id\":1}\n").await;
-                    return;
                 }
             }
-        }
+        };
+        // A broken follower does not stop a live player's command pipe.
+        tokio::join!(commands, events);
     });
-    let player = lingering(req.contain);
     started().lock().unwrap().push(FakeMpv {
         pipe: pipe.clone(),
         file: file.clone(),
@@ -282,6 +382,15 @@ pub fn spawn(req: &PlayRequest) -> anyhow::Result<Session> {
         config_dir: req.config_dir.clone(),
         extra_args: req.extra_args.clone(),
         start: req.start,
+    });
+    let (process, name) = (player.clone(), pipe.clone());
+    rt().spawn(async move {
+        while !process.gone() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        server.abort();
+        let _ = server.await;
+        started().lock().unwrap().retain(|m| m.pipe != name);
     });
     Ok(Session { player, pipe, file })
 }
@@ -322,9 +431,6 @@ pub fn made_up_torrent(dir: &Path, name: &str, files: &[(&str, usize)]) -> Vec<u
 /// it again (`File::create`) blocks inside Windows until the oplock goes,
 /// like a write to a disk that stopped answering (R3-02, R3-06).
 pub struct StuckFile(isize, isize);
-
-// SAFETY: kernel handles, usable from any thread
-unsafe impl Send for StuckFile {}
 
 impl Drop for StuckFile {
     fn drop(&mut self) {
@@ -411,7 +517,7 @@ pub fn children_of(pid: u32) -> Vec<u32> {
 /// How many threads this process has now (phase 3 OSC fix 1: a flood of
 /// bar messages must not become a flood of threads).
 pub fn thread_count() -> usize {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
     let me = std::process::id();
     let mut n = 0;
@@ -419,7 +525,7 @@ pub fn thread_count() -> usize {
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snap == INVALID_HANDLE_VALUE {
-            return 0;
+            panic!("thread snapshot failed: {}", std::io::Error::last_os_error());
         }
         let mut e: THREADENTRY32 = std::mem::zeroed();
         e.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
@@ -430,7 +536,10 @@ pub fn thread_count() -> usize {
             }
             more = Thread32Next(snap, &mut e) != 0;
         }
+        let error = GetLastError();
         CloseHandle(snap);
+        assert_eq!(error, ERROR_NO_MORE_FILES, "thread enumeration failed: {}", std::io::Error::from_raw_os_error(error as i32));
+        assert!(n > 0, "snapshot contains no threads for the current process");
     }
     n
 }

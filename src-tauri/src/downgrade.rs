@@ -1,4 +1,4 @@
-//! Phase 3d part 1 (spec `docs/phase3d-1-spec.md` §7.6): the hidden start
+//! The hidden start
 //! flag `--db-downgrade-to-v2`, the preferred way back from schema version
 //! 3. It runs before the start's upgrade and instead of the app: take the
 //! single-instance lock (refused while the app runs), then

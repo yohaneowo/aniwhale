@@ -103,22 +103,23 @@ impl Range {
     }
 
     /// `[since, until)` in UTC for `now` in the owner's zone; `None` for 全部.
-    pub fn bounds(self, now: DateTime<FixedOffset>) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    pub fn bounds<Tz: TimeZone>(self, now: DateTime<Tz>) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
         let (a, b) = self.days(now.date_naive())?;
-        Some((at_midnight(a, now.offset()), at_midnight(b, now.offset())))
+        let zone = now.timezone();
+        Some((at_midnight(a, &zone)?, at_midnight(b, &zone)?))
     }
 
     /// The period of the same shape right before this one; `None` for 全部.
-    pub fn previous(self, now: DateTime<FixedOffset>) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
-        let (a, b) = self.days(now.date_naive())?;
+    pub fn previous<Tz: TimeZone>(self, now: DateTime<Tz>) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+        let (a, _) = self.days(now.date_naive())?;
         let start = match self {
             Range::Week => a - Duration::days(7),
             Range::Season => add_months(a, -3),
             Range::Year => NaiveDate::from_ymd_opt(a.year() - 1, 1, 1)?,
             Range::All => return None,
         };
-        let _ = b;
-        Some((at_midnight(start, now.offset()), at_midnight(a, now.offset())))
+        let zone = now.timezone();
+        Some((at_midnight(start, &zone)?, at_midnight(a, &zone)?))
     }
 
     /// "上週" / "上季" / "去年" (nothing for 全部).
@@ -143,10 +144,14 @@ fn add_months(d: NaiveDate, n: i32) -> NaiveDate {
 }
 
 /// Midnight of `d` in the owner's zone, as UTC.
-fn at_midnight(d: NaiveDate, off: &FixedOffset) -> DateTime<Utc> {
+fn at_midnight(d: NaiveDate, zone: &impl TimeZone) -> Option<DateTime<Utc>> {
     let local = d.and_hms_opt(0, 0, 0).unwrap();
-    // a fixed offset has no gaps or folds
-    off.from_local_datetime(&local).single().unwrap().to_utc()
+    // A clock change can repeat midnight or skip it entirely. Use the
+    // first occurrence, advancing through a gap (even a skipped date).
+    (0..=24 * 60).find_map(|minute| {
+        let time = local.checked_add_signed(Duration::minutes(minute))?;
+        zone.from_local_datetime(&time).earliest().map(|t| t.to_utc())
+    })
 }
 
 fn within(t: DateTime<Utc>, bounds: Option<(DateTime<Utc>, DateTime<Utc>)>) -> bool {
@@ -335,33 +340,15 @@ pub enum Refresh {
     SessionChanged,
 }
 
-/// Phase 3b fix 1 (H1), made structural in fix 2: one read of the account's
-/// data belongs to one login.
+/// One batch of account reads belongs to one login. Login and logout update
+/// the credentials, account and generation under the database's IMMEDIATE
+/// write lock. [`Session::open`] renews outside that lock, then reads all three
+/// together under it and pins the token on the client for the entire batch,
+/// even if it crosses the renewal threshold.
 ///
-/// A login or logout writes the account id, the login generation
-/// ([`store::login_generation`]) and the credential store *inside one
-/// IMMEDIATE transaction* of the database (`trakt_login`, `trakt_logout`:
-/// `db.immediate(|| { store::set_account(..); keep_token / logout })`), so
-/// the database's write lock is the one lock both sides share:
-/// * the session opens by reading the account id, the generation **and the
-///   token** inside its own IMMEDIATE transaction ([`Session::open`]): no
-///   login can be half written while it looks, so the three always belong
-///   together (before fix 2 the token was read beside, not inside, and a
-///   login whose credential was saved but whose row was not yet committed
-///   handed B's token to A's session);
-/// * the token read there is **pinned** on the client
-///   ([`Trakt::pin_token`]): every GET of the batch sends that one token and
-///   never reads the shared store again (before fix 2 a token crossing its
-///   renewal threshold half-way made the client re-read the store, where
-///   another login's token could be by then);
-/// * every request still checks the session first (a switch mid-batch stops
-///   the read at once), and the two writes — the check time and the
-///   snapshot — each check the session **inside the same IMMEDIATE
-///   transaction** that writes ([`Session::write`]): a login or logout can
-///   only land before the check (and fail it) or after the commit (and find
-///   the snapshot under the account that read it). Before fix 2 the check
-///   and the write were two statements, and a logout committing between them
-///   left a snapshot under an account no longer logged in.
+/// Statistics requests check the session before each request. [`Session::write`]
+/// checks the login and saves the results in the same IMMEDIATE transaction,
+/// so a login change cannot slip between the check and the write.
 pub struct Session {
     pub account: String,
     pub generation: i64,
@@ -415,10 +402,7 @@ impl Session {
         Ok(())
     }
 
-    /// Run `write` in an IMMEDIATE transaction of the database after checking
-    /// the session inside it (3b fix 2, H1): a login or logout, which writes
-    /// in its own IMMEDIATE transaction, either committed before (the check
-    /// fails, nothing is written) or waits until this commits.
+    /// Commit the write only if the login still matches, holding the lock through commit.
     pub fn write<T>(&self, db: &Db, write: impl FnOnce() -> Result<T>) -> Result<T> {
         db.immediate(|| {
             self.check(db)?;
@@ -538,7 +522,7 @@ impl Mapped {
     }
 
     fn bangumi_episode(&self, trakt_number: u32, eps: Option<u32>) -> Option<u32> {
-        let ep = (trakt_number + 1).checked_sub(self.episode_start.max(1))?;
+        let ep = trakt_number.checked_sub(self.episode_start.max(1) - 1)?;
         if ep == 0 || eps.is_some_and(|n| ep > n) {
             return None;
         }
@@ -558,7 +542,17 @@ impl Mapped {
 
     /// H5: whether local Bangumi episode `e` can ever be written to Trakt.
     pub fn can_ever_write(&self, e: u32, eps: Option<u32>) -> bool {
-        self.writable && e >= 1 && eps.is_none_or(|n| e <= n) && self.keep.is_none_or(|k| e <= k)
+        self.writable_number(e, eps).is_some()
+    }
+
+    fn writable_number(&self, e: u32, eps: Option<u32>) -> Option<u32> {
+        if !self.writable || e == 0 || eps.is_some_and(|n| e > n) || self.keep.is_some_and(|k| e > k) {
+            return None;
+        }
+        if self.kind == Kind::Movie {
+            return Some(1);
+        }
+        self.episode_start.max(1).checked_add(e - 1)
     }
 
     /// H5: whether the planner would write Bangumi episode `e` today (the
@@ -566,13 +560,10 @@ impl Mapped {
     /// list was never read and the unit is finished). False for an episode
     /// Trakt has not listed yet: it waits for Trakt, not for 待確認寫入.
     pub fn can_write_now(&self, e: u32, eps: Option<u32>) -> bool {
-        if !self.can_ever_write(e, eps) {
-            return false;
-        }
+        let Some(trakt_number) = self.writable_number(e, eps) else { return false };
         if self.kind == Kind::Movie {
             return true;
         }
-        let trakt_number = self.episode_start.max(1) + e - 1;
         match &self.aired {
             Some(aired) => aired.contains(&trakt_number),
             None => self.finished_air,
@@ -680,6 +671,22 @@ pub struct ResumeRow {
     pub source: ResumeSource,
 }
 
+fn resume_row(r: &rusqlite::Row<'_>, source: impl FnOnce(i64) -> ResumeSource) -> rusqlite::Result<ResumeRow> {
+    let name: Option<String> = r.get(7)?;
+    let name_cn: Option<String> = r.get(8)?;
+    let path: String = r.get(9)?;
+    Ok(ResumeRow {
+        work_id: r.get(6)?,
+        title: title_of(name, name_cn, &path),
+        episode: r.get(5)?,
+        position_sec: r.get(1)?,
+        duration_sec: r.get(2)?,
+        percent: r.get(3)?,
+        updated_at: r.get(4)?,
+        source: source(r.get(0)?),
+    })
+}
+
 /// The plays stopped part-way (between [`RESUME_MIN_PERCENT`] and the
 /// watched threshold), newest first, one per work and episode, at most
 /// `limit`: local files and cached episodes.
@@ -690,42 +697,14 @@ pub fn resume_points(db: &Db, limit: usize) -> Result<Vec<ResumeRow>> {
          FROM playback p JOIN files f ON f.id = p.file_id JOIN folders fo ON fo.id = f.folder_id LEFT JOIN works w ON w.id = fo.work_id
          WHERE p.percent IS NOT NULL AND p.percent >= ?1 AND p.percent < ?2",
     )?;
-    let files = st.query_map(params![RESUME_MIN_PERCENT, WATCHED_THRESHOLD as f64], |r| {
-        let name: Option<String> = r.get(7)?;
-        let name_cn: Option<String> = r.get(8)?;
-        let path: String = r.get(9)?;
-        Ok(ResumeRow {
-            work_id: r.get(6)?,
-            title: title_of(name, name_cn, &path),
-            episode: r.get(5)?,
-            position_sec: r.get(1)?,
-            duration_sec: r.get(2)?,
-            percent: r.get(3)?,
-            updated_at: r.get(4)?,
-            source: ResumeSource::File { file_id: r.get(0)? },
-        })
-    })?;
+    let files = st.query_map(params![RESUME_MIN_PERCENT, WATCHED_THRESHOLD as f64], |r| resume_row(r, |file_id| ResumeSource::File { file_id }))?;
     rows.extend(files.collect::<rusqlite::Result<Vec<_>>>()?);
     let mut st = db.conn.prepare(
         "SELECT i.id, i.position_sec, i.duration_sec, i.percent, i.updated_at, i.episode, i.work_id, w.name, w.name_cn, COALESCE(i.file_name, i.title)
          FROM bt_items i LEFT JOIN works w ON w.id = i.work_id
          WHERE i.percent IS NOT NULL AND i.percent >= ?1 AND i.percent < ?2 AND i.position_sec IS NOT NULL",
     )?;
-    let items = st.query_map(params![RESUME_MIN_PERCENT, WATCHED_THRESHOLD as f64], |r| {
-        let name: Option<String> = r.get(7)?;
-        let name_cn: Option<String> = r.get(8)?;
-        let path: String = r.get(9)?;
-        Ok(ResumeRow {
-            work_id: r.get(6)?,
-            title: title_of(name, name_cn, &path),
-            episode: r.get(5)?,
-            position_sec: r.get(1)?,
-            duration_sec: r.get(2)?,
-            percent: r.get(3)?,
-            updated_at: r.get(4)?,
-            source: ResumeSource::Cache { item_id: r.get(0)? },
-        })
-    })?;
+    let items = st.query_map(params![RESUME_MIN_PERCENT, WATCHED_THRESHOLD as f64], |r| resume_row(r, |item_id| ResumeSource::Cache { item_id }))?;
     rows.extend(items.collect::<rusqlite::Result<Vec<_>>>()?);
     rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     let mut seen = HashSet::new();
@@ -845,11 +824,11 @@ pub struct Dashboard {
 }
 
 /// Everything the dashboard is computed from.
-pub struct Inputs<'a> {
+pub struct Inputs<'a, Tz: TimeZone = FixedOffset> {
     pub snapshot: Option<&'a Snapshot>,
     pub works: &'a [ShelfWork],
     pub resume: Vec<ResumeRow>,
-    pub now: DateTime<FixedOffset>,
+    pub now: DateTime<Tz>,
     pub logged_in: bool,
 }
 
@@ -887,12 +866,11 @@ fn hits(works: &[ShelfWork], index: &HashMap<RatingKey, Vec<usize>>, key: &ItemK
         .collect()
 }
 
-pub fn dashboard(range: Range, scope: Scope, inp: Inputs) -> Dashboard {
+pub fn dashboard<Tz: TimeZone>(range: Range, scope: Scope, inp: Inputs<'_, Tz>) -> Dashboard {
     let now_utc = inp.now.to_utc();
-    let bounds = range.bounds(inp.now);
-    let previous = range.previous(inp.now);
-    let empty = vec![];
-    let history = inp.snapshot.map(|s| s.history.as_slice()).unwrap_or(&empty);
+    let bounds = range.bounds(inp.now.clone());
+    let previous = range.previous(inp.now.clone());
+    let history = inp.snapshot.map(|s| s.history.as_slice()).unwrap_or_default();
     let index = work_index(inp.works);
 
     // the plays in scope, oldest first (ties by id), with the works and episodes a shelf play is of
@@ -1028,7 +1006,7 @@ pub fn dashboard(range: Range, scope: Scope, inp: Inputs) -> Dashboard {
 
     // the ratings in scope and in the range
     let mut counts = [0u32; 10];
-    for r in inp.snapshot.map(|s| s.ratings.as_slice()).unwrap_or(&empty_ratings()) {
+    for r in inp.snapshot.map(|s| s.ratings.as_slice()).unwrap_or_default() {
         let in_scope = match scope {
             Scope::AllTrakt => true,
             Scope::Shelf => index.contains_key(&r.key),
@@ -1072,16 +1050,12 @@ pub fn dashboard(range: Range, scope: Scope, inp: Inputs) -> Dashboard {
     }
 }
 
-fn empty_ratings() -> Vec<RatingItem> {
-    vec![]
-}
-
 /// Bucket boundaries of a range, in the owner's zone: days of the week,
 /// weeks of the season, months of the year, years of everything (from the
 /// first play to now). Every bucket is listed, empty ones too.
-pub fn bars(range: Range, now: DateTime<FixedOffset>, plays: &[(DateTime<Utc>, String)]) -> Vec<Bar> {
+pub fn bars<Tz: TimeZone>(range: Range, now: DateTime<Tz>, plays: &[(DateTime<Utc>, String)]) -> Vec<Bar> {
     let today = now.date_naive();
-    let off = now.offset();
+    let zone = now.timezone();
     let (starts, label): (Vec<NaiveDate>, fn(NaiveDate) -> String) = match range {
         Range::Week => {
             let (a, _) = range.days(today).unwrap();
@@ -1099,7 +1073,7 @@ pub fn bars(range: Range, now: DateTime<FixedOffset>, plays: &[(DateTime<Utc>, S
         }
         Range::Year => ((0..12).map(|m| NaiveDate::from_ymd_opt(today.year(), m + 1, 1).unwrap()).collect(), |d| format!("{} 月", d.month())),
         Range::All => {
-            let first = plays.iter().map(|(t, _)| t.with_timezone(off).year()).min().unwrap_or(today.year());
+            let first = plays.iter().map(|(t, _)| t.with_timezone(&zone).year()).min().unwrap_or(today.year());
             ((first..=today.year()).map(|y| NaiveDate::from_ymd_opt(y, 1, 1).unwrap()).collect(), |d| format!("{}", d.year()))
         }
     };
@@ -1107,7 +1081,7 @@ pub fn bars(range: Range, now: DateTime<FixedOffset>, plays: &[(DateTime<Utc>, S
     let mut sorted: Vec<&(DateTime<Utc>, String)> = plays.iter().collect();
     sorted.sort_by_key(|(t, _)| *t);
     for (t, name) in sorted {
-        let local = t.with_timezone(off).date_naive();
+        let local = t.with_timezone(&zone).date_naive();
         // the last bucket starting on or before the play's day
         let Some(i) = starts.iter().rposition(|s| *s <= local) else { continue };
         out[i].count += 1;
@@ -1130,8 +1104,8 @@ pub fn moviehub_url(site_base: &str) -> String {
 mod tests {
     use super::*;
     use crate::http::{json_response, Method, Recorder};
-    use crate::secrets::{MemoryStore, SecretStore};
     use crate::store::{MappingRow, NewWork};
+    use crate::trakt::logged_in_client;
     use serde_json::json;
     use std::sync::Arc;
 
@@ -1176,6 +1150,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn episode_offsets_are_checked_in_both_directions() {
+        let m = mapped(42, 1, u32::MAX, Some(vec![1, u32::MAX]));
+        assert_eq!(m.bangumi_episode(u32::MAX, None), Some(1));
+        assert_eq!(m.bangumi_episode(1, None), None);
+        assert!(m.can_write_now(1, None));
+        assert!(!m.can_ever_write(3, None));
+        assert!(!m.can_write_now(3, None));
+    }
+
     fn mapped_movie(trakt_id: u64) -> Mapped {
         Mapped { kind: Kind::Movie, trakt_id, season: 1, episode_start: 1, aired: None, keep: None, writable: true, finished_air: true, aired_as_of: None }
     }
@@ -1189,6 +1173,42 @@ mod tests {
     }
 
     // ---- the range
+
+    #[test]
+    fn winter_boundaries_and_plays_use_winter_time_even_in_summer() {
+        use chrono::{LocalResult, NaiveDateTime};
+
+        // A deterministic seasonal offset, independent of the host zone.
+        #[derive(Clone)]
+        struct Seasonal;
+        impl TimeZone for Seasonal {
+            type Offset = FixedOffset;
+            fn from_offset(_: &FixedOffset) -> Self {
+                Self
+            }
+            fn offset_from_local_date(&self, d: &NaiveDate) -> LocalResult<FixedOffset> {
+                LocalResult::Single(self.offset_from_utc_date(d))
+            }
+            fn offset_from_local_datetime(&self, t: &NaiveDateTime) -> LocalResult<FixedOffset> {
+                self.offset_from_local_date(&t.date())
+            }
+            fn offset_from_utc_date(&self, d: &NaiveDate) -> FixedOffset {
+                FixedOffset::west_opt(if (4..=10).contains(&d.month()) { 4 * 3600 } else { 5 * 3600 }).unwrap()
+            }
+            fn offset_from_utc_datetime(&self, t: &NaiveDateTime) -> FixedOffset {
+                self.offset_from_utc_date(&t.date())
+            }
+        }
+        let summer = at("2026-07-15T12:00:00Z").with_timezone(&Seasonal);
+        let boundary = at("2026-01-01T05:00:00Z");
+        assert_eq!(Range::Year.bounds(summer).unwrap().0, boundary);
+        assert_eq!(Range::Year.previous(summer).unwrap().1, boundary);
+        let plays = [(at("2026-01-01T04:30:00Z"), "A".into()), (boundary, "B".into())];
+        let years = bars(Range::All, summer, &plays);
+        assert_eq!(years[0].start, "2025-01-01");
+        assert_eq!(years[0].count, 1);
+        assert_eq!(years[1].count, 1);
+    }
 
     /// 本季 is the anime quarter in the owner's zone: October 1 00:00 Taipei
     /// is 2026-09-30T16:00Z; a play one second before is last season's.
@@ -1234,16 +1254,8 @@ mod tests {
     #[test]
     fn distinct_episodes_with_rewatches_beside_and_movies_apart() {
         let w = work(1, "A", Some(Shelf::Watching), Some(12), Some(mapped(42, 1, 1, None)));
-        let m = ShelfWork {
-            id: 2,
-            title: "M".into(),
-            shelf: Some(Shelf::Watched),
-            eps: Some(1),
-            mapping: Some(mapped_movie(9)),
-            mapping_status: Some(MapStatus::Manual),
-            local_watched: BTreeSet::new(),
-            last_local_at: None,
-        };
+        let mut m = work(2, "M", Some(Shelf::Watched), Some(1), Some(mapped_movie(9)));
+        m.mapping_status = Some(MapStatus::Manual);
         let s = snapshot(
             vec![
                 ep(1, 42, 1, 1, "2026-10-05T12:00:00Z"),
@@ -1526,13 +1538,6 @@ mod tests {
 
     // ---- refresh: cache, throttle, read-only
 
-    fn trakt_with(http: Arc<Recorder>) -> Trakt {
-        let store = Arc::new(MemoryStore::default());
-        let tok = json!({"access_token": "AT", "refresh_token": "RT", "created_at": chrono::Utc::now().timestamp(), "expires_in": 7776000});
-        store.set(crate::trakt::TOKEN_KEY, &tok.to_string()).unwrap();
-        Trakt::new(http, store, "cid", "").unpaced()
-    }
-
     /// A stand-in Trakt: `last_activities` as given, two pages of history,
     /// the ratings lists; counts the requests.
     fn stand_in(acts: Arc<std::sync::Mutex<String>>) -> Arc<Recorder> {
@@ -1569,7 +1574,7 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let acts = Arc::new(std::sync::Mutex::new("a1".to_string()));
         let http = stand_in(acts.clone());
-        let t = trakt_with(http.clone());
+        let t = logged_in_client(http.clone());
         let now = at("2026-11-29T13:00:00Z");
         // not logged in to an account: nothing asked
         assert_eq!(refresh(&db, &t, now, false).unwrap(), Refresh::NotLoggedIn);
@@ -1648,8 +1653,6 @@ mod tests {
         assert_eq!((d.pending_sync, d.progress[0].pending, d.progress[0].unlisted, d.progress[0].aired, d.resume.len()), (1, 1, 1, Some(3), 1));
     }
 
-    /// (3b + 3c) the member test itself moved to member mode: `member_cmds::is_member`
-    /// and `member_tests::merge_3bc_the_stats_pages_member_button_follows_the_confirmed_member`.
     #[test]
     fn moviehub_url_is_the_sites_page() {
         assert_eq!(moviehub_url("https://yohaneowo.com/"), "https://yohaneowo.com/moviehub");

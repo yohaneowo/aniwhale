@@ -1,5 +1,6 @@
 import { renderToString } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { button } from "@/test/button";
 import { TraktCard, usesOwnTraktApp } from "@/components/trakt-card";
 import type { Settings, TraktStatus } from "@/lib/types";
 
@@ -16,12 +17,6 @@ function settings(clientId = "", redirect = ""): Settings {
 
 const out: TraktStatus = { client_id_set: true, logged_in: false, username: null, error: null, login_pending: false };
 const noop = () => undefined;
-/** the opening tag of the button with this label */
-const button = (html: string, label: string) => {
-  const end = html.indexOf(`>${label}</button>`);
-  expect(end).toBeGreaterThan(-1);
-  return html.slice(html.lastIndexOf("<button", end), end);
-};
 const render = (s: Settings, status: TraktStatus | null = out, locked = false, loggingIn = false) =>
   renderToString(
     <TraktCard
@@ -43,7 +38,6 @@ describe("TraktCard", () => {
     expect(button(html, "登入 Trakt（會打開瀏覽器）")).not.toContain('disabled=""');
     expect(html).toContain("用內建的 Client ID");
     expect(html).not.toContain("先填 Client ID");
-    // 進階 stays folded
     expect(html).not.toMatch(/<details[^>]*open/);
     expect(html).toContain("留空＝用內建的 Client ID");
     expect(html).toContain("留空＝http://localhost:8765/callback");

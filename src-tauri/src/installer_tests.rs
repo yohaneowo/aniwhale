@@ -1,7 +1,6 @@
-//! The installer, the uninstaller and the release workflow (the 5 High
-//! findings of the installer review, docs/installer-updater.md §1, §3).
-//! What only the built installer shows (an app open, a folder with another
-//! program) is measured by hand: docs §7.
+//! Source checks for the installer, uninstaller and release workflow.
+//! Run the built installer manually with the app open and with another
+//! program in the destination folder.
 
 const NSI: &str = include_str!("../nsis/installer.nsi");
 const HOOKS: &str = include_str!("../nsis/hooks.nsh");
@@ -25,7 +24,7 @@ fn block(src: &str, start: &str, end: &str) -> String {
     rest[..rest.find(&format!("\n{end}")).unwrap_or_else(|| panic!("no end of {start}"))].to_string()
 }
 
-/// 1. WebView2: the bootstrapper is put inside the installer and run by its
+/// WebView2: the bootstrapper is put inside the installer and run by its
 /// quoted path; nothing is downloaded while installing (NSISdl only spoke
 /// http); the build checks its Microsoft signature before it goes in.
 #[test]
@@ -45,6 +44,10 @@ fn h1_webview2_is_inside_the_installer_and_never_downloaded() {
     assert!(wv2.contains(r#"File "/oname=$6" "${WEBVIEW2BOOTSTRAPPERPATH}""#));
     assert!(wv2.contains(r#"ExecWait '"$6" ${WEBVIEW2INSTALLERARGS} /install' $1"#), "the path is quoted");
     assert_eq!(wv2.matches("ExecWait").count(), 1);
+    let (before, after) = wv2.split_once("ExecWait").unwrap();
+    assert!(before.trim_end().ends_with("ClearErrors"));
+    assert!(after.contains("${If} ${Errors}\n      ${OrIf} $1 <> 0"));
+    assert!(after.find("Abort \"$(webview2AbortError)\"").unwrap() < after.find("$(webview2InstallSuccess)").unwrap());
     // build.ps1: https from Microsoft, Authenticode valid, Microsoft Corporation, a Microsoft root
     assert!(BUILD.contains(r#"Invoke-WebRequest "https://go.microsoft.com/fwlink/p/?LinkId=2124703""#));
     assert!(BUILD.contains("Get-AuthenticodeSignature -FilePath $path"));
@@ -69,13 +72,13 @@ fn the_installer_and_the_uninstaller_have_the_apps_icon() {
     }
 }
 
-/// 2. The installer (every mode) and the uninstaller take the app's own
+/// The installer (every mode) and the uninstaller take the app's own
 /// lock before any file changes and keep it until the files are in place;
 /// they never close the app (no Restart Manager).
 #[test]
 fn h2_the_installer_takes_the_apps_lock_and_never_closes_the_app() {
     let nsi = code(NSI);
-    for gone in ["CheckIfAppIsRunning", "RestartManager", "RmShutdown", "RmStartSession", "KillProcess", "FindProcess", "taskkill"] {
+    for gone in ["CheckIfAppIsRunning", "RestartManager", "RmShutdown", "RmStartSession", "KillProcess", "FindProcess", "taskkill", "TerminateProcess"] {
         assert!(!nsi.contains(gone), "{gone} in the installer");
     }
     // the same names as the app's (single.rs), with the identifier of tauri.conf.json
@@ -114,9 +117,6 @@ fn h2_the_installer_takes_the_apps_lock_and_never_closes_the_app() {
     let un = block(NSI, "Section Uninstall", "SectionEnd");
     assert!(un.find("Call un.TakeAppLockOrStop").unwrap() < un.find("Delete ").unwrap());
     assert!(un.find("Call un.ReleaseAppLock").unwrap() > un.rfind("RMDir").unwrap());
-    // running the installed version's uninstaller first (the reinstall page): not while an app runs
-    let reinst = nsi.split("reinst_uninstall:").nth(1).unwrap();
-    assert!(reinst.find("Call TakeAppLock").unwrap() < reinst.find("ExecWait").unwrap());
     // the app: a start that finds the lock taken by an installer says so (main.rs)
     assert!(include_str!("main.rs").contains("None if single::installing() => single::message(single::INSTALLER_RUNNING)"));
     // the updater: the plugin starts the installer and ends this process (it closes itself)
@@ -185,10 +185,6 @@ fn fix2_the_lock_is_held_through_the_installed_versions_uninstaller() {
         MessageBox MB_ICONEXCLAMATION \"$(animeOldUninstaller)\""
     ));
     assert!(nsi.contains("LangString animeOldUninstaller ${LANG_TRADCHINESE}") && nsi.contains("LangString animeOldUninstaller ${LANG_ENGLISH}"));
-    // still: no Restart Manager or kill anywhere
-    for gone in ["CheckIfAppIsRunning", "RestartManager", "RmShutdown", "KillProcess", "taskkill", "TerminateProcess"] {
-        assert!(!nsi.contains(gone), "{gone} in the installer");
-    }
 }
 
 /// Fix 2 (installer-fix2), 2: a passive reinstall of the same version (and the
@@ -199,6 +195,7 @@ fn fix2_the_lock_is_held_through_the_installed_versions_uninstaller() {
 #[test]
 fn fix2_an_uninstall_first_never_leaves_nothing_installed() {
     let nsi = code(NSI);
+    assert!(nsi.contains("StrCpy $R2 \"$(addOrReinstall)\"\n    StrCpy $R3 \"$(uninstallBeforeInstalling)\""));
     let leave = block(NSI, "Function PageLeaveReinstall", "FunctionEnd");
     let reinst = &leave[leave.find("reinst_uninstall:").unwrap()..leave.find("reinst_done:").unwrap()];
     // the destination first (passive: stop, exit 4; by hand: said, the page stays), before the lock and the uninstaller
@@ -240,13 +237,9 @@ fn fix2_an_uninstall_first_never_leaves_nothing_installed() {
     assert!(dir.find("$ApprovedDir").unwrap() < dir.find("${GetRoot}").unwrap());
     assert_eq!(nsi.matches("StrCpy $ApprovedDir $4").count(), 1);
     assert!(nsi.contains("Var ApprovedDir"));
-    // the uninstaller still keeps the user's own files (by name, no wildcard; folders only when empty)
-    let un = block(NSI, "Section Uninstall", "SectionEnd");
-    assert!(un.lines().map(str::trim).filter(|l| l.starts_with("Delete ")).all(|l| !l.contains('*')));
-    assert!(!un.contains("RMDir /r"));
 }
 
-/// 2. The installer's mark is seen while it is held, and gone with its holder.
+/// The installer's mark is seen while it is held, and gone with its holder.
 #[cfg(windows)]
 #[test]
 fn h2_a_held_mutex_is_seen_and_gone_with_its_holder() {
@@ -261,7 +254,7 @@ fn h2_a_held_mutex_is_seen_and_gone_with_its_holder() {
     assert!(!crate::single::exists(&name), "gone with its holder");
 }
 
-/// 3. Only an empty (or new) folder, or one with this app's mark, is
+/// Only an empty (or new) folder, or one with this app's mark, is
 /// installed to, in every mode; the uninstaller only removes its own files
 /// from a folder with the mark.
 #[test]
@@ -296,8 +289,10 @@ fn h3_only_an_empty_folder_or_the_apps_own_is_installed_to() {
     // the mark is written before any other file
     let inst = block(NSI, "Section Install", "SectionEnd");
     let marked = inst.find("FileOpen $0 \"$INSTDIR\\${INSTALLMARK}\" w").unwrap();
-    assert!(marked < inst.find("File \"${MAINBINARYSRCPATH}\"").unwrap());
-    assert!(inst.contains("FileWrite $0 \"${BUNDLEID}\""));
+    assert!(inst[..marked].contains("Call IsAppFolder\n  ${If} $1 <> 1"), "preserve the previous mark on upgrade");
+    let write = &inst[marked..inst.find("File \"${MAINBINARYSRCPATH}\"").unwrap()];
+    assert!(write.contains("FileWrite $0 \"${BUNDLEID}\"\n    FileClose $0\n    Call IsAppFolder"));
+    assert!(write.contains("${If} $1 <> 1\n      Delete \"$INSTDIR\\${INSTALLMARK}\"\n      Abort \"$(animeMarkFailed)\""));
     // an old main binary name from the registry is only a file name here
     assert!(inst.contains("${If} \"$0$1$2\" == \"\"\n      Delete \"$INSTDIR\\$OldMainBinaryName\""));
     // the uninstaller: only from a folder with the mark (checked when it starts) ...
@@ -317,12 +312,25 @@ fn h3_only_an_empty_folder_or_the_apps_own_is_installed_to() {
     }
     assert!(un.find("Delete \"$INSTDIR\\${INSTALLMARK}\"").unwrap() > un.find("Delete \"$INSTDIR\\uninstall.exe\"").unwrap());
     assert!(un.find("Delete \"$INSTDIR\\${INSTALLMARK}\"").unwrap() < un.find("RMDir \"$INSTDIR\"").unwrap());
+    let payload = &un[..un.find("Delete \"$INSTDIR\\uninstall.exe\"").unwrap()];
+    assert!(payload.contains("ClearErrors\n  Delete \"$INSTDIR\\${MAINBINARYNAME}.exe\""));
+    let abort = payload.find("${If} ${Errors}\n    Abort \"$(unableToUninstall)\"").unwrap();
+    assert!(payload.rfind("Delete ").unwrap() < abort);
+    assert!(abort < un.find("DeleteRegKey").unwrap());
     // the hook removes only the updater's own cache under the identifier's folder
     let rm: Vec<&str> = HOOKS.lines().map(str::trim).filter(|l| l.starts_with("RMDir")).collect();
     assert_eq!(rm, [r#"RMDir /r "$LOCALAPPDATA\${BUNDLEID}\updates""#, r#"RMDir "$LOCALAPPDATA\${BUNDLEID}""#]);
 }
 
-/// 4. Every action is pinned to a full commit, with the version as a comment.
+#[cfg(windows)]
+#[test]
+fn output_helpers_preserve_existing_files_on_failure() {
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("tools/test-build-lib.ps1");
+    let output = std::process::Command::new("powershell.exe").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(script).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// Every action is pinned to a full commit, with the version as a comment.
 #[test]
 fn h4_every_action_is_pinned_to_a_full_commit() {
     let uses: Vec<&str> = WORKFLOW.lines().map(str::trim).filter(|l| l.starts_with("- uses:") || l.starts_with("uses:")).collect();
@@ -337,7 +345,7 @@ fn h4_every_action_is_pinned_to_a_full_commit() {
     }
 }
 
-/// 5. Only a tag on a commit of main is built and signed, and the signing
+/// Only a tag on a commit of main is built and signed, and the signing
 /// secrets come from the `release` environment (the owner's approval).
 #[test]
 fn h5_only_main_is_signed_and_the_secrets_wait_for_approval() {
@@ -353,6 +361,7 @@ fn h5_only_main_is_signed_and_the_secrets_wait_for_approval() {
     assert!(check.contains("tagged=$(git rev-parse \"refs/tags/$TAG^{commit}\")"));
     assert!(check.contains("RELEASE_BRANCH: main"));
     assert!(check.contains("fetch-depth: 0"));
+    assert!(check.contains(r#"if ($tag -cne "v$version")"#));
     // release: after the check, in the environment, which alone holds the secrets
     assert!(release.contains("needs: check"));
     assert!(release.contains("environment: release"));

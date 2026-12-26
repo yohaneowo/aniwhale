@@ -4,29 +4,17 @@
 
 use crate::media_cmds;
 use crate::plays;
-use crate::testkit::{self, made_up_torrent, mpv_for};
+use crate::testkit::{self, cached, leases, made_up_torrent, mpv_for, play_cached, wait, work, HASH_A};
 use anime_core::gate;
 use anime_core::media::{self, BtState, NewBtItem};
 use anime_core::sources::rss;
-use anime_core::store::{self, NewWork};
+use anime_core::store;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-fn work(db: &anime_core::db::Db) -> i64 {
-    store::upsert_work(db, &NewWork { bgm_id: Some(7), name: "テスト".into(), eps: Some(12), ..Default::default() }).unwrap()
-}
-
-fn wait(what: &str, secs: f64, mut f: impl FnMut() -> bool) {
-    let t = Instant::now();
-    while !f() {
-        assert!(t.elapsed().as_secs_f64() < secs, "{what}: not within {secs} s");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
 /// A torrent kept in the cache (so no network is needed to read it) and a
 /// release on a feed for it.
-fn release_of(cache: &Path, bytes: &[u8], title: &str) -> rss::Release {
+pub(crate) fn release_of(cache: &Path, bytes: &[u8], title: &str) -> rss::Release {
     let hash = {
         let t = librqbit::torrent_from_bytes(bytes).unwrap();
         t.info_hash.as_string()
@@ -98,36 +86,10 @@ fn h07_closing_the_app_closes_a_cache_player_before_its_lease_goes() {
     let st = testkit::app(tmp.path());
     let db = st.db().unwrap();
     let w = work(&db);
-    let hash = "02767050e0be2fd4db9a2ad6c12416ac806ed6ed";
-    let it = media::upsert_bt_item(
-        &db,
-        &st.cache_root,
-        &NewBtItem {
-            work_id: Some(w),
-            episode: Some(5),
-            site: "feed".into(),
-            title: "[G] テスト - 05".into(),
-            parsed: serde_json::json!({}),
-            source_url: format!("magnet:?xt=urn:btih:{hash}"),
-            info_hash: Some(hash.into()),
-        },
-    )
-    .unwrap();
-    let dir = PathBuf::from(&it.dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("ep05.mkv"), vec![1u8; 4096]).unwrap();
-    media::set_bt_file(&db, it.id, hash, &dir, 0, "ep05.mkv", 4096).unwrap();
-    media::set_bt_progress(&db, it.id, 4096, 0).unwrap();
-    media::set_bt_state(&db, it.id, BtState::Complete, None).unwrap();
-    {
-        let _adm = gate::admit_media(&db, Duration::from_secs(1)).unwrap();
-        let s = media_cmds::play_cache_item(&st, &db, it.id).unwrap();
-        assert_eq!(s.source(), "cache");
-    }
-    let mpv = mpv_for(&dir.join("ep05.mkv").to_string_lossy());
-    let leases = |db: &anime_core::db::Db| db.conn.query_row("SELECT COUNT(*) FROM bt_plays", [], |r| r.get::<_, i64>(0)).unwrap();
+    let (item, file) = cached(&st, &db, w, 5, HASH_A);
+    let (mpv, _) = play_cached(&st, &db, item, &file);
     assert_eq!(leases(&db), 1);
-    assert!(media::delete_cache_item(&db, &st.cache_root, it.id).is_err(), "not while it plays");
+    assert!(media::delete_cache_item(&db, &st.cache_root, item).is_err(), "not while it plays");
     plays::end_all_at_exit(&st);
     let gone = mpv.player.exited();
     println!("{{\"player_gone\":{gone},\"leases_left\":{},\"quit_asked\":{}}}", leases(&db), mpv.quits.load(std::sync::atomic::Ordering::SeqCst));
@@ -136,8 +98,8 @@ fn h07_closing_the_app_closes_a_cache_player_before_its_lease_goes() {
     drop(st);
     let next = testkit::app(tmp.path());
     let db = next.db().unwrap();
-    media::delete_cache_item(&db, &next.cache_root, it.id).unwrap();
-    assert!(!dir.exists());
+    media::delete_cache_item(&db, &next.cache_root, item).unwrap();
+    assert!(!file.parent().unwrap().exists());
 }
 
 /// H11 (fix 2): episode 7 of a batch is in the cache, finished. The same
@@ -191,11 +153,7 @@ fn h11_a_failed_pick_rebinds_nothing() {
     assert_eq!(media::bt_item(&db, it.id).unwrap(), before, "episode 7's item is untouched");
     assert_eq!(media::bt_items(&db).unwrap().len(), 1, "no item for episode 8 either");
     // played again from the cache: it is episode 7
-    {
-        let _adm = gate::admit_media(&db, Duration::from_secs(1)).unwrap();
-        assert_eq!(media_cmds::play_cache_item(&st, &db, it.id).unwrap().source(), "cache");
-    }
-    let mpv = mpv_for(&dir.join(name).to_string_lossy());
+    let (mpv, _) = play_cached(&st, &db, it.id, &dir.join(name));
     mpv.say(r#"{"event":"property-change","name":"percent-pos","data":96.0}"#);
     mpv.say(r#"{"event":"end-file","reason":"eof","playlist_entry_id":1}"#);
     wait("the play is recorded", 10.0, || store::events(&db, w).map(|e| e.len()).unwrap_or(0) == 1);

@@ -1,9 +1,7 @@
-# Helpers of tools\build.ps1 (phase 3 OSC fix 2, review 2 H2): where the output goes, and how the
-# copy of the program (anime-desktop.exe with mpv-config\ beside it) is made. Dot-sourced by
-# build.ps1 and by the tests (src-tauri\src\osc_fix2_tests.rs).
+# Output validation and staging helpers shared with the build tests.
 #
-# The rule: an output folder that overlaps the source tree (the repo itself, src-tauri, crates, web,
-# tools — the source mpv-config above all) is refused before anything is built. The program copy is
+# The rule: an output folder that overlaps a source tree (the source mpv-config above all)
+# is refused before anything is built. The program copy is
 # prepared in a new folder this run makes, checked there, and only then put in place. An mpv-config\
 # already in the output folder is replaced only when it is, file for file, what an earlier run of
 # this script left there (its manifest, .build-manifest.json, lists every file with its hash);
@@ -13,18 +11,20 @@
 
 $ManifestName = ".build-manifest.json"
 
-# The full path of $path ($base for a relative one); a junction or symbolic link resolved to where it
-# points, so a link into the source tree is seen as the source tree.
+# Windows PowerShell cannot reliably resolve chained and relative links.
+# Refuse them even in an ancestor of a directory that does not exist yet.
 function Get-FullPath([string] $path, [string] $base) {
     $p = if ([System.IO.Path]::IsPathRooted($path)) { $path } else { Join-Path $base $path }
     $p = [System.IO.Path]::GetFullPath($p)
-    if (Test-Path -LiteralPath $p) {
+    for ($part = [System.IO.DirectoryInfo]::new($p); $part; $part = $part.Parent) {
         try {
-            $item = Get-Item -LiteralPath $p -Force
-            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -and $item.Target) {
-                $p = [System.IO.Path]::GetFullPath(@($item.Target)[0])
-            }
-        } catch { }
+            $attributes = [System.IO.File]::GetAttributes($part.FullName)
+        } catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
+            continue
+        }
+        if ($attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw "ambiguous path through a link ($part): refused, nothing was built or copied"
+        }
     }
     return $p.TrimEnd('\')
 }
@@ -43,11 +43,24 @@ function Resolve-OutDir([string] $out, [string] $repo) {
     $repoFull = Get-FullPath $repo (Get-Location).Path
     $outDir = Get-FullPath $out $repoFull
     if ($outDir -ieq $repoFull) { throw "the output folder is the repo itself ($outDir): refused, nothing was built or copied" }
-    foreach ($tree in @("src-tauri", "crates", "web", "tools")) {
+    foreach ($tree in @("src-tauri", "crates", "web", "tools", "checks", "third_party")) {
         $t = Join-Path $repoFull $tree
         if (Test-PathOverlap $outDir $t) { throw "the output folder $outDir overlaps the source tree ($t): refused, nothing was built or copied" }
     }
     return $outDir
+}
+
+function Get-UpdateManifestPath([string] $OutDir, [string] $UpdateUrl) {
+    $manifest = Get-FullPath "latest.json" $OutDir
+    if (-not $UpdateUrl -and (Test-Path -LiteralPath $manifest)) {
+        throw "This build has no update URL. Move the existing $manifest aside or choose another -Out."
+    }
+    return $manifest
+}
+
+function Get-InstallerUrl([Uri] $UpdateUrl, [string] $DownloadBase, [string] $FileName) {
+    if ($DownloadBase) { return "$DownloadBase/$FileName" }
+    return [Uri]::new($UpdateUrl, [Uri]::EscapeDataString($FileName)).AbsoluteUri
 }
 
 # Every file under $dir (relative path, forward slashes) with its SHA-256; the manifest left out.
@@ -89,7 +102,7 @@ function Test-BuildOutput([string] $dir) {
     $mf = Join-Path $dir $ManifestName
     if (-not (Test-Path -LiteralPath $mf -PathType Leaf)) { return $false }
     if (Test-HasLink $dir) { return $false }
-    try { $m = Get-Content -LiteralPath $mf -Raw | ConvertFrom-Json } catch { return $false }
+    try { $m = Get-Content -LiteralPath $mf -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $false }
     if ($null -eq $m.files) { return $false }
     $recorded = @{}
     foreach ($p in $m.files.PSObject.Properties) { $recorded[$p.Name] = $p.Value }
@@ -113,7 +126,8 @@ function Copy-ProgramBeside([string] $OutDir, [string] $Exe, [string] $MpvConfig
     if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw "no program at $Exe" }
     if (Test-PathOverlap $OutDir $MpvConfig) { throw "the output folder $OutDir overlaps the source mpv-config ($MpvConfig): refused, nothing copied" }
     if ($OutDir -ieq (Split-Path -Parent $Exe)) { throw "the output folder is the program's own folder ($OutDir): refused, nothing copied" }
-    $outConfig = Join-Path $OutDir "mpv-config"
+    $outConfig = Get-FullPath "mpv-config" $OutDir
+    $outExe = Get-FullPath "anime-desktop.exe" $OutDir
     # what is there already: this script's own untouched output, or someone else's (left alone)
     if (Test-Path -LiteralPath $outConfig) {
         if (-not (Test-BuildOutput $outConfig)) {
@@ -136,10 +150,24 @@ function Copy-ProgramBeside([string] $OutDir, [string] $Exe, [string] $MpvConfig
         if (Test-Path -LiteralPath $outConfig) {
             if (-not (Test-BuildOutput $outConfig)) { throw "$outConfig changed while the copy was prepared: refused, left as it is" }
             $old = Join-Path $OutDir (".mpv-config-previous-{0}" -f [guid]::NewGuid().ToString("N"))
-            Move-Item -LiteralPath $outConfig -Destination $old
+            [System.IO.Directory]::Move($outConfig, $old)
         }
-        Move-Item -LiteralPath $staged -Destination $outConfig
-        Move-Item -LiteralPath (Join-Path $stage "anime-desktop.exe") -Destination (Join-Path $OutDir "anime-desktop.exe") -Force
+        $promoted = $false
+        try {
+            [System.IO.Directory]::Move($staged, $outConfig)
+            $promoted = $true
+            $stagedExe = Join-Path $stage "anime-desktop.exe"
+            if ([System.IO.File]::Exists($outExe)) {
+                # Replace in one operation so a locked destination keeps the old exe.
+                [System.IO.File]::Replace($stagedExe, $outExe, [NullString]::Value)
+            } else {
+                [System.IO.File]::Move($stagedExe, $outExe)
+            }
+        } catch {
+            if ($promoted) { [System.IO.Directory]::Move($outConfig, $staged) }
+            if ($old) { [System.IO.Directory]::Move($old, $outConfig) }
+            throw
+        }
         if ($old) { [System.IO.Directory]::Delete($old, $true) }
     } finally {
         if (Test-Path -LiteralPath $stage) { [System.IO.Directory]::Delete($stage, $true) }

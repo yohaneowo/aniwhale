@@ -13,7 +13,6 @@ import type { PlaybackEnded } from "@/lib/types";
  */
 export type Notice = { text: string; theaterGen?: number };
 
-/** Shown now: not a 放映廳 one, or one of the generation now. */
 export function noticeShown(n: Notice | null): boolean {
   return n !== null && (n.theaterGen === undefined || isTheaterGenNow(n.theaterGen));
 }

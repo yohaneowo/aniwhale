@@ -3,73 +3,18 @@
 // card said 4; after 重新確認 and 換一張 the header said 4, the rest 3. Here: the three always say the
 // same; logout or another identity drops the card, the lists, the quota and the calendar; answers
 // that come back late never replace newer ones nor paint one identity's data on another.
-// The stand-ins of stats-page.test.tsx: React replaced by one that runs the component as a function
-// (hooks in order, effects after each render), the IPC by an invoker whose answers the test releases
-// one by one. No DOM; the children are read from the element tree.
-import type { ReactElement, ReactNode } from "react";
+import type { ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { elements, mockReact, renderChild, renderer, textOf, unmount } from "@/test/hooks";
 
-type Slot = { value?: unknown; set?: (v: unknown) => void; deps?: unknown[]; cleanup?: (() => void) | undefined };
-const slots: Slot[] = [];
-let cursor = 0;
-let dirty = false;
-let effects: (() => void)[] = [];
-const slot = () => (slots[cursor] ??= {}) && slots[cursor++];
-const sameDeps = (a: unknown[] | undefined, b: unknown[] | undefined) => a !== undefined && b !== undefined && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
-vi.mock("react", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("react")>();
-  const useMemo = <T,>(f: () => T, deps: unknown[]) => {
-    const s = slot();
-    if (!sameDeps(s.deps, deps)) {
-      s.value = f();
-      s.deps = deps;
-    }
-    return s.value as T;
-  };
-  return {
-    ...actual,
-    useState: (init: unknown) => {
-      const s = slot();
-      if (!("value" in s)) {
-        s.value = typeof init === "function" ? init() : init;
-        s.set = (v: unknown) => {
-          const next = typeof v === "function" ? v(s.value) : v;
-          if (!Object.is(next, s.value)) {
-            s.value = next;
-            dirty = true;
-          }
-        };
-      }
-      return [s.value, s.set];
-    },
-    useRef: (init: unknown) => {
-      const s = slot();
-      if (!("value" in s)) s.value = { current: init };
-      return s.value;
-    },
-    useMemo,
-    useCallback: (f: unknown, deps: unknown[]) => useMemo(() => f, deps),
-    useEffect: (f: () => void | (() => void), deps?: unknown[]) => {
-      const s = slot();
-      if (deps === undefined || !sameDeps(s.deps, deps)) {
-        s.deps = deps;
-        effects.push(() => {
-          s.cleanup?.();
-          const c = f();
-          s.cleanup = typeof c === "function" ? c : undefined;
-        });
-      }
-    },
-    useContext: (ctx: { _currentValue: unknown }) => ctx._currentValue,
-    useSyncExternalStore: (_sub: unknown, get: () => unknown) => get(),
-  };
-});
+vi.mock("react", () => mockReact());
 
 import { MemberCalendarView } from "@/components/member-calendar";
 import { MemberLoginCard } from "@/components/member-login-card";
 import { MemberPicks } from "@/components/member-picks";
 import { setInvoker } from "@/lib/api";
-import type { MemberCalendar, MemberQueue, MemberStatus, PickCard, PicksView } from "@/lib/member-types";
+import type { MemberCalendar, MemberStatus, PickCard, PicksView } from "@/lib/member-types";
+import { queue, status } from "@/lib/member-fixtures";
 import { MemberPage } from "@/pages/member";
 
 // ---- the IPC stand-in: every answer is held until the test releases it
@@ -83,29 +28,16 @@ function take(cmd: string): Held {
 }
 const waiting = (cmd: string) => held.filter((h) => h.cmd === cmd).length;
 
-const queue = (): MemberQueue => ({ pending: 0, held: 0, last_sent_at: null, last_error: null, last_error_at: null, items: [] });
 const picks = (remaining: number, over: Partial<PicksView> = {}): PicksView => ({ today: "2026-12-12", quota: 5, remaining_today: remaining, bonus: 13, discord_linked: true, today_picks: [], recent: [], ...over });
-const signedIn = (set: string, remaining: number | null, over: Partial<MemberStatus> = {}): MemberStatus => ({
+const signedIn = (set: string, remaining: number | null, over: Partial<MemberStatus> = {}): MemberStatus => status({
   site_base: "https://dev.example.test",
   admin_base: "https://admin-dev.example.test",
-  admin_base_saved: false,
-  admin_fixed: true,
-  admin_rebind: false,
-  login_pending: false,
   logged_in: true,
   token_hint: "ydt_0123",
   token_set: set,
-  label: null,
-  local_test: false,
   display_name: set === "set-a" ? "A" : "B",
-  member_trakt: null,
-  local_trakt: null,
   notify: "ready",
-  notify_note: null,
   account: remaining === null ? null : picks(remaining),
-  error: null,
-  error_code: null,
-  queue: queue(),
   ...over,
 });
 const signedOut = (): MemberStatus => ({ ...signedIn("x", null), logged_in: false, token_hint: null, token_set: null, display_name: null, notify: null });
@@ -143,43 +75,7 @@ const calendar = (start: string, title: string): MemberCalendar => ({
   error: null,
 });
 
-function render(): ReactElement {
-  let tree!: ReactElement;
-  let rounds = 0;
-  do {
-    if (++rounds > 50) throw new Error("the page never settles");
-    dirty = false;
-    cursor = 0;
-    tree = MemberPage();
-    const run = effects;
-    effects = [];
-    for (const e of run) e();
-  } while (dirty);
-  return tree;
-}
-async function settle(): Promise<ReactElement> {
-  for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
-  return render();
-}
-function* elements(node: ReactNode): Generator<ReactElement> {
-  if (node === null || node === undefined || typeof node !== "object") return;
-  if (Array.isArray(node)) {
-    for (const n of node) yield* elements(n);
-    return;
-  }
-  const el = node as ReactElement<{ children?: ReactNode }>;
-  if (!("type" in el)) return;
-  yield el;
-  yield* elements(el.props.children);
-}
-/** Every string in an element's subtree, joined. */
-function textOf(node: ReactNode): string {
-  if (node === null || node === undefined || typeof node === "boolean") return "";
-  if (typeof node === "string" || typeof node === "number") return String(node);
-  if (Array.isArray(node)) return node.map(textOf).join("");
-  const el = node as ReactElement<{ children?: ReactNode }>;
-  return "props" in el ? textOf(el.props.children) : "";
-}
+const { render, settle } = renderer(MemberPage);
 /** The button (a page button, a tab) with this text; its onClick. */
 function click(tree: ReactElement, label: string) {
   const el = [...elements(tree)].find((e) => typeof (e.props as { onClick?: unknown }).onClick === "function" && textOf(e).trim() === label);
@@ -194,8 +90,7 @@ const loginProps = (tree: ReactElement) => [...elements(tree)].find((e) => e.typ
 function picksText(tree: ReactElement): string {
   const p = picksProps(tree);
   if (!p) throw new Error("the picks tab is not shown");
-  cursor = slots.length;
-  return textOf(MemberPicks(p));
+  return textOf(renderChild(() => MemberPicks(p)));
 }
 const num = (text: string, re: RegExp) => {
   const m = text.match(re);
@@ -209,13 +104,11 @@ function shown(tree: ReactElement) {
 }
 
 beforeEach(() => {
-  slots.length = 0;
-  effects = [];
   held = [];
   setInvoker(<T,>(cmd: string, args?: Record<string, unknown>) => new Promise<T>((resolve, reject) => held.push({ cmd, args, resolve: resolve as (v: unknown) => void, reject })));
 });
 afterEach(() => {
-  for (const s of slots) s.cleanup?.();
+  unmount();
   setInvoker(async () => Promise.reject(new Error("no invoker")));
 });
 
@@ -235,6 +128,42 @@ async function openAsA(remaining = 5): Promise<ReactElement> {
 }
 
 describe("MemberPage (3c-M8): one quota on one screen", () => {
+  it("finishing a calendar request cannot unlock a draw still in flight", async () => {
+    let tree = await openAsA();
+    picksProps(tree)!.onDraw({});
+    const draw = take("member_draw");
+    click(tree, "追番日曆");
+    tree = await settle();
+    take("member_calendar").resolve(calendar("2026-12-12", "A 的番"));
+    tree = await settle();
+    click(tree, "推薦");
+    tree = await settle();
+    expect(picksProps(tree)!.busy).toBe(true);
+    draw.resolve(card("first", 4));
+    await settle();
+    take("member_picks").resolve(picks(4));
+    expect(picksProps(await settle())!.busy).toBe(false);
+  });
+
+  it("a failed week change leaves the next button anchored to the visible week", async () => {
+    let tree = await openAsA();
+    click(tree, "追番日曆");
+    await settle();
+    take("member_calendar").resolve(calendar("2026-12-12", "A 的番"));
+    tree = await settle();
+    calendarProps(tree)!.onShift(7);
+    await settle();
+    const next = take("member_calendar");
+    expect(next.args?.start).toBe("2026-12-19");
+    next.reject(new Error("offline"));
+    tree = await settle();
+    expect(calendarProps(tree)!.error).toBe("offline");
+    expect(calendarProps(tree)!.cal?.start).toBe("2026-12-12");
+    calendarProps(tree)!.onShift(7);
+    await settle();
+    expect(take("member_calendar").args?.start).toBe("2026-12-19");
+  });
+
   it("the acceptance run's order: draw, 重新確認, 換一張 — header, 額度 line and card say the same after every step", async () => {
     let tree = await openAsA(5);
     expect(shown(tree)).toEqual({ header: 5, line: 5, card: null });
@@ -247,7 +176,6 @@ describe("MemberPage (3c-M8): one quota on one screen", () => {
     take("member_picks").resolve(picks(4));
     tree = await settle();
     expect(shown(tree)).toEqual({ header: 4, line: 4, card: 4 });
-    // 重新確認
     click(tree, "重新確認");
     tree = await settle();
     take("member_status").resolve(signedIn("set-a", 4));
@@ -289,7 +217,6 @@ describe("MemberPage (3c-M8): logout and another identity drop what the one befo
     take("member_picks").resolve(picks(4, { today_picks: [{ pick_id: "p-1", day: "2026-12-12", shown_at: null, mode: null, reason: null, action: null, rating: null, uses_bonus: false, title: "A 抽到的", original_title: null, year: null, poster: null, people: [], genres: [], url: null }] }));
     tree = await settle();
     expect(picksText(tree)).toContain("A 抽到的");
-    // 登出
     click(tree, "登出");
     tree = await settle();
     take("member_logout").resolve(signedOut());

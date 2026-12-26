@@ -1,76 +1,12 @@
-//! Review round 4 (`phase1-verify-230cae4.md`, "本次改動引入的 High"): the
-//! show-rating origin. The two new Highs (h4_1, h4_2) and the paths that end
-//! a show-rating hold — a read-back, the owner's "重新開放寫入", the
-//! reconcile after a restart — each settle the origin the hold waits on
-//! (`anime_core::origin`, docs/fix-round3.md §10). Every test uses only APIs
-//! that also exist at 230cae4, so the same file shows which fail there.
+//! Read-back, owner release and restart recovery must settle the origin of a held show rating.
 
 mod common;
 
 use anime_core::db::Db;
-use anime_core::http::{json_response, Http, Method, Request, Response};
 use anime_core::model::ShowOrigin;
-use anime_core::sync::{self, Prepared};
-use anime_core::trakt::Trakt;
+use anime_core::sync;
 use anime_core::{gate, store};
 use common::*;
-use serde_json::json;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-
-/// What happens to the first POST that sets the show rating to the value.
-#[derive(Clone, Copy)]
-enum Act {
-    /// Trakt answers this status and stores nothing
-    Fail(u16),
-    /// Trakt stores it, then the reply is lost
-    LoseReply,
-    /// Trakt stores it and answers; right after, the owner rates
-    /// (season, value) of the same show in another Trakt client
-    ThenRateSeason(u32, u8),
-}
-
-struct OnShowRating {
-    fake: Arc<Fake>,
-    value: u64,
-    act: Act,
-    once: AtomicBool,
-}
-
-impl Http for OnShowRating {
-    fn send(&self, r: &Request) -> anyhow::Result<Response> {
-        let body = r.body.clone().unwrap_or_default();
-        let hit =
-            r.method == Method::Post && r.url.ends_with("/sync/ratings") && body["shows"][0]["rating"].as_u64() == Some(self.value) && self.once.swap(false, Ordering::SeqCst);
-        if !hit {
-            return Ok(self.fake.answer(r));
-        }
-        match self.act {
-            Act::Fail(code) => Ok(json_response(code, json!({"error": "fake"}))),
-            Act::LoseReply => {
-                self.fake.answer(r);
-                anyhow::bail!("connection reset (fake: reply lost after Trakt stored the write)")
-            }
-            Act::ThenRateSeason(season, v) => {
-                let resp = self.fake.answer(r);
-                let show = body["shows"][0]["ids"]["trakt"].as_u64().unwrap();
-                self.fake.st.lock().unwrap().season_ratings.insert((show, season), v);
-                Ok(resp)
-            }
-        }
-    }
-}
-
-fn on_show_rating(w: &World, value: u64, act: Act) -> Trakt {
-    Trakt::new(Arc::new(OnShowRating { fake: w.fake.clone(), value, act, once: AtomicBool::new(true) }), w.secrets.clone(), "cid", "").unpaced()
-}
-
-/// Prepare and live-confirm whatever the work needs now, if anything.
-fn try_sync(db: &Db, t: &Trakt, work: i64) {
-    if let Prepared::Plan { plan } = sync::prepare_plan(db, t, work).unwrap() {
-        let _ = confirm_live(db, t, &plan);
-    }
-}
 
 fn show_hold(db: &Db) -> Option<store::Hold> {
     store::holds(db).unwrap().into_iter().find(|h| h.item == "rating:show")
@@ -82,30 +18,6 @@ fn release_show(db: &Db) {
     if let Some(h) = show_hold(db) {
         gate::release_hold(db, h.id).unwrap();
     }
-}
-
-/// A one-season show rated 5 on Trakt, mapped and with both writes on.
-fn show_rated_5(id: u64, seasons: u32) -> (World, i64) {
-    let w = world();
-    rated_show(&w, id, seasons, Some(5));
-    let work = w.work(id as i64, 12, "2019-01-06");
-    w.map(work, id, 1, 1);
-    live_on(&w.db);
-    show_rating_on(&w.db);
-    (w, work)
-}
-
-/// The next round: the owner sets 7 on the website, rates S1 9 in the app
-/// (the app's first real overwrite this round), then removes it. The
-/// restore must put back 7.
-fn next_round_restores_7(w: &World, db: &Db, work: i64, show: u64) {
-    w.fake.st.lock().unwrap().show_ratings.insert(show, 7);
-    rate(db, work, Some(9));
-    try_sync(db, &w.trakt, work);
-    assert_eq!(w.fake.show_rating(show), Some(9), "this round's first overwrite");
-    rate(db, work, None);
-    try_sync(db, &w.trakt, work);
-    assert_eq!(w.fake.show_rating(show), Some(7), "7 was there right before this round's first overwrite");
 }
 
 // ------------------------------------------------------------------ new High 1

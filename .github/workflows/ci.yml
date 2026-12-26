@@ -36,8 +36,7 @@ jobs:
           if [[ -z "$BASE" ]] || ! git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
             exit 0
           fi
-          # The native mpv build has its own workflow. Rust tests read App.tsx,
-          # tools/build.ps1, release.yml and docs/releasing.md, so keep these in scope.
+          # Rust tests read tools/build.ps1, release.yml and docs/releasing.md.
           independent=(':(exclude)tools/mpv/' ':(exclude).github/workflows/mpv.yml'
                        ':(exclude)README.md' ':(exclude)AGENTS.md')
           # Rust tests read these UI files or assert their absence on Windows.

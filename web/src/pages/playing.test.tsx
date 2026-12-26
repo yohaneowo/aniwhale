@@ -1,29 +1,12 @@
 import { renderToString } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { now as makeNow } from "@/lib/media-fixtures";
 import type { NowPlaying } from "@/lib/media-types";
 import { NavProvider } from "@/lib/nav";
 import { PlayingPage } from "@/pages/playing";
 
-const now = (over: Partial<NowPlaying> = {}): NowPlaying => ({
-  id: 1,
-  title: "罗梅莉亚战记 第 5 集",
-  source: "cache",
-  media_key: "abc:1",
-  danmaku: "matched",
-  danmaku_note: null,
-  danmaku_loaded: true,
-  offset: 0,
-  shift: 0,
-  enabled: true,
-  shown: 300,
-  work_id: 7,
-  episode: 5,
-  paused: false,
-  position: 65,
-  duration: 1420,
-  fullscreen: false,
-  ...over,
-});
+const now = (over: Partial<NowPlaying> = {}) =>
+  makeNow({ title: "罗梅莉亚战记 第 5 集", source: "cache", shown: 300, position: 65, duration: 1420, ...over });
 const noop = () => undefined;
 const asyncNoop = async () => undefined;
 const render = (n: NowPlaying | null) =>
@@ -50,11 +33,9 @@ describe("PlayingPage (phase 3a)", () => {
     expect(html).toContain("作品頁");
     expect(html).toContain("全螢幕");
     expect(html).toContain("停止播放");
-    // the danmaku controls (the former bar) are here now
     expect(html).toContain("彈幕：顯示中（300 條）");
     expect(html).toContain("時間偏移");
     expect(html).toContain("重新比對");
-    // 選源 for this episode
     expect(html).toContain("找第 5 集的來源");
   });
 

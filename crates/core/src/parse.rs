@@ -56,13 +56,10 @@ pub fn normalize(s: &str) -> String {
     s.chars()
         .filter(|c| !matches!(*c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}'))
         .map(|c| match c {
-            '【' | '［' => '[',
-            '】' | '］' => ']',
-            '（' => '(',
-            '）' => ')',
+            '【' => '[',
+            '】' => ']',
             '　' => ' ',
-            '｜' | '❘' => '|',
-            '／' => '/',
+            '❘' => '|',
             c if ('\u{ff01}'..='\u{ff5e}').contains(&c) => char::from_u32(c as u32 - 0xfee0).unwrap(),
             c => c,
         })
@@ -95,6 +92,7 @@ re!(re_season_cn, r"第\s*([0-9一二三四五六七八九十]{1,3})\s*[季期]"
 re!(re_season_en, r"(?i)(?:\bSeason\s*(\d{1,2})\b|\b(\d)(?:st|nd|rd|th)\s+Season\b|(?:^|[\s\[/(])S(\d{1,2})(?:\b|$))");
 re!(re_season_trailing, r"[^\d\s.:]\s([2-9])\s+(?:/|-|\[)");
 re!(re_ep_cn, r"第\s*(\d{1,4})\s*[集话話页頁]");
+re!(re_ep_dash_range, r"\s-\s+(\d{1,3})\s*-\s*(\d{1,3})(?:\+|\s|\[|$)");
 re!(re_ep_dash, r"\s-\s+(\d{1,4})(?:v\d)?(?:\s|\[|\(|$|\.)");
 re!(re_ep_dash_sp, r"\s-\s+(特别篇|特別篇|SP)\b");
 re!(re_ep_bracket, r"\[(\d{1,4})(?:v\d)?\]");
@@ -178,6 +176,13 @@ fn episode(t: &str, movie: bool) -> Ep {
     if re_ep_dash_sp().is_match(t) {
         return Ep::Special;
     }
+    // Require the leading dash here. "Season 2 - 46" is a single episode.
+    if let Some(c) = re_ep_dash_range().captures(t) {
+        let (a, b): (u32, u32) = (c[1].parse().unwrap(), c[2].parse().unwrap());
+        if a < b {
+            return Ep::Range(a, b);
+        }
+    }
     if let Some(c) = re_ep_dash().captures(t) {
         return Ep::One(c[1].parse().unwrap());
     }
@@ -255,9 +260,6 @@ fn langs(t: &str) -> Vec<&'static str> {
                 '英' => add("eng", &mut v),
                 _ => {}
             }
-        }
-        if chinese == 0 && matches!(suffix, "双语" | "雙語") {
-            continue; // e.g. 日英雙語 = dual audio, not subtitles
         }
         if matches!(suffix, "双语" | "雙語") && chinese == 1 && !run.contains('日') && !run.contains('英') {
             add("jpn", &mut v);
@@ -398,12 +400,8 @@ fn aliases_v2(t: &str) -> Vec<(String, Option<u32>)> {
         let inner = c[1].trim().to_string();
         let end = c.get(0).unwrap().end();
         let is_tag = re_tag_bracket().is_match(&inner) || inner.eq_ignore_ascii_case("4K") || inner.chars().count() <= 2;
-        if !seen_group && !is_tag {
-            seen_group = true;
-            body = body[end..].to_string();
-            continue;
-        }
-        if is_tag {
+        if is_tag || !seen_group {
+            seen_group |= !is_tag;
             body = body[end..].to_string();
             continue;
         }

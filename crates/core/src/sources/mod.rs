@@ -36,7 +36,7 @@ pub fn work_subject(w: &Work) -> Subject {
         }
     }
     let season = names.iter().map(|n| parse::parse(n).season).find(|s| *s > 0).unwrap_or(1);
-    let movie = ["剧场版", "劇場版", "Movie", "movie"].contains(&w.platform.as_str());
+    let movie = crate::mapping::MOVIE_PLATFORMS.contains(&w.platform.as_str());
     let year = w.air_date.as_deref().and_then(|d| d.get(0..4)).and_then(|y| y.parse().ok());
     Subject { names, season, movie, year }
 }
@@ -238,7 +238,7 @@ pub fn auto_choice(c: &[SourceCandidate]) -> Option<usize> {
     match ok.as_slice() {
         [] => None,
         [(i, _)] => Some(*i),
-        [(i, a), (_, b), ..] if a - b >= AUTO_MARGIN => Some(*i),
+        [(i, a), (_, b), ..] if i64::from(*a) - i64::from(*b) >= i64::from(AUTO_MARGIN) => Some(*i),
         _ => None,
     }
 }
@@ -309,6 +309,39 @@ mod tests {
     }
 
     #[test]
+    fn movie_platforms_match_movies_and_exclude_episodic_namesakes() {
+        let mut w = work("Show", "", "2026-04-01");
+        for platform in ["电影", "電影"] {
+            w.platform = platform.into();
+            let subject = work_subject(&w);
+            assert!(parse::matches_subject(&parse::parse("[Group] Show - Movie"), &subject));
+            assert!(!parse::matches_subject(&parse::parse("[Group] Show - 01 [CHS]"), &subject));
+        }
+    }
+
+    #[test]
+    fn a_spaced_batch_is_never_an_automatic_pick_for_episode_one() {
+        let subject = work_subject(&work("Show", "", "2026-04-01"));
+        let table = ScoringTable::default();
+        let batch = candidate(rel("[Group] Show - 01 - 12 [CHS]", 1), &subject, Some(1), &table);
+        assert!(batch.is_batch && !batch.auto_ok);
+        assert_eq!(batch.episode, "01-12");
+        let single = candidate(rel("[Group] Show - 01 [CHS]", 2), &subject, Some(1), &table);
+        assert!(single.auto_ok);
+        assert_eq!(parse::parse("[Group] Show Season 2 - 46 [CHS]").ep, Ep::One(46));
+    }
+
+    #[test]
+    fn automatic_choice_handles_the_full_score_difference() {
+        let subject = work_subject(&work("Show", "", "2026-04-01"));
+        let mut best = candidate(rel("[Group] Show - 01 [CHS]", 1), &subject, Some(1), &ScoringTable::default());
+        let mut other = best.clone();
+        best.score = i32::MAX;
+        other.score = i32::MIN;
+        assert_eq!(auto_choice(&[other, best]), Some(1));
+    }
+
+    #[test]
     fn this_episode_first_similar_names_apart() {
         let l = build(&frieren_s2(), Some(5), releases(), &ScoringTable::default(), false, vec![]);
         let titles: Vec<&str> = l.candidates.iter().map(|c| c.release.title.as_str()).collect();
@@ -317,21 +350,9 @@ mod tests {
         assert_eq!(first.episode_number, Some(5));
         assert_eq!(first.group.as_deref(), Some("LoliHouse"));
         assert_eq!(first.resolution, Some(1080));
-        // every this-episode one comes before the rest of the work, which comes before other names
-        let ranks: Vec<u8> = l
-            .candidates
-            .iter()
-            .map(|c| {
-                if c.this_episode {
-                    0
-                } else if c.same_work {
-                    1
-                } else {
-                    2
-                }
-            })
-            .collect();
-        assert!(ranks.windows(2).all(|w| w[0] <= w[1]), "{ranks:?} {titles:#?}");
+        // ANi's 蓮 and the work's 莲 remain distinct after normalization.
+        let tiers: Vec<_> = l.candidates.iter().map(|c| (c.this_episode, c.same_work)).collect();
+        assert_eq!(tiers, [(true, true), (false, true), (false, true), (false, false), (false, false), (false, false)], "{titles:#?}");
         // the season-1 title and the spin-off are not this work
         for c in &l.candidates {
             if c.release.title.contains("外传") || !c.release.title.contains("第二季") && !c.release.title.contains("2nd") {

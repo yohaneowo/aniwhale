@@ -92,8 +92,7 @@ impl Server {
 
     /// The URL mpv plays (the name is only for display).
     pub fn url(&self, torrent: usize, file: usize, name: &str) -> String {
-        let safe: String =
-            name.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c.to_string() } else { "_".into() }).collect::<String>().chars().take(80).collect();
+        let safe: String = name.chars().take(80).map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
         format!("http://{}/{}/{torrent}/{file}/{safe}", self.addr, self.token)
     }
 
@@ -116,7 +115,7 @@ struct Head {
     range: Option<String>,
 }
 
-async fn read_head(sock: &mut TcpStream) -> Option<Head> {
+async fn read_head(sock: &mut (impl AsyncRead + Unpin)) -> Option<Head> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     loop {
@@ -137,7 +136,7 @@ async fn read_head(sock: &mut TcpStream) -> Option<Head> {
     let mut first = lines.next()?.split_whitespace();
     let (method, target) = (first.next()?.to_string(), first.next()?.to_string());
     let mut head = Head { method, target, host: None, range: None };
-    for l in lines {
+    for l in lines.take_while(|line| !line.is_empty()) {
         let Some((k, v)) = l.split_once(':') else { continue };
         match k.trim().to_ascii_lowercase().as_str() {
             "host" => head.host = Some(v.trim().to_string()),
@@ -252,6 +251,14 @@ mod tests {
     fn path_of(server: &Server, t: usize, f: usize) -> String {
         let u = server.url(t, f, "ep01.mkv");
         u.splitn(4, '/').nth(3).map(|p| format!("/{p}")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn pipelined_request_cannot_change_the_first_host_or_range() {
+        let mut requests = &b"GET /one HTTP/1.1\r\nHost: first\r\nRange: bytes=0-9\r\n\r\nGET /two HTTP/1.1\r\nHost: second\r\nRange: bytes=10-19\r\n\r\n"[..];
+        let head = read_head(&mut requests).await.unwrap();
+        assert_eq!(head.host.as_deref(), Some("first"));
+        assert_eq!(head.range.as_deref(), Some("bytes=0-9"));
     }
 
     #[test]

@@ -10,7 +10,6 @@ use anime_core::gate::{self, MEDIA_BUSY};
 use anime_core::media::{self, NewBtItem};
 use anime_core::store;
 use common::*;
-use std::path::Path;
 use std::time::Duration;
 
 /// While a media command holds the admission (here: between its check and
@@ -95,5 +94,4 @@ fn h08_a_session_a_crash_left_does_not_block_media_commands() {
     let _a = gate::admit_media(&w.db, Duration::ZERO).unwrap();
     assert!(!gate::sending(&w.db).unwrap());
     assert_eq!(store::get_plan(&w.db, p.id).unwrap().status, "interrupted");
-    let _ = Path::new("");
 }

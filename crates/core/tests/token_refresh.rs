@@ -11,7 +11,8 @@ use anime_core::trakt::auth::{Token, REFRESH_REFUSED};
 use anime_core::trakt::{Trakt, TOKEN_KEY};
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 const DAY: i64 = 86_400;
 const WEEK: i64 = 7 * DAY;
@@ -111,13 +112,18 @@ fn saved(store: &MemoryStore) -> Token {
 }
 
 /// Trakt answering the token request slowly (the refresh is in flight).
-struct Slow(Arc<FakeTrakt>);
+struct Slow {
+    fake: Arc<FakeTrakt>,
+    started: mpsc::Sender<mpsc::Sender<()>>,
+}
 impl Http for Slow {
     fn send(&self, req: &Request) -> Result<Response> {
         if req.url.ends_with("/oauth/token") {
-            std::thread::sleep(std::time::Duration::from_millis(600));
+            let (release, wait) = mpsc::channel();
+            self.started.send(release)?;
+            wait.recv_timeout(Duration::from_secs(10))?;
         }
-        self.0.send(req)
+        self.fake.send(req)
     }
 }
 
@@ -128,15 +134,27 @@ impl Http for Slow {
 fn m02_a_late_refresh_does_not_undo_a_logout() {
     let fake = FakeTrakt::new("AT-0", "RT-0");
     let store = stored(now() - 6 * DAY - 3600, "AT-0", "RT-0");
-    let slow = Arc::new(Slow(fake.clone()));
+    let (started, in_flight) = mpsc::channel();
+    let slow = Arc::new(Slow { fake: fake.clone(), started });
     let reader = Trakt::new(slow.clone(), store.clone(), "cid", REDIRECT).unpaced();
     let settings = Trakt::new(slow, store.clone(), "cid", REDIRECT).unpaced();
+    let (logging_out, started_logout) = mpsc::channel();
     std::thread::scope(|s| {
         let r = s.spawn(|| reader.get("/users/settings", true));
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        settings.logout().unwrap();
-        let _ = r.join().unwrap();
+        let release = in_flight.recv_timeout(Duration::from_secs(10)).expect("refresh never started");
+        let logout = s.spawn(|| {
+            logging_out.send(()).unwrap();
+            settings.logout()
+        });
+        started_logout.recv_timeout(Duration::from_secs(10)).expect("logout never started");
+        release.send(()).unwrap();
+        r.join().unwrap().expect("the signed-in read used the renewed token");
+        logout.join().unwrap().unwrap();
     });
+    assert_eq!(fake.token_posts().len(), 1);
+    assert_eq!(fake.st.lock().unwrap().generation, 1);
+    let revoke = fake.requests().into_iter().find(|r| r.url.ends_with("/oauth/revoke")).expect("logout revoked the renewed token");
+    assert_eq!(revoke.body.unwrap()["token"], "AT-1");
     assert!(store.get(TOKEN_KEY).unwrap().is_none(), "logged out stays logged out");
     assert!(!settings.logged_in());
 }

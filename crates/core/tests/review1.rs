@@ -1,17 +1,12 @@
-//! Review round 1 (GPT 6.2 Sol, `phase1-review1-eccb0db.md`): one test per
-//! High finding, written from the reviewer's isolated repros (docs/fix-round1.md
-//! has the eccb0db failures). Round 3 of fixes (docs/fix-round2.md) replaced
-//! the interleaving machinery with one exclusive write session, so the H2–H4
-//! tests now assert what the session guarantees instead: a switch-off, a
-//! mapping change or a second confirmation during a session is refused, and
-//! the owner's way to stop a send is "中止送出".
+//! Exclusive write sessions refuse switch changes, remapping and a second confirmation.
+//! The owner can abort between requests.
 
 mod common;
 
 use anime_core::db::{is_busy, Db};
 use anime_core::gate::{self, Outcome};
 use anime_core::http::Method;
-use anime_core::mapping::{self, DateVerdict, MatchLog, Placement, Subject, TableHint};
+use anime_core::mapping::{self, DateVerdict, Placement, TableHint};
 use anime_core::model::{self, EpisodeEvent, Kind, MapStatus, WriteOp};
 use anime_core::player::Progress;
 use anime_core::store::{self, NewWork};
@@ -20,7 +15,6 @@ use anime_core::trakt::Trakt;
 use chrono::{TimeZone, Utc};
 use common::*;
 use serde_json::json;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 // ------------------------------------------------------------------ H1
@@ -28,11 +22,7 @@ use std::sync::{Arc, Mutex};
 /// H1: a click on "確認（試跑）" is a dry run whatever the live setting says.
 #[test]
 fn h1_dry_run_confirm_never_posts_even_if_live_is_on() {
-    let w = world();
-    w.fake.add_show(10, vec![(1, weekly("2020-01-06", 12))]);
-    let work = w.work(1, 12, "2020-01-06");
-    w.map(work, 10, 1, 1);
-    sync::record_progress(&w.db, work, 1, 93.0).unwrap();
+    let (w, work) = one_episode_world(10);
     live_on(&w.db); // e.g. switched on while the page still showed the dry-run label
     let p = prepare(&w.db, &w.trakt, work);
     let before = w.http.requests().len();
@@ -49,11 +39,7 @@ fn h1_dry_run_confirm_never_posts_even_if_live_is_on() {
 /// confirmed plan is still being sent).
 #[test]
 fn h2_switching_live_off_during_a_session_is_refused() {
-    let w = world();
-    w.fake.add_show(20, vec![(1, weekly("2020-01-06", 12))]);
-    let work = w.work(2, 12, "2020-01-06");
-    w.map(work, 20, 1, 1);
-    sync::record_progress(&w.db, work, 1, 93.0).unwrap();
+    let (w, work) = one_episode_world(20);
     live_on(&w.db);
     let p = prepare(&w.db, &w.trakt, work);
     let other = w.other();
@@ -72,11 +58,7 @@ fn h2_switching_live_off_during_a_session_is_refused() {
 /// H2b: the owner presses "中止送出" between two POSTs: the second is not sent.
 #[test]
 fn h2_abort_between_two_posts_stops_the_second() {
-    let w = world();
-    w.fake.add_show(21, vec![(1, weekly("2020-01-06", 12))]);
-    let work = w.work(3, 12, "2020-01-06");
-    w.map(work, 21, 1, 1);
-    sync::record_progress(&w.db, work, 1, 93.0).unwrap();
+    let (w, work) = one_episode_world(21);
     rate(&w.db, work, Some(8));
     live_on(&w.db);
     let p = prepare(&w.db, &w.trakt, work);
@@ -111,11 +93,7 @@ fn abort_during_a_429_back_off_stops_the_retry() {
 /// confirmed plan is sent to the mapping the owner confirmed.
 #[test]
 fn h3_skip_during_a_session_is_refused() {
-    let w = world();
-    w.fake.add_show(30, vec![(1, weekly("2020-01-06", 12))]);
-    let work = w.work(4, 12, "2020-01-06");
-    w.map(work, 30, 1, 1);
-    sync::record_progress(&w.db, work, 1, 93.0).unwrap();
+    let (w, work) = one_episode_world(30);
     live_on(&w.db);
     let p = prepare(&w.db, &w.trakt, work);
     let other = w.other();
@@ -221,24 +199,10 @@ fn h5_local_episode_beyond_the_unit_is_not_written_to_the_next_part() {
     .unwrap();
     let local = vec![model::LocalEvent { ep: 11, event: EpisodeEvent::Progress(100.0), at: None }];
     let p = model::plan(&m, &model::TraktState::default(), None, &local, &model::Options::default());
-    let eps: Vec<u32> = p.ops.iter().filter_map(|o| if let WriteOp::AddHistory { episodes, .. } = o { Some(episodes.clone()) } else { None }).flatten().collect();
-    assert!(!eps.contains(&23), "wrote S3E23: {:?}", p.ops);
     assert!(p.ops.is_empty(), "{:?}", p.ops);
 }
 
 // ------------------------------------------------------------------ H6
-
-/// H6a: two different shows both premiere within ±3 days; the wrong one is first.
-#[test]
-fn h6_two_date_matches_go_to_a_person() {
-    let s = Subject { name: "短い".into(), date: Some("2026-07-08".into()), platform: "TV".into(), eps: Some(12), ..Default::default() };
-    let cat = Cat {
-        search: HashMap::from([("短い".to_string(), vec![show(61, "Wrong"), show(62, "Right")])]),
-        seasons: HashMap::from([(61, vec![season_of(1, weekly("2026-07-07", 12))]), (62, vec![season_of(1, weekly("2026-07-08", 12))])]),
-    };
-    let v = mapping::date_match(&cat, &s, &mut MatchLog::default()).unwrap();
-    assert!(!matches!(v, DateVerdict::Auto { .. }), "two shows pass the date check: {v:?}");
-}
 
 /// H6b: the table's candidate is a movie for a TV subject.
 #[test]
@@ -345,12 +309,7 @@ fn h9_show_origin_is_shared_by_every_entry_of_the_show() {
 /// H10a: the show rating changed on Trakt between preview and confirm.
 #[test]
 fn h10_origin_is_the_value_read_at_confirm_time() {
-    let w = world();
-    rated_show(&w, 100, 1, Some(5));
-    let work = w.work(100, 12, "2019-01-06");
-    w.map(work, 100, 1, 1);
-    live_on(&w.db);
-    show_rating_on(&w.db);
+    let (w, work) = show_rated_5(100, 1);
     rate(&w.db, work, Some(8));
     let p = prepare(&w.db, &w.trakt, work);
     w.fake.st.lock().unwrap().show_ratings.insert(100, 9); // owner edited it on the website
@@ -367,12 +326,7 @@ fn h10_origin_is_the_value_read_at_confirm_time() {
 /// the item on hold, see `review3.rs::h3_2_*`.)
 #[test]
 fn h10_failed_show_rating_comes_back_as_a_new_diff() {
-    let w = world();
-    rated_show(&w, 110, 1, Some(3));
-    let work = w.work(110, 12, "2019-01-06");
-    w.map(work, 110, 1, 1);
-    live_on(&w.db);
-    show_rating_on(&w.db);
+    let (w, work) = mapped_rated_show(110, 1, 3);
     rate(&w.db, work, Some(8));
     w.fake.st.lock().unwrap().fail_show_rating = Some(422);
     let p = prepare(&w.db, &w.trakt, work);

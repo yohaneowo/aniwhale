@@ -15,7 +15,7 @@ import { MiniPlayer } from "@/components/mini-player";
 import { VideoArea } from "@/components/video-area";
 import { endedNotice, startedNotice, useNotice } from "@/lib/notice";
 import type { NowPlaying, NowSnapshot, PlayStarted } from "@/lib/media-types";
-import { playStartedIsCurrent } from "@/lib/theater-identity";
+import { identityChanged, playStartedIsCurrent } from "@/lib/theater-identity";
 import { nowSync } from "@/lib/now-playing-sync";
 import { playerLayout } from "@/lib/player-view";
 import { LibraryPage } from "@/pages/library";
@@ -26,7 +26,6 @@ import { SettingsPage } from "@/pages/settings";
 import { ShelfPage } from "@/pages/shelf";
 import { StatsPage } from "@/pages/stats";
 import { WorkPage } from "@/pages/work";
-import { identityChanged } from "@/lib/theater-identity";
 
 const NAV: { page: Page; label: string; icon: typeof BookMarkedIcon }[] = [
   { page: "shelf", label: "書架", icon: BookMarkedIcon },
@@ -35,7 +34,6 @@ const NAV: { page: Page; label: string; icon: typeof BookMarkedIcon }[] = [
   { page: "cache", label: "快取", icon: DownloadIcon },
   // phase 3a: the video plays here, inside the app's window
   { page: "playing", label: "正在播放", icon: PlayIcon },
-  // phase 3b: the statistics dashboard
   { page: "stats", label: "統計", icon: BarChart3Icon },
   { page: "plans", label: "待確認寫入", icon: SendIcon },
   // phase 3c: member mode (yohaneowo.com), on top of everything above
@@ -127,7 +125,6 @@ export function App() {
       });
       // phase 3d (review H4): the 放映廳's identity changed: everything of the one before goes
       listen<number>("theater-identity", (event) => identityChanged(event.payload));
-      // phase 3a: 播放 pressed again for what plays: the page is 正在播放
       listen("show-now-playing", () => {
         go({ page: "playing" });
         refreshNow();
@@ -164,7 +161,6 @@ export function App() {
     }
     setToast(startedNotice(r));
     refreshNow();
-    // phase 3a: the video is on the 正在播放 page
     go({ page: "playing" });
   }, [setToast, refreshNow, go]);
 

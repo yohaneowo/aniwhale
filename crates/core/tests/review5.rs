@@ -1,124 +1,16 @@
-//! Review round 5 (`phase1-verify2-96038bb.md`): the show-rating origin.
-//! Every state change of an origin belongs to one request (account + Trakt
-//! show + request id); only that request's answer, its read-back or the
-//! owner's release of its own hold may move it. Origins and holds left by an
-//! older version are rebuilt from what their journal proves, the rest is
-//! marked 無法核實 for the owner (docs/fix-round3.md §11).
-//!
-//! `old_*` tests start from a database file made by the real migrations of
-//! version 2, 3 or 4, with rows as that version wrote them. Every test uses
-//! only APIs that also exist at 96038bb, so the same file shows which fail
-//! there.
+//! A show-rating origin belongs to one account, show and request.
+//! Only its answer, read-back or hold release may settle it.
 
 mod common;
 
 use anime_core::db::Db;
-use anime_core::http::{json_response, Http, Method, Request, Response};
+use anime_core::http::{Http, Method, Request, Response};
 use anime_core::model::ShowOrigin;
-use anime_core::secrets::MemoryStore;
-use anime_core::sync::{self, Prepared};
+use anime_core::sync;
 use anime_core::trakt::Trakt;
 use anime_core::{gate, store};
 use common::*;
-use serde_json::json;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-
-// ------------------------------------------------------------------ helpers
-
-/// What happens to the first POST that sets the show rating to the value.
-#[derive(Clone, Copy)]
-enum Act {
-    /// Trakt answers this status and stores nothing
-    Fail(u16),
-    /// Trakt stores it, then the reply is lost
-    LoseReply,
-    /// a 201 whose body cannot be read (cut off); Trakt stored nothing
-    Unreadable201,
-}
-
-struct OnShowRating {
-    fake: Arc<Fake>,
-    value: u64,
-    act: Act,
-    once: AtomicBool,
-}
-
-impl Http for OnShowRating {
-    fn send(&self, r: &Request) -> anyhow::Result<Response> {
-        let body = r.body.clone().unwrap_or_default();
-        let hit = r.method == Method::Post
-            && r.url.ends_with("/sync/ratings")
-            && body["shows"][0].get("seasons").is_none()
-            && body["shows"][0]["rating"].as_u64() == Some(self.value)
-            && self.once.swap(false, Ordering::SeqCst);
-        if !hit {
-            return Ok(self.fake.answer(r));
-        }
-        match self.act {
-            Act::Fail(code) => Ok(json_response(code, json!({"error": "fake"}))),
-            Act::LoseReply => {
-                self.fake.answer(r);
-                anyhow::bail!("connection reset (fake: reply lost after Trakt stored the write)")
-            }
-            Act::Unreadable201 => Ok(Response { status: 201, headers: vec![], body: r#"{"not_found":{"shows":["#.into() }),
-        }
-    }
-}
-
-fn client(fake: &Arc<Fake>, secrets: &Arc<MemoryStore>, value: u64, act: Act) -> Trakt {
-    Trakt::new(Arc::new(OnShowRating { fake: fake.clone(), value, act, once: AtomicBool::new(true) }), secrets.clone(), "cid", "").unpaced()
-}
-
-fn on_show_rating(w: &World, value: u64, act: Act) -> Trakt {
-    client(&w.fake, &w.secrets, value, act)
-}
-
-/// Prepare and live-confirm whatever the work needs now, if anything.
-fn try_sync(db: &Db, t: &Trakt, work: i64) {
-    if let Prepared::Plan { plan } = sync::prepare_plan(db, t, work).unwrap() {
-        let _ = gate::confirm_live(db, t, plan.id, &plan.hash);
-    }
-}
-
-fn show_hold(db: &Db, show: u64) -> Option<store::Hold> {
-    store::holds(db).unwrap().into_iter().find(|h| h.item == "rating:show" && h.trakt_id == show)
-}
-
-/// The owner checked Trakt, found the show rating is not there, and pressed
-/// "重新開放寫入" on it.
-fn release_show(db: &Db, show: u64) {
-    let h = show_hold(db, show).unwrap_or_else(|| panic!("show {show} has a show-rating hold"));
-    gate::release_hold(db, h.id).unwrap();
-}
-
-/// A one-season (or more) show rated 5 on Trakt, mapped, both writes on.
-fn show_rated_5(id: u64, seasons: u32) -> (World, i64) {
-    let w = world();
-    rated_show(&w, id, seasons, Some(5));
-    let work = w.work(id as i64, 12, "2019-01-06");
-    w.map(work, id, 1, 1);
-    live_on(&w.db);
-    show_rating_on(&w.db);
-    (w, work)
-}
-
-/// The next round: the owner sets 7 on the website, rates S1 9 in the app
-/// (the app's first real overwrite this round), then removes it. The
-/// restore must put back 7.
-fn next_round_restores_7(w: &World, db: &Db, work: i64, show: u64) {
-    w.fake.st.lock().unwrap().show_ratings.insert(show, 7);
-    rate(db, work, Some(9));
-    try_sync(db, &w.trakt, work);
-    assert_eq!(w.fake.show_rating(show), Some(9), "this round's first overwrite");
-    rate(db, work, None);
-    try_sync(db, &w.trakt, work);
-    assert_eq!(w.fake.show_rating(show), Some(7), "7 was there right before this round's first overwrite");
-}
-
-// ------------------------------------------------------------------ the 2 Highs of round 4, across the upgrade
-
-// ------------------------------------------------------------------ H1
 
 // ------------------------------------------------------------------ H2
 
@@ -219,7 +111,7 @@ fn h4_a_read_back_taken_before_a_restore_does_not_settle_it() {
     let window_two: Hook = Box::new(move || {
         fake.st.lock().unwrap().show_ratings.insert(891, 8);
         let db = Db::open(&path).unwrap();
-        let t = client(&fake, &secrets, 5, Act::Fail(503));
+        let t = show_rating_client(&fake, &secrets, 5, Act::Fail(503));
         try_sync(&db, &t, work);
     });
     let one = Trakt::new(Arc::new(AfterShowRatings { fake: w.fake.clone(), hook: Mutex::new(Some(window_two)) }), w.secrets.clone(), "cid", "").unpaced();

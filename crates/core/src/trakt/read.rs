@@ -72,8 +72,7 @@ impl Trakt {
     }
 
     pub fn lookup_tmdb(&self, tmdb_id: u64, kind: Kind) -> Result<Vec<Candidate>> {
-        let t = if kind == Kind::Movie { "movie" } else { "show" };
-        Ok(parse_search(&self.get(&format!("/search/tmdb/{tmdb_id}?type={t}&extended=full"), false)?).into_iter().filter(|c| c.kind == kind).collect())
+        Ok(parse_search(&self.get(&format!("/search/tmdb/{tmdb_id}?type={}&extended=full", kind.as_str()), false)?).into_iter().filter(|c| c.kind == kind).collect())
     }
 
     pub fn show_seasons(&self, show_id: u64) -> Result<Vec<Season>> {
@@ -131,7 +130,8 @@ impl Trakt {
 
     pub fn movie_watched(&self, movie_id: u64) -> Result<bool> {
         let v = self.get(&format!("/sync/history/movies/{movie_id}?limit=1"), true)?;
-        Ok(v.as_array().is_some_and(|a| !a.is_empty()))
+        let Value::Array(history) = v else { bail!("Trakt 電影觀看紀錄不是清單，停止規劃") };
+        Ok(!history.is_empty())
     }
 
     /// A list endpoint, every page (the watchlist is paginated, review M1).
@@ -282,16 +282,30 @@ mod tests {
     use super::*;
     use crate::http::{json_response, Method, Recorder};
     use crate::model::MapStatus;
-    use crate::secrets::{MemoryStore, SecretStore};
+    use crate::trakt::logged_in_client as logged_in;
     use serde_json::json;
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    fn logged_in(http: Arc<Recorder>) -> Trakt {
-        let store = Arc::new(MemoryStore::default());
-        let tok = json!({"access_token": "AT", "refresh_token": "RT", "created_at": chrono::Utc::now().timestamp(), "expires_in": 7776000});
-        store.set(super::super::TOKEN_KEY, &tok.to_string()).unwrap();
-        Trakt::new(http, store, "cid", "").unpaced()
+    #[test]
+    fn movie_history_requires_an_array() {
+        for (body, expected) in [(json!([]), Some(false)), (json!([{}]), Some(true)), (json!({}), None), (Value::Null, None)] {
+            let t = logged_in(Arc::new(Recorder::new(move |_| json_response(200, body.clone()))));
+            assert_eq!(t.movie_watched(42).ok(), expected);
+        }
+    }
+
+    #[test]
+    fn a_changed_page_count_cannot_make_a_partial_list_complete() {
+        for later in ["2", "4"] {
+            let t = logged_in(Arc::new(Recorder::new(move |req| {
+                let mut resp = json_response(200, json!([]));
+                let count = if req.url.contains("page=1&") { "3" } else { later };
+                resp.headers.push(("X-Pagination-Page-Count".into(), count.into()));
+                resp
+            })));
+            assert!(t.get_all("/list", false).is_err());
+        }
     }
 
     #[test]
@@ -500,10 +514,8 @@ mod tests {
         for last in [json!([]), json!({})] {
             let bad_page = !last.is_array();
             let http = Arc::new(Recorder::new(move |r| {
-                if r.url.contains("page=2") {
-                    return json_response(200, last.clone());
-                }
-                let mut resp = json_response(200, json!([{"episode":{"season":2}}]));
+                let body = if r.url.contains("page=2") { last.clone() } else { json!([{"episode":{"season":2}}]) };
+                let mut resp = json_response(200, body);
                 resp.headers.push(("X-Pagination-Page-Count".into(), "2".into()));
                 resp
             }));

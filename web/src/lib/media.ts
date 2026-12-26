@@ -95,18 +95,19 @@ export const RECHECK_GAP_MS = 10_000;
  * a second press for the same video within `gapMs` does not.
  */
 export function recheckGate(gapMs = RECHECK_GAP_MS) {
-  const last = new Map<string, number>();
+  const deadlines = new Map<string, number>();
+  const cooling = (key: string, now: number) => now < (deadlines.get(key) ?? -Infinity);
   return {
+    cooling,
     take(key: string, now: number): boolean {
-      const t = last.get(key);
-      if (t !== undefined && now - t < gapMs) return false;
-      last.set(key, now);
+      if (cooling(key, now)) return false;
+      for (const [k, until] of deadlines) if (until <= now) deadlines.delete(k);
+      deadlines.set(key, now + gapMs);
       return true;
     },
   };
 }
 
-/** What 重新比對 found. */
 export function recheckMessage(r: DanmakuRecheckRow | null): string {
   switch (r?.state) {
     case "matched":
@@ -159,7 +160,6 @@ export function btPlayBlocked(btEnabled: boolean, locked: boolean): string | nul
   return null;
 }
 
-/** The message after deleting a cached episode (H07). */
 export function cacheDeletionMessage(d: CacheDeletion): string {
   if (d.shared) return "已刪除這一集；同一個種子的檔案還有別的項目在用，留著。";
   if (d.pending > 0) return "已刪除這一集；有檔案正被別的程式開著，之後會再刪。";

@@ -1,5 +1,5 @@
 import { invokeCommand as call } from "@/lib/api";
-import type { DrawFilters, Flush, MemberCalendar, MemberQueue, MemberStatus, PickCard, PickProgress, PicksView, Quota } from "@/lib/member-types";
+import type { DrawFilters, Flush, MemberCalendar, MemberQueue, MemberStatus, PickCard, PicksView, Quota } from "@/lib/member-types";
 
 // Member mode (phase 3c). None of these commands writes Trakt: member_draw spends one of the
 // website's shared daily picks (admin's rules, may grant owo there); member_login keeps the
@@ -19,7 +19,6 @@ export const memberApi = {
   calendar: (start: string | null, days: number, refresh = false) => call<MemberCalendar>("member_calendar", { start, days, lang: "zh", refresh }),
   picks: () => call<PicksView>("member_picks"),
   draw: (filters: DrawFilters) => call<PickCard>("member_draw", { filters }),
-  pickProgress: () => call<PickProgress>("member_pick_progress"),
   watchQueue: () => call<MemberQueue>("member_watch_queue"),
   // 立刻重送: one round now, the waits ignored once
   flushWatches: () => call<Flush>("member_flush_watches"),
@@ -36,7 +35,6 @@ export function identityKey(s: Pick<MemberStatus, "logged_in" | "site_base" | "a
   return `${s.site_base}|${s.admin_base ?? ""}|${s.token_set ?? `hint:${s.token_hint ?? ""}`}`;
 }
 
-/** The quota as the picks view says it. */
 export function quotaOfView(v: Pick<PicksView, "quota" | "remaining_today" | "bonus">): Quota {
   return { quota: v.quota, remaining_today: v.remaining_today, bonus: v.bonus };
 }
@@ -49,18 +47,11 @@ export function quotaOfCard(c: Pick<PickCard, "remaining_today" | "bonus_left">,
 /** The round did not start: another round of the queue (the background sender) is sending (fix 3). */
 export const ROUND_RUNNING = "member-round-running";
 
-/** What 立刻重送 reports, in one line. */
 export function flushLine(r: Flush): string {
   if (r.stopped_on === ROUND_RUNNING) {
     return "正在送：背景那一輪還沒結束，這次沒有另外送；等它送完再按一次";
   }
   return `重送：送出 ${r.sent} 筆，伺服器已有 ${r.duplicates} 筆，待重送 ${r.retried} 筆，放棄 ${r.dropped} 筆${r.held ? `，${r.held} 筆是別的身分的、暫停` : ""}${r.stopped_on ? `（停在 ${r.stopped_on}）` : ""}`;
-}
-
-/** The app's own error codes end the message in brackets: "…（member-daily-limit）". */
-export function memberErrorCode(message: string): string | null {
-  const m = message.match(/（(member-[a-z-]+)）/);
-  return m ? m[1] : null;
 }
 
 /** AniList's genres (the draw's `genre` filter), English as the API takes them. */

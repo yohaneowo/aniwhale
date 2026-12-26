@@ -1,6 +1,4 @@
-//! Phase 3a (owner 2026-11-29): the seconds actually watched, kept per
-//! play in `watch_time` (schema version 2) for the statistics to come
-//! (phase 3b). Nothing shows them yet.
+//! Seconds actually watched per play, recorded in `watch_time` since schema version 2.
 //!
 //! What is counted is [`crate::player::Progress::watched_sec`]: the
 //! position moving forward while mpv played — paused time and seeks add

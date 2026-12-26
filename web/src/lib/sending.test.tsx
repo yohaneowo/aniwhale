@@ -5,29 +5,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { PlanCard } from "@/components/plan-card";
 import { SendingBanner } from "@/components/sending-banner";
 import { api, setInvoker } from "@/lib/api";
+import { record } from "@/test/invoker";
 import { confirmPlan } from "@/lib/confirm";
 import { isSending, setRemoteSending } from "@/lib/sending";
-import type { PlanView } from "@/lib/types";
+import { planView } from "@/lib/plan-fixtures";
 
-function view(manual: string[] = []): PlanView {
-  return {
-    work_name: "測試作品",
-    bodies: [],
-    plan: {
-      id: 9,
-      work_id: 1,
-      created_at: "2026-11-27T00:00:00Z",
-      status: "pending",
-      target: { kind: "show", trakt_id: 42, title: "Test" },
-      ops: [{ op: "set_season_rating", season: 1, value: 9 }],
-      notes: [],
-      manual,
-      hash: "0123456789abcdef",
-      result: null,
-      decided_at: null,
-    },
-  };
-}
+const view = (manual: string[] = []) => planView({ ops: [{ op: "set_season_rating", season: 1, value: 9 }], manual });
 
 afterEach(() => {
   setRemoteSending(false);
@@ -69,11 +52,7 @@ describe("the app is locked while sending", () => {
   });
 
   it("中止送出 and 重新開放寫入 have their own commands", async () => {
-    const calls: { cmd: string; args?: Record<string, unknown> }[] = [];
-    setInvoker(async <T,>(cmd: string, args?: Record<string, unknown>) => {
-      calls.push({ cmd, args });
-      return true as T;
-    });
+    const calls = record(true);
     await api.abortSend();
     await api.releaseHold(5);
     expect(calls).toEqual([{ cmd: "abort_send", args: undefined }, { cmd: "release_hold", args: { id: 5 } }]);
@@ -90,11 +69,7 @@ describe("show rating off (default)", () => {
 
 describe("mapping confirmation (2H8)", () => {
   it("sends the version of the mapping the page shows", async () => {
-    const calls: { cmd: string; args?: Record<string, unknown> }[] = [];
-    setInvoker(async <T,>(cmd: string, args?: Record<string, unknown>) => {
-      calls.push({ cmd, args });
-      return undefined as T;
-    });
+    const calls = record(undefined);
     await api.confirmMapping(3, 7);
     expect(calls).toEqual([{ cmd: "confirm_mapping", args: { workId: 3, version: 7 } }]);
   });

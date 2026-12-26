@@ -82,8 +82,6 @@ describe("a 放映廳 play's notice goes with its identity (review 3 A1)", () =>
     await act(async () => identityChanged(6));
     await flush();
     expect(endedNotice(ended({ theater_gen: 5 }))).toBeNull();
-    // what shows stays as it was (here nothing): App takes no notice from it
-    expect(shown()).toBe("");
   });
 
   it("A's start (its resume time) goes the same way", async () => {

@@ -16,29 +16,8 @@ import {
   recheckGate,
   recheckMessage,
 } from "@/lib/media";
-import type { NowPlaying, PlayStarted } from "@/lib/media-types";
-import { cand, list } from "@/lib/media-fixtures";
-
-const now = (over: Partial<NowPlaying> = {}): NowPlaying => ({
-  id: 1,
-  title: "A 第 5 集",
-  source: "bt",
-  media_key: "abc:1",
-  danmaku: "matched",
-  danmaku_note: null,
-  danmaku_loaded: true,
-  offset: 0,
-  shift: 0,
-  enabled: true,
-  shown: 120,
-  work_id: 7,
-  episode: 5,
-  paused: false,
-  position: null,
-  duration: null,
-  fullscreen: false,
-  ...over,
-});
+import type { PlayStarted } from "@/lib/media-types";
+import { cand, list, now } from "@/lib/media-fixtures";
 
 describe("media helpers", () => {
   it("formats sizes", () => {

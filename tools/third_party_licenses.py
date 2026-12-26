@@ -54,7 +54,17 @@ def rust():
                 todo.append(dep["pkg"])
     for i in seen - ours:
         p = packages[i]
-        yield f"{p['name']} {p['version']} (crates.io)", p["license"] or "see text", pathlib.Path(p["manifest_path"]).parent
+        folder = pathlib.Path(p["manifest_path"]).parent
+        source = p["source"]
+        if source is None:
+            path = folder.relative_to(ROOT).as_posix() if folder.is_relative_to(ROOT) else folder.name
+            if folder.parent == ROOT / "third_party" and p["name"] == "librqbit":
+                source = f"crates.io, modified locally in {path}"
+            else:
+                source = f"local path: {path}"
+        elif source == "registry+https://github.com/rust-lang/crates.io-index":
+            source = "crates.io"
+        yield f"{p['name']} {p['version']} ({source})", p["license"] or "see text", folder
 
 
 def npm():

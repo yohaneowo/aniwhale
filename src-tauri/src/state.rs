@@ -7,7 +7,7 @@ use anime_core::secrets::{CredentialManager, SecretStore};
 use anime_core::tables::{self, Tables};
 use anime_core::trakt::auth::LoginControl;
 use anime_core::trakt::{self, Pacer, Trakt};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -253,9 +253,9 @@ impl AppState {
         // a send that died with the last run: its plan becomes `interrupted`,
         // unanswered items go on hold, the app is unlocked (M6, 2M1)
         anime_core::gate::recover(&db)?;
-        // plays the last run could not end (a crash, or the database was
-        // locked while it closed): ended once, with their last progress (H06)
-        let recovered = anime_core::journal::recover(&db, &journal).unwrap_or_default();
+        // Recovery isolates malformed records and ends only those sessions
+        // without progress. I/O and database failures must remain retryable.
+        let recovered = anime_core::journal::recover(&db, &journal).context("復原上次播放紀錄失敗，請檢查資料夾和資料庫是否可讀寫後重試")?;
         let writer = Writer::start(journal);
         let cache_root = data_dir.join("bt-cache");
         // cache files whose removal failed last time (H08)
@@ -394,6 +394,40 @@ impl Inner {
 mod tests {
     use super::*;
 
+    #[test]
+    fn malformed_progress_does_not_block_startup() {
+        use anime_core::journal::{Entry, PlayKind};
+        use anime_core::secrets::MemoryStore;
+        let tmp = tempfile::tempdir().unwrap();
+        let open = || AppState::with(tmp.path().to_path_buf(), crate::testkit::offline, Arc::new(MemoryStore::default())).unwrap();
+        let st = open();
+        st.db().unwrap().conn.execute("INSERT INTO bt_plays(token,item_id,source,started_at) VALUES ('broken',1,'cache','now'),('valid',2,'bt','now')", []).unwrap();
+        let plays = st.journal().dir().to_path_buf();
+        st.journal()
+            .write(&Entry {
+                token: "valid".into(),
+                kind: PlayKind::Bt,
+                sample: anime_core::store::Sample { percent: Some(42.0), ..Default::default() },
+                ended: false,
+                item: None,
+                until_restart: false,
+            })
+            .unwrap();
+        std::fs::write(plays.join("broken.json"), b"{").unwrap();
+        drop(st);
+        let st = open();
+        assert_eq!(std::fs::read(plays.join("broken.json.bad")).unwrap(), b"{");
+        assert_eq!(st.db().unwrap().conn.query_row("SELECT count(*) FROM bt_plays", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        {
+            let plays = st.recovered.lock().unwrap();
+            assert_eq!(plays.len(), 2);
+            assert!(plays.iter().any(|p| p.token == "valid" && p.percent == Some(42.0)));
+            assert!(plays.iter().any(|p| p.token == "broken" && p.percent.is_none()));
+        }
+        drop(st);
+        assert!(open().recovered.lock().unwrap().is_empty());
+    }
+
     /// Fix 1, H2: only the normal data folder uses the normal service name.
     /// Another data folder gets its own (from its normalized path, or the
     /// explicit `ANIME_DESKTOP_SECRET_SERVICE`), and can never be given
@@ -437,12 +471,8 @@ mod tests {
         let derived = secret_service_for(Some(&dir), None).unwrap();
         for same in ["ANIME-DESKTOP", "Anime-Desktop", "anime-Desktop", " ANIME-DESKTOP ", "aNiMe-DeSkToP"] {
             for folder in [Some(dir.as_path()), None] {
-                let r = secret_service_for(folder, Some(same));
-                match &r {
-                    Ok(name) => assert!(!name.eq_ignore_ascii_case(SECRET_SERVICE), "{same} with folder {folder:?}: {name}"),
-                    Err(e) => assert!(e.to_string().contains("正式資料夾"), "{same}: {e}"),
-                }
-                assert!(r.is_err(), "{same}: every spelling of the normal name is refused, not just the exact one");
+                let e = secret_service_for(folder, Some(same)).unwrap_err();
+                assert!(e.to_string().contains("正式資料夾"), "{same} with folder {folder:?}: {e}");
             }
         }
         // whatever is accepted is a test store, never the normal name nor a folder's derived name (whatever its case)

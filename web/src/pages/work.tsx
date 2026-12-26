@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeftIcon, CheckIcon, FolderPlusIcon, PlayIcon, SearchIcon } from "lucide-react";
 import { PlanCard } from "@/components/plan-card";
 import { Badge } from "@/components/ui/badge";
@@ -100,8 +100,10 @@ export const WorkPage = memo(function WorkPage({
       const r = await f();
       if (typeof r === "string") setMsg(r);
       else if (ok) setMsg(ok);
+      return true;
     } catch (e) {
       setMsg(errorText(e));
+      return false;
     } finally {
       setBusy(false);
       load();
@@ -118,6 +120,7 @@ export const WorkPage = memo(function WorkPage({
       if (p.kind === "nothing_to_write") return `Trakt 上已經有了，不用寫。${p.notes.join(" ")}`;
       return p.reason;
     });
+  const pastPlans = d.plans.filter((p) => p.plan.status !== "pending");
   const pendingPlans = d.plans.filter((p) => p.plan.status === "pending");
 
   return (
@@ -166,7 +169,10 @@ export const WorkPage = memo(function WorkPage({
               variant="ghost"
               disabled={locked}
               onClick={() => {
-                if (window.confirm("從書架移除這部作品？（本機紀錄會一起刪掉，Trakt 不受影響）")) run(() => api.removeWork(w.id)).then(() => go({ page: "shelf" }));
+                if (!window.confirm("從書架移除這部作品？（本機紀錄會一起刪掉，Trakt 不受影響）")) return;
+                run(() => api.removeWork(w.id)).then((removed) => {
+                  if (removed) go({ page: "shelf" });
+                });
               }}
             >
               從書架移除
@@ -191,7 +197,7 @@ export const WorkPage = memo(function WorkPage({
         />
       ))}
 
-      <MappingCard detail={d} busy={locked} run={run} />
+      <MappingCard key={w.id} detail={d} busy={locked} run={run} />
 
       <Card>
         <CardHeader>
@@ -288,14 +294,12 @@ export const WorkPage = memo(function WorkPage({
         </CardContent>
       </Card>
 
-      {d.plans.filter((p) => p.plan.status !== "pending").length > 0 && (
+      {pastPlans.length > 0 && (
         <section className="flex flex-col gap-2">
           <h2 className="font-medium">這部作品的寫入紀錄</h2>
-          {d.plans
-            .filter((p) => p.plan.status !== "pending")
-            .map((v) => (
-              <PlanCard key={v.plan.id} view={v} liveWrite={liveWrite} />
-            ))}
+          {pastPlans.map((v) => (
+            <PlanCard key={v.plan.id} view={v} liveWrite={liveWrite} />
+          ))}
         </section>
       )}
     </div>
@@ -396,6 +400,19 @@ function MappingCard({ detail, busy, run }: { detail: WorkDetail; busy: boolean;
   const m = detail.mapping;
   const [query, setQuery] = useState(w.name);
   const [results, setResults] = useState<Candidate[] | null>(null);
+  const searchId = useRef(0);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const search = async () => {
+    const id = ++searchId.current;
+    setSearchError(null);
+    setResults(null);
+    try {
+      const matches = await api.traktSearch(query);
+      if (id === searchId.current) setResults(matches);
+    } catch (e) {
+      if (id === searchId.current) setSearchError(errorText(e));
+    }
+  };
   const [season, setSeason] = useState(m?.season ?? 1);
   const [start, setStart] = useState(m?.episode_start ?? 1);
   const status = m ? MAP_STATUS[m.status] : null;
@@ -442,11 +459,17 @@ function MappingCard({ detail, busy, run }: { detail: WorkDetail; busy: boolean;
           <summary className="cursor-pointer text-muted-foreground">手動指定 Trakt 條目</summary>
           <div className="mt-2 flex flex-col gap-2">
             <div className="flex gap-2">
-              <Input value={query} onChange={(e) => setQuery(e.target.value)} />
-              <Button size="sm" variant="outline" disabled={busy || !query} onClick={() => api.traktSearch(query).then(setResults).catch((e) => run(() => Promise.reject(e)))}>
+              <Input value={query} onChange={(e) => {
+                searchId.current++;
+                setQuery(e.target.value);
+                setResults(null);
+                setSearchError(null);
+              }} />
+              <Button size="sm" variant="outline" disabled={busy || !query} onClick={search}>
                 <SearchIcon /> 搜尋 Trakt
               </Button>
             </div>
+            {searchError && <p role="alert" className="text-destructive">{searchError}</p>}
             <div className="flex items-center gap-2">
               季
               <Input className="w-20" type="number" min={0} value={season} onChange={(e) => setSeason(Number(e.target.value))} />

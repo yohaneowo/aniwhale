@@ -1,7 +1,6 @@
-//! The editable scoring table (prototype `proto/parse/scoring.json` and the
-//! `score` function of `select.py`, ported as is). The weights are guesses
-//! until the owner fills the blind-choice form; the owner edits them in
-//! 設定 → 選源. The score only orders the list; it never starts anything.
+//! Editable release scoring ported from the prototype's `proto/parse/scoring.json`
+//! and `select.py`. Scores order releases and guide opt-in recommendations.
+//! Playback still requires a user action.
 
 use crate::parse::{Ep, Parsed};
 use anyhow::{bail, Result};
@@ -73,6 +72,25 @@ impl ScoringTable {
                 bail!("評分表的 tiers 有「{k}」，但 weights.tier 沒有它的分數");
             }
         }
+        // One weight at most from each group can contribute to a score.
+        // Bound both signs independently so partial sums also fit in i32.
+        let w = &t.weights;
+        let mut min = 0i64;
+        let mut max = 0i64;
+        let mut include = |weights: &[i32]| {
+            min += i64::from(weights.iter().copied().min().unwrap_or(0).min(0));
+            max += i64::from(weights.iter().copied().max().unwrap_or(0).max(0));
+        };
+        include(&[w.lang_match, w.lang_other_chinese, w.lang_unknown]);
+        include(&[w.soft_sub, w.hard_sub]);
+        include(&[w.bilingual_jpn]);
+        include(&[w.no_subtitle]);
+        include(&[w.batch]);
+        include(&w.resolution.values().copied().collect::<Vec<_>>());
+        include(&w.tier.values().copied().collect::<Vec<_>>());
+        if min < i64::from(i32::MIN) || max > i64::from(i32::MAX) {
+            bail!("評分表的權重加總可能超出整數範圍");
+        }
         Ok(t)
     }
 
@@ -119,7 +137,9 @@ impl ScoringTable {
             parts.push(("合集".into(), w.batch));
         }
         parts.retain(|(_, v)| *v != 0);
-        (parts.iter().map(|(_, v)| v).sum(), parts)
+        // Public fields can also be edited directly without from_json.
+        let total = parts.iter().map(|(_, v)| i64::from(*v)).sum::<i64>();
+        (total.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32, parts)
     }
 }
 
@@ -152,9 +172,22 @@ mod tests {
     }
 
     #[test]
-    fn the_owner_can_edit_it_and_bad_tables_are_refused() {
+    fn scores_outside_the_integer_range_are_refused_on_save_and_load() {
         let mut t = ScoringTable::default();
-        t.prefer_langs = vec!["cht".into()];
+        t.weights.lang_match = i32::MAX;
+        let parsed = parse("[Group] Show - 01 [1080p][CHS]");
+        assert_eq!(t.score(&parsed).0, i32::MAX);
+        for extreme in [i32::MAX, i32::MIN] {
+            t.weights.lang_match = extreme;
+            let json = serde_json::to_string(&t).unwrap();
+            assert!(ScoringTable::from_json(&json).is_err());
+            assert_eq!(ScoringTable::load(Some(&json)), ScoringTable::default());
+        }
+    }
+
+    #[test]
+    fn the_owner_can_edit_it_and_bad_tables_are_refused() {
+        let t = ScoringTable { prefer_langs: vec!["cht".into()], ..Default::default() };
         let json = serde_json::to_string(&t).unwrap();
         let back = ScoringTable::from_json(&json).unwrap();
         assert_eq!(back.prefer_langs, vec!["cht"]);

@@ -1,58 +1,23 @@
-//! Phase 2A fix 5 (the last change, owner 2026-11-29): the three things it
-//! does, through the app's own code with the stand-in mpv
-//! (`crate::testkit`). The original tests failed on f5719db
-//! (docs/phase2a-fix5.md §4). The shutdown test now shortens the disk timeout.
+//! Credential cleanup, concurrent starts and shutdown with the stand-in mpv.
+//! The shutdown test uses a shortened disk timeout.
 
 use crate::media_cmds;
-use crate::plays::{self, Active, Cause};
+use crate::plays::{self, tests::progress, Active, Cause};
 use crate::state::{AppState, SECRET_SERVICE};
-use crate::testkit::{self, mpv_for, stuck, wait};
+use crate::testkit::{self, cached, mpv_for, stuck, wait, work, HASH_A};
 use anime_core::danmaku::site;
 use anime_core::db::Db;
 use anime_core::gate;
 use anime_core::journal::PlayKind;
-use anime_core::media::{self, BtState, NewBtItem, PlaySource};
-use anime_core::player::Progress;
+use anime_core::media::{self, PlaySource};
 use anime_core::secrets::{CredentialManager, SecretStore};
 use anime_core::sources::rss;
-use anime_core::store::{self, NewWork};
+use anime_core::store;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const HASH_A: &str = "02767050e0be2fd4db9a2ad6c12416ac806ed6ed";
-
-fn work(db: &Db) -> i64 {
-    store::upsert_work(db, &NewWork { bgm_id: Some(7), name: "テスト".into(), eps: Some(12), ..Default::default() }).unwrap()
-}
-
 fn source_of(hash: &str) -> String {
     format!("magnet:?xt=urn:btih:{hash}")
-}
-
-/// A finished episode in the cache (as a play would have left it).
-fn cached(st: &AppState, db: &Db, w: i64, ep: u32, hash: &str) -> (i64, PathBuf) {
-    let it = media::upsert_bt_item(
-        db,
-        &st.cache_root,
-        &NewBtItem {
-            work_id: Some(w),
-            episode: Some(ep),
-            site: "feed".into(),
-            title: format!("[G] テスト - {ep:02}"),
-            parsed: serde_json::json!({}),
-            source_url: source_of(hash),
-            info_hash: Some(hash.into()),
-        },
-    )
-    .unwrap();
-    let dir = PathBuf::from(&it.dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let name = format!("ep{ep:02}.mkv");
-    std::fs::write(dir.join(&name), vec![1u8; 4096]).unwrap();
-    media::set_bt_file(db, it.id, hash, &dir, 0, &name, 4096).unwrap();
-    media::set_bt_progress(db, it.id, 4096, 0).unwrap();
-    media::set_bt_state(db, it.id, BtState::Complete, None).unwrap();
-    (it.id, dir.join(name))
 }
 
 /// A local file of the library (episode `ep`).
@@ -61,13 +26,6 @@ fn local(db: &Db, dir: &Path, ep: u32) -> (i64, PathBuf) {
     std::fs::write(&path, vec![2u8; 2048]).unwrap();
     let folder = store::add_folder(db, &dir.to_string_lossy(), None).unwrap();
     (store::upsert_file(db, folder, &path.to_string_lossy(), 2048, Some(ep), &serde_json::json!({})).unwrap(), path)
-}
-
-fn progress(pct: f64) -> Progress {
-    let mut p = Progress::default();
-    p.apply_line(&format!(r#"{{"event":"property-change","name":"percent-pos","data":{pct}}}"#));
-    p.apply_line(&format!(r#"{{"event":"property-change","name":"time-pos","data":{}}}"#, pct * 14.0));
-    p
 }
 
 // ------------------------------------------------------------------ 1. 清除登入資料 is gone
@@ -82,7 +40,7 @@ fn progress(pct: f64) -> Progress {
 #[test]
 fn fix5_1_the_clear_button_and_command_are_gone_and_the_names_to_remove_by_hand_are_listed() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
-    let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap_or_default();
+    let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap_or_else(|e| panic!("cannot read {p}: {e}"));
     let main = read("src-tauri/src/main.rs");
     assert!(main.contains("tauri::generate_handler!["), "main.rs read");
     assert!(!main.contains("clear_login_data"), "the command is still registered");
@@ -195,7 +153,7 @@ fn fix5_2_a_cache_item_or_a_source_has_one_play_at_a_time() {
             .collect();
         h.into_iter().map(|h| h.join().unwrap()).collect()
     });
-    println!("{{\"at_once\":{started:?},\"plays\":{}}}", st2.plays.all().len());
+    assert!(started.contains(&true), "neither simultaneous press succeeded");
     assert_eq!(st2.plays.all().len(), 1, "two plays of the same episode at once");
     plays::end_all_at_exit(&st2);
     drop(tmp2);

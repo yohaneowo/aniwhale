@@ -1,25 +1,19 @@
 import { renderToString } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { PlanCard } from "@/components/plan-card";
+import { planView } from "@/lib/plan-fixtures";
 import type { PlanView } from "@/lib/types";
 
 function view(status: PlanView["plan"]["status"], ops: PlanView["plan"]["ops"]): PlanView {
-  return {
-    work_name: "測試作品",
-    bodies: [{ path: "/sync/history", body: { shows: [{ ids: { trakt: 42 } }] } }],
-    plan: {
-      id: 9,
-      work_id: 1,
-      created_at: "2026-11-27T00:00:00Z",
+  return planView(
+    {
       status,
       target: { kind: "show", trakt_id: 42, title: "Test (2026)" },
       ops,
       notes: ["Bangumi 比 Trakt 這一季多 1 集：第 13–13 集當特典不寫（例外二）"],
-      hash: "0123456789abcdef",
-      result: null,
-      decided_at: null,
     },
-  };
+    [{ path: "/sync/history", body: { shows: [{ ids: { trakt: 42 } }] } }],
+  );
 }
 
 const noop = () => undefined;

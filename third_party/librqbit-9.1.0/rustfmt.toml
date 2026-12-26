@@ -1,0 +1,3 @@
+# Keep local patches in librqbit's upstream layout.
+max_width = 100
+use_small_heuristics = "Default"

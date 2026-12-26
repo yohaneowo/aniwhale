@@ -2,48 +2,18 @@ import { renderToString } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
 import { episodeLabel, groupByDay, MemberCalendarView } from "@/components/member-calendar";
 import { MemberLoginCard } from "@/components/member-login-card";
-import { cardQuotaLine, MemberPicks, owoLine, quotaExhausted, quotaLine } from "@/components/member-picks";
+import { cardQuotaLine, MemberPicks, owoLine, quotaLine } from "@/components/member-picks";
 import { MemberWatches, watchLine } from "@/components/member-watches";
 import { setInvoker } from "@/lib/api";
-import { flushLine, identityKey, memberApi, memberErrorCode, quotaOfCard, quotaOfView, ROUND_RUNNING, shiftDate } from "@/lib/member";
-import type { CalendarItem, MemberCalendar, MemberQueue, MemberStatus, PickCard, PicksView } from "@/lib/member-types";
+import { record } from "@/test/invoker";
+import { flushLine, identityKey, memberApi, quotaOfCard, quotaOfView, ROUND_RUNNING, shiftDate } from "@/lib/member";
+import type { CalendarItem, MemberCalendar, MemberStatus, PickCard, PicksView } from "@/lib/member-types";
+import { queue, status } from "@/lib/member-fixtures";
+import { button } from "@/test/button";
 import { loginDone, notifyLine, signedInLine } from "@/pages/member";
 
 const noop = () => undefined;
 const render = (el: React.ReactElement) => renderToString(el).replaceAll("<!-- -->", "");
-/** the opening tag of the button with this label */
-const button = (html: string, label: string) => {
-  const end = html.indexOf(`>${label}</button>`);
-  expect(end, label).toBeGreaterThan(-1);
-  return html.slice(html.lastIndexOf("<button", end), end);
-};
-
-const queue = (over: Partial<MemberQueue> = {}): MemberQueue => ({ pending: 0, held: 0, last_sent_at: null, last_error: null, last_error_at: null, items: [], ...over });
-
-const status = (over: Partial<MemberStatus> = {}): MemberStatus => ({
-  site_base: "https://yohaneowo.com",
-  admin_base: "https://admin.yohaneowo.com",
-  admin_base_saved: false,
-  admin_fixed: true,
-  admin_rebind: false,
-  logged_in: false,
-  login_pending: false,
-  token_hint: null,
-  token_set: null,
-  label: null,
-  local_test: false,
-  display_name: null,
-  member_trakt: null,
-  local_trakt: null,
-  notify: null,
-  notify_note: null,
-  account: null,
-  error: null,
-  error_code: null,
-  queue: queue(),
-  ...over,
-});
-
 const owner = () => ({ member_id: "member-b", trakt_account: "uuid-owner", site_origin: "https://yohaneowo.com:443", admin_origin: "https://admin.yohaneowo.com:443" });
 
 const view = (over: Partial<PicksView> = {}): PicksView => ({ today: "2026-11-29", quota: 5, remaining_today: 4, bonus: 13, discord_linked: true, today_picks: [], recent: [], ...over });
@@ -180,12 +150,17 @@ describe("member picks", () => {
     expect(quotaLine(view())).toBe("今天 5 次，還剩 4 次；加送 13 次");
   });
 
+  it("blocks quota mutations during a write while allowing read-only refresh", () => {
+    const html = render(<MemberPicks view={view()} quota={quotaOfView(view())} card={card()} error={null} busy={false} sending onDraw={noop} onRefresh={noop} />);
+    expect(button(html, "抽一張")).toContain('disabled=""');
+    expect(button(html, "換一張（跳過這張）")).toContain('disabled=""');
+    expect(button(html, "重新整理")).not.toContain('disabled=""');
+  });
+
   it("the quota used up is one clear message and the draw button is off", () => {
     const html = render(<MemberPicks view={view({ remaining_today: 0, bonus: 0 })} quota={quotaOfView(view({ remaining_today: 0, bonus: 0 }))} card={null} error={null} busy={false} onDraw={noop} onRefresh={noop} />);
     expect(html).toContain("今天的額度用完了（網站、Discord 和 app 共用），明天台北時間 0 點之後再抽。");
     expect(button(html, "抽一張")).toContain('disabled=""');
-    expect(quotaExhausted({ remaining_today: 0, bonus: 0 })).toBe(true);
-    expect(quotaExhausted({ remaining_today: 0, bonus: 2 })).toBe(false);
     // the day's picks spent but bonus picks left: still drawable
     const bonus = render(<MemberPicks view={view({ remaining_today: 0, bonus: 2 })} quota={quotaOfView(view({ remaining_today: 0, bonus: 2 }))} card={null} error={null} busy={false} onDraw={noop} onRefresh={noop} />);
     expect(bonus).not.toContain("今天的額度用完了");
@@ -239,8 +214,6 @@ describe("member picks", () => {
     const html = render(<MemberPicks view={view()} quota={quotaOfView(view())} card={null} error={e} busy={false} onDraw={noop} onRefresh={noop} />);
     expect(html).toContain('role="alert"');
     expect(html).toContain("member-daily-limit");
-    expect(memberErrorCode(e)).toBe("member-daily-limit");
-    expect(memberErrorCode("something else")).toBeNull();
   });
 
   it("lists today's picks and the last 30 days with their outcome", () => {
@@ -255,9 +228,9 @@ describe("member picks", () => {
 
 describe("member calendar", () => {
   it("groups the window by day with time, S/E and the episode title", () => {
-    const items = [item(), item({ airs_at: "2026-11-30T01:00:00Z", show_title: "Show", is_anime: false, source: "trakt", season: 2, episode: 1, episode_title: null, poster: null })];
+    const items = [item({ airs_at: new Date(2026, 10, 29, 23).toISOString() }), item({ airs_at: new Date(2026, 10, 30, 1).toISOString(), show_title: "Show", is_anime: false, source: "trakt", season: 2, episode: 1, episode_title: null, poster: null })];
     const days = groupByDay(items);
-    expect(days.map((d) => d.items.length)).toEqual(items.map(() => 1).slice(0, days.length));
+    expect(days.map((d) => [d.day, d.items.length])).toEqual([["2026-11-29", 1], ["2026-11-30", 1]]);
     expect(episodeLabel(item())).toBe("S1E9");
     expect(episodeLabel({ season: null, episode: 3 })).toBe("E3");
     const html = render(<MemberCalendarView cal={cal(items)} error={null} busy={false} onLoad={noop} onShift={noop} />);
@@ -345,11 +318,7 @@ describe("flushLine", () => {
 
 describe("memberApi", () => {
   it("sends each command with its arguments; the token goes to Rust, nowhere else", async () => {
-    const calls: { cmd: string; args?: Record<string, unknown> }[] = [];
-    setInvoker(async <T,>(cmd: string, args?: Record<string, unknown>) => {
-      calls.push({ cmd, args });
-      return null as T;
-    });
+    const calls = record(null);
     await memberApi.status(true);
     await memberApi.login("", "ydt_x", "my pc");
     await memberApi.calendar("2026-11-29", 7, true);

@@ -5,24 +5,20 @@
 //! temporary file (`testkit::stuck`): the next `File::create` of it waits
 //! inside Windows until the test lets go, as a write to a stalled disk does.
 
+use crate::fix4_tests::{end_send, trakt_send};
+use crate::flow_tests::release_of;
 use crate::media_cmds;
 use crate::plays;
-use crate::testkit::{self, alive, children_of, made_up_torrent, mpv_for, stuck, wait};
-use anime_core::db::Db;
+use crate::testkit::{self, alive, cached, children_of, leases, made_up_torrent, mpv_for, percent, play_cached, stuck, wait, work, HASH_A};
 use anime_core::gate;
-use anime_core::media::{self, BtState, NewBtItem};
+use anime_core::media;
 use anime_core::secrets::{MemoryStore, SecretStore};
-use anime_core::sources::rss;
-use anime_core::store::{self, NewWork};
+use anime_core::store;
 use rusqlite::Connection;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-fn work(db: &Db) -> i64 {
-    store::upsert_work(db, &NewWork { bgm_id: Some(7), name: "テスト".into(), eps: Some(12), ..Default::default() }).unwrap()
-}
 
 /// A database a test version left: its schema at `version` (dumped from
 /// 86c3c1b's migrations), then `rows` as that version wrote them.
@@ -37,55 +33,6 @@ fn test_version_db(path: &Path, version: u32, rows: &str) {
     c.execute_batch(schema).unwrap();
     c.pragma_update(None, "user_version", version as i64).unwrap();
     c.execute_batch(rows).unwrap();
-}
-
-fn leases(db: &Db) -> i64 {
-    db.conn.query_row("SELECT COUNT(*) FROM bt_plays", [], |r| r.get(0)).unwrap()
-}
-
-/// A finished episode 5 in the cache (as a play would have left it).
-fn cached_episode(st: &crate::state::AppState, db: &Db, w: i64) -> (i64, PathBuf) {
-    let hash = "02767050e0be2fd4db9a2ad6c12416ac806ed6ed";
-    let it = media::upsert_bt_item(
-        db,
-        &st.cache_root,
-        &NewBtItem {
-            work_id: Some(w),
-            episode: Some(5),
-            site: "feed".into(),
-            title: "[G] テスト - 05".into(),
-            parsed: serde_json::json!({}),
-            source_url: format!("magnet:?xt=urn:btih:{hash}"),
-            info_hash: Some(hash.into()),
-        },
-    )
-    .unwrap();
-    let dir = PathBuf::from(&it.dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("ep05.mkv"), vec![1u8; 4096]).unwrap();
-    media::set_bt_file(db, it.id, hash, &dir, 0, "ep05.mkv", 4096).unwrap();
-    media::set_bt_progress(db, it.id, 4096, 0).unwrap();
-    media::set_bt_state(db, it.id, BtState::Complete, None).unwrap();
-    (it.id, dir.join("ep05.mkv"))
-}
-
-/// Play it from the cache, as the 「播放」 button does.
-fn play_cached(st: &crate::state::AppState, db: &Db, item: i64, file: &Path) -> testkit::FakeMpv {
-    {
-        let _adm = gate::admit_media(db, Duration::from_secs(1)).unwrap();
-        assert_eq!(media_cmds::play_cache_item(st, db, item).unwrap().source(), "cache");
-    }
-    mpv_for(&file.to_string_lossy())
-}
-
-fn percent(m: &testkit::FakeMpv, p: f64) {
-    m.say(&format!(r#"{{"event":"property-change","name":"percent-pos","data":{p}}}"#));
-    m.say(&format!(r#"{{"event":"property-change","name":"time-pos","data":{}}}"#, p * 14.0));
-}
-
-/// The journal file of the one play running (its last sample, or its end).
-fn journal_of(st: &crate::state::AppState, token: &str) -> Option<anime_core::journal::Entry> {
-    st.journal().read(token)
 }
 
 // ------------------------------------------------------------------ the database (R3-01, R3-05, R3-09; fix 4: no rebuild)
@@ -112,7 +59,7 @@ fn r3_01_a_test_versions_database_in_use_stops_the_start() {
     assert_eq!(std::fs::read(&path).unwrap(), before, "the test version's database is as it was");
     let v: i64 = old_app.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
     assert_eq!(v, 8, "not upgraded");
-    let names: Vec<String> = std::fs::read_dir(tmp.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    let names: Vec<String> = std::fs::read_dir(tmp.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
     assert!(names.iter().all(|n| !n.contains("backup")), "nothing moved or copied: {names:?}");
 }
 
@@ -178,7 +125,7 @@ fn r3_09_a_test_versions_rebound_play_is_never_recorded() {
     assert_eq!(v, 7);
 }
 
-/// A first start with nothing there: a new database, this version's schema (2 since phase 3a).
+/// A first start creates a new database with the current schema.
 #[test]
 fn a_first_start_makes_a_database() {
     let tmp = tempfile::tempdir().unwrap();
@@ -202,17 +149,7 @@ fn r3_02_a_stuck_disk_never_holds_back_the_end_of_an_episode() {
     let w = work(&db);
     let bytes = made_up_torrent(&tmp.path().join("src"), "[G] テスト - 03 [1080p].mkv", &[("", 300 * 1024)]);
     media::set_flag(&db, media::S_BT_ENABLED, true).unwrap();
-    let hash = librqbit::torrent_from_bytes(&bytes).unwrap().info_hash.as_string();
-    media::save_torrent(&st.cache_root, &hash, &bytes).unwrap();
-    let rel = rss::Release {
-        site: "feed".into(),
-        title: "[G] テスト - 03 [1080p]".into(),
-        torrent: format!("magnet:?xt=urn:btih:{hash}"),
-        info_hash: Some(hash.clone()),
-        size: None,
-        published: None,
-        page: None,
-    };
+    let rel = release_of(&st.cache_root, &bytes, "[G] テスト - 03 [1080p]");
     let started = {
         let _adm = gate::admit_media(&db, Duration::from_secs(1)).unwrap();
         media_cmds::play_release(&st, &db, w, 3, &rel).unwrap()
@@ -262,11 +199,10 @@ fn r3_06_an_older_sample_never_ends_a_play() {
     let st = testkit::app(tmp.path());
     let db = st.db().unwrap();
     let w = work(&db);
-    let (item, file) = cached_episode(&st, &db, w);
-    let mpv = play_cached(&st, &db, item, &file);
-    let token = st.plays.all()[0].token.clone();
+    let (item, file) = cached(&st, &db, w, 5, HASH_A);
+    let (mpv, token) = play_cached(&st, &db, item, &file);
     percent(&mpv, 40.0);
-    wait("the 40 % sample is on disk", 5.0, || journal_of(&st, &token).is_some_and(|e| e.sample.percent == Some(40.0)));
+    wait("the 40 % sample is on disk", 5.0, || st.journal().read(&token).is_some_and(|e| e.sample.percent == Some(40.0)));
     let disk = stuck(&st.journal().dir().join(format!("{token}.tmp")));
     percent(&mpv, 90.0);
     mpv.say(r#"{"event":"end-file","reason":"eof","playlist_entry_id":1}"#);
@@ -291,11 +227,10 @@ fn r3_06_closing_the_app_waits_for_the_final_progress() {
     let st = testkit::app(tmp.path());
     let db = st.db().unwrap();
     let w = work(&db);
-    let (item, file) = cached_episode(&st, &db, w);
-    let mpv = play_cached(&st, &db, item, &file);
-    let token = st.plays.all()[0].token.clone();
+    let (item, file) = cached(&st, &db, w, 5, HASH_A);
+    let (mpv, token) = play_cached(&st, &db, item, &file);
     percent(&mpv, 40.0);
-    wait("the 40 % sample is on disk", 5.0, || journal_of(&st, &token).is_some_and(|e| e.sample.percent == Some(40.0)));
+    wait("the 40 % sample is on disk", 5.0, || st.journal().read(&token).is_some_and(|e| e.sample.percent == Some(40.0)));
     let disk = stuck(&st.journal().dir().join(format!("{token}.tmp")));
     percent(&mpv, 90.0);
     std::thread::sleep(Duration::from_millis(200));
@@ -306,7 +241,7 @@ fn r3_06_closing_the_app_waits_for_the_final_progress() {
     let t = Instant::now();
     plays::end_all_at_exit(&st);
     let took = t.elapsed();
-    let on_disk = journal_of(&st, &token);
+    let on_disk = st.journal().read(&token);
     let events = store::events(&db, w).unwrap().len();
     println!("{{\"exit_took_s\":{:.2},\"events\":{events},\"journal\":{on_disk:?}}}", took.as_secs_f64());
     assert!(events == 1 || on_disk.as_ref().is_some_and(|e| e.ended && e.sample.percent == Some(90.0)), "the final progress is on disk when the app goes");
@@ -326,8 +261,8 @@ fn r3_07_helper_plays_from_the_cache() {
     let st = testkit::app(Path::new(&dir));
     let db = st.db().unwrap();
     let w = work(&db);
-    let (item, file) = cached_episode(&st, &db, w);
-    let mpv = play_cached(&st, &db, item, &file);
+    let (item, file) = cached(&st, &db, w, 5, HASH_A);
+    let (mpv, _) = play_cached(&st, &db, item, &file);
     println!("PLAYER {}", mpv.player.id());
     let mut s = String::new();
     let _ = std::io::stdin().read_line(&mut s);
@@ -391,8 +326,8 @@ fn r3_07_closing_the_app_ends_the_whole_player_before_its_lease_goes() {
     let st = testkit::app(tmp.path());
     let db = st.db().unwrap();
     let w = work(&db);
-    let (item, file) = cached_episode(&st, &db, w);
-    let mpv = play_cached(&st, &db, item, &file);
+    let (item, file) = cached(&st, &db, w, 5, HASH_A);
+    let (mpv, _) = play_cached(&st, &db, item, &file);
     let pid = mpv.player.id();
     wait("the player starts its own program", 5.0, || !children_of(pid).is_empty());
     let tree: Vec<u32> = std::iter::once(pid).chain(children_of(pid)).collect();
@@ -421,8 +356,8 @@ fn r3_07_a_player_that_cannot_be_closed_keeps_its_lease() {
     let st = testkit::app(tmp.path());
     let db = st.db().unwrap();
     let w = work(&db);
-    let (item, file) = cached_episode(&st, &db, w);
-    let mpv = play_cached(&st, &db, item, &file);
+    let (item, file) = cached(&st, &db, w, 5, HASH_A);
+    let (mpv, _) = play_cached(&st, &db, item, &file);
     st.plays.all()[0].unclosable.store(true, Ordering::SeqCst);
     percent(&mpv, 92.0);
     std::thread::sleep(Duration::from_millis(200));
@@ -454,8 +389,8 @@ fn r3_08_background_danmaku_wait_for_the_send_to_end() {
     let db = st.db().unwrap();
     let w = work(&db);
     media::set_flag(&db, media::S_DANMAKU_ENABLED, true).unwrap();
-    let (item, file) = cached_episode(&st, &db, w);
-    let mpv = play_cached(&st, &db, item, &file);
+    let (item, file) = cached(&st, &db, w, 5, HASH_A);
+    let (mpv, _) = play_cached(&st, &db, item, &file);
     let id = st.now.lock().unwrap().as_ref().unwrap().id;
     let ass = st.danmaku_dir().join("k.ass");
     std::fs::create_dir_all(ass.parent().unwrap()).unwrap();
@@ -470,16 +405,13 @@ fn r3_08_background_danmaku_wait_for_the_send_to_end() {
     let loader = std::thread::spawn(move || media_cmds::load_if_on(&s, id));
     std::thread::sleep(Duration::from_millis(400));
     // a write session starts (its row and its lock, as a real one holds them)
-    let session = plays::tests::write_session(&st);
-    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(db.lock_path()).unwrap();
-    lock.lock().unwrap();
+    let session = trakt_send(&st);
     // now mpv has opened the file
     mpv.loaded.store(true, Ordering::SeqCst);
     std::thread::sleep(Duration::from_secs(2));
     let during = mpv.sent("sub-add").len() + mpv.sent("secondary-sid").len();
     let ended = Instant::now();
-    plays::tests::end_session(&session);
-    drop(lock);
+    end_send(session);
     wait("the danmaku load after the send", 10.0, || !mpv.sent("sub-add").is_empty());
     loader.join().unwrap();
     println!("{{\"commands_during_the_send\":{during},\"sub_add_after_s\":{:.2}}}", mpv.sent("sub-add")[0].duration_since(ended).as_secs_f64());

@@ -1,5 +1,4 @@
-//! Phase 2A fix 3 (review round 3 of 86c3c1b), anime-core: the cache under
-//! a junction (R3-04) and what the website's danmaku proxy answers (R3-10).
+//! Cache operations must refuse junctions, and proxy errors must stay out of SQLite.
 
 use anime_core::danmaku::{self, ass::Style, site, MatchQuery};
 use anime_core::db::Db;
@@ -9,9 +8,15 @@ use anime_core::secrets::MemoryStore;
 use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(windows)]
 fn junction(link: &Path, to: &Path) {
     let ok = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(to).stdout(std::process::Stdio::null()).status().unwrap().success();
     assert!(ok, "mklink /J");
+}
+
+#[cfg(unix)]
+fn junction(link: &Path, to: &Path) {
+    std::os::unix::fs::symlink(to, link).unwrap();
 }
 
 /// R3-04: the data folder (or AppData) was moved elsewhere through a
@@ -51,12 +56,6 @@ fn r3_04_the_cache_is_never_used_through_a_link_above_it() {
     let opened = media::cached_file(&root, &it);
     let deleted = media::delete_cache_item(&db, &root, it.id);
     let behind: Vec<String> = std::fs::read_dir(real.join("bt-cache")).unwrap().flatten().map(|d| d.file_name().to_string_lossy().to_string()).collect();
-    println!(
-        "{{\"save_torrent\":{:?},\"cached_file\":{:?},\"delete\":{:?},\"behind_the_junction\":{behind:?}}}",
-        saved.as_ref().map_err(|e| e.to_string()),
-        opened.as_ref().map_err(|e| e.to_string()),
-        deleted.as_ref().map_err(|e| e.to_string())
-    );
     assert!(saved.is_err(), "no torrent written through the junction");
     assert!(opened.is_err(), "no file played through it");
     assert!(deleted.is_err(), "nothing removed through it");
@@ -85,7 +84,6 @@ fn r3_10_the_proxys_error_text_never_reaches_sqlite() {
         let shown = format!("{e:#}");
         let row = media::danmaku(&db, &media::media_key(&q.file_hash, q.file_size)).unwrap().expect("the video's row");
         let stored = row.error.clone().unwrap_or_default();
-        println!("{{\"status\":{status},\"shown\":{shown:?},\"stored\":{stored:?}}}");
         for bad in ["ydt_", "hunter2", "onerror", "upstream says"] {
             assert!(!shown.contains(bad), "{status}: shown {shown}");
             assert!(!stored.contains(bad), "{status}: stored {stored}");

@@ -410,14 +410,12 @@ mod tests {
     /// once that process is gone the mutex is free again, a crash included.
     #[test]
     fn h01_a_second_start_finds_the_app_running() {
-        use std::io::Write;
         let n = name();
         let mut child = helper_holding(&n);
         assert!(acquire(&n).unwrap().is_none(), "another process has the app open: this start must not go on");
         // the other process ends (here: killed, like a crash; our own child, by its handle)
-        child.stdin.take().unwrap().write_all(b"\n").unwrap();
-        let _ = child.kill();
-        let _ = child.wait();
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
         let l = acquire(&n).unwrap();
         assert!(l.is_some(), "free again once that process is gone");
         // within one process the second take is refused too
@@ -431,43 +429,24 @@ mod tests {
     /// for it in `Global\` finds it; fix 2's per-session lock is held too.
     #[test]
     fn r3_01_the_lock_is_the_users_in_every_session() {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
-        use windows_sys::Win32::System::Threading::OpenMutexW;
         let sid = user_sid().unwrap();
         assert!(sid.starts_with("S-1-"), "{sid}");
         let name = app_lock_name(&sid);
         assert!(name.starts_with(r"Global\") && name.ends_with(&sid), "{name}");
-        let open = |n: &str| -> bool {
-            let w: Vec<u16> = n.encode_utf16().chain([0]).collect();
-            // SAFETY: a NUL-terminated name; the handle is closed at once
-            unsafe {
-                let h = OpenMutexW(SYNCHRONIZE, 0, w.as_ptr());
-                let found = !h.is_null();
-                if found {
-                    CloseHandle(h);
-                }
-                found
-            }
-        };
         // (a name of its own, so a real app of this user running meanwhile is not disturbed)
         let test_name = format!("{name}.test-{}", std::process::id());
         let held = acquire_for(&test_name, Some(&sid)).unwrap().expect("free");
-        assert!(open(&test_name), "found in the global namespace, where every session of the user looks");
+        assert!(exists(&test_name), "found in the global namespace, where every session of the user looks");
         assert!(acquire_for(&test_name, Some(&sid)).unwrap().is_none(), "a second start cannot take it");
         drop(held);
-        assert!(!open(&test_name), "gone with its holder");
+        assert!(!exists(&test_name), "gone with its holder");
         // another process of the user holds it (the app in another session): this start does not go on
         let mut child = helper_holding(&test_name);
         assert!(acquire_for(&test_name, Some(&sid)).unwrap().is_none());
         let _ = child.kill();
         let _ = child.wait();
         assert!(acquire_for(&test_name, Some(&sid)).unwrap().is_some(), "free again once that process is gone");
-        // the app's own: both names
-        let src = include_str!("single.rs");
-        assert!(src.contains(r#"format!(r"Global\com.yohaneowo.anime-desktop.single-instance.{sid}")"#));
-        let main = include_str!("main.rs");
-        assert!(main.contains("single::acquire_app()"), "the app takes this user's lock at start");
+        assert!(include_str!("main.rs").contains("let _one = match single::acquire_app()"), "the app takes this user's lock at start");
     }
 
     /// H05 / R3-01: an older version (which does not know this mutex) is

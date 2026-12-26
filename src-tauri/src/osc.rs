@@ -1,10 +1,8 @@
-//! Phase 3 OSC (owner 2026-11-29): the control bar mpv draws is the app's
-//! own script (`mpv-config/scripts/aniwhale.lua`, shipped next to the
-//! program). This module is the app's side of it.
+//! App-side IPC for the control bar in `mpv-config/scripts/aniwhale.lua`.
 //!
 //! * [`config_dir`]: the folder mpv is started with (`--config-dir`), so
 //!   only the app's configuration is read, never the user's mpv.conf or a
-//!   `portable_config` next to mpv.exe. Fix 1 (review H2): a release build
+//!   `portable_config` next to mpv.exe. A release build
 //!   takes only the folder next to the program (or the one named by
 //!   `ANIME_DESKTOP_MPV_CONFIG`), and only when every file the bar needs is
 //!   there ([`REQUIRED`]); the source tree is a candidate in a development
@@ -17,27 +15,18 @@
 //!   JSON message whenever any of it changes.
 //! * [`Bar`]: what the bar asks for, received by the thread that follows
 //!   mpv's IPC as `client-message`. That thread must not wait for anything.
-//!   Fix 1 (review H1): it no longer starts a thread per message. Each
-//!   message is checked first ([`Request::parse`]: a known name, the exact
-//!   number of arguments, short ones, numbers that are numbers), then put
-//!   on the play's own bounded queue ([`Queue`]: a duplicate of a pending
-//!   request is folded into it, more than [`QUEUE_CAPACITY`] pending or more
+//!   [`Request::parse`] checks names, argument counts and lengths. Style
+//!   values are parsed later by the worker. Each accepted request goes
+//!   on the play's own bounded queue ([`Queue`]: duplicate requests are
+//!   folded where safe, more than [`QUEUE_CAPACITY`] pending or more
 //!   than [`RATE_PER_SECOND`] accepted in a second are dropped), and one
 //!   worker thread per play carries them out in order. Anything that starts
 //!   a play goes through the usual flow (the media admission, the
 //!   one-play-per-source rule, the leases, ending what plays now) in
 //!   `media_cmds::play_local` / `play_cache_item`; what cannot be done is
 //!   said on the video (mpv's OSD) instead of failing silently — with the
-//!   `now` lock released first (it was held through the IPC call before).
-//!   Fix 2 (review 2, H1): the play's end could slip between the worker's
-//!   check of the closed flag and its wait, and the one wake-up was lost —
-//!   a worker per ended play left behind. The closed flag now lives under
-//!   the queue's own mutex ([`Queue::closed`]): closing takes the lock,
-//!   clears what still waits, then notifies; the worker checks and waits in
-//!   one step (`Condvar::wait_while`), so no wake-up can fall between. The
-//!   follower closes the bar before the play's end and, once the end is
-//!   done, waits for the worker to be gone ([`Bar::end`]); every app
-//!   counts its live workers ([`Workers`]).
+//!   `now` lock released before IPC. The follower closes the queue before
+//!   ending the play and waits for the worker afterward.
 //! * [`S_UPSCALE`]: the remembered 超分辨率 choice (off / standard / high);
 //!   the shaders themselves are applied by the script.
 
@@ -48,7 +37,7 @@ use anime_core::gate;
 use anime_core::media;
 use anime_core::player;
 use anime_core::store;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -172,10 +161,10 @@ pub struct OscState {
 }
 
 /// The episodes of a work for the bar: 1 … the work's count (or the highest
-/// episode anything knows), each with whether it was watched, plays now,
+/// episode anything knows), capped at [`MAX_EPISODE`], each with whether it was watched, plays now,
 /// and has a source (a local file, or a cache item — finished or not).
 /// Only numbers in the selectable range 1 … [`MAX_EPISODE`] extend the bar.
-pub fn episodes_of(_st: &AppState, db: &anime_core::db::Db, work_id: i64, playing: Option<u32>) -> Result<Vec<Episode>> {
+pub fn episodes_of(db: &anime_core::db::Db, work_id: i64, playing: Option<u32>) -> Result<Vec<Episode>> {
     let work = store::work(db, work_id)?;
     // The bar needs only membership. Leave source ordering and selection to play_episode.
     let mut query = db.conn.prepare(
@@ -196,7 +185,7 @@ pub fn episodes_of(_st: &AppState, db: &anime_core::db::Db, work_id: i64, playin
 
 /// The episode 下一集 plays: the one right after `current`, if it has a source.
 pub fn next_of(episodes: &[Episode], current: Option<u32>) -> Option<u32> {
-    let want = current? + 1;
+    let want = current?.checked_add(1)?;
     episodes.iter().find(|e| e.ep == want && e.source).map(|e| e.ep)
 }
 
@@ -214,7 +203,7 @@ pub fn upscale_of(db: &anime_core::db::Db) -> String {
 pub fn state_of(st: &AppState, id: u64) -> Option<OscState> {
     let now = st.now.lock().unwrap().clone().filter(|n| n.id == id)?;
     let db = st.db().ok()?;
-    let episodes = now.work_id.and_then(|w| episodes_of(st, &db, w, now.episode).ok()).unwrap_or_default();
+    let episodes = now.work_id.and_then(|w| episodes_of(&db, w, now.episode).ok()).unwrap_or_default();
     let next = next_of(&episodes, now.episode);
     let style = db.setting(media::S_DANMAKU_STYLE).ok().flatten().and_then(|s| serde_json::from_str::<Style>(&s).ok()).unwrap_or_default().clamped();
     Some(OscState {
@@ -365,7 +354,13 @@ impl Queue {
         if self.closed {
             return Admitted::Ignored;
         }
-        if self.pending.contains(&r) {
+        // A setting can return to an earlier value (high, off, high). Only
+        // consecutive identical edits are redundant, even while the worker is busy.
+        let duplicate = match &r {
+            Request::Upscale(_) | Request::DanmakuStyle { .. } => self.pending.back() == Some(&r),
+            _ => self.pending.contains(&r),
+        };
+        if duplicate {
             return Admitted::Duplicate;
         }
         if now.duration_since(self.window) >= Duration::from_secs(1) {
@@ -410,6 +405,8 @@ pub const WORKER_END_WAIT: Duration = Duration::from_secs(15);
 pub struct Workers {
     live: AtomicUsize,
     #[cfg(test)]
+    admitting_episode: Mutex<Option<std::sync::mpsc::Sender<u64>>>,
+    #[cfg(test)]
     before_wait: Mutex<Option<Arc<dyn Fn(u64) + Send + Sync>>>,
 }
 
@@ -431,6 +428,14 @@ impl Workers {
     fn enter(&self) -> Live<'_> {
         self.live.fetch_add(1, Ordering::SeqCst);
         Live(self)
+    }
+
+    /// Signal once an episode request has left the queue and reached media admission.
+    #[cfg(test)]
+    pub fn next_episode_admission(&self) -> std::sync::mpsc::Receiver<u64> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self.admitting_episode.lock().unwrap() = Some(tx);
+        rx
     }
 
     /// What every worker of this app does right before it waits (the queue
@@ -611,10 +616,7 @@ fn run(st: &AppState, id: u64, r: Request) {
 /// Remember the 超分辨率 choice (the script applied the shaders already).
 /// Only the setting is written; refused while Trakt is written to, like
 /// every change (the choice still holds for this play).
-pub fn set_upscale(st: &AppState, id: u64, mode: &str) -> Result<()> {
-    if !UPSCALE_MODES.contains(&mode) {
-        bail!("不認得的超分辨率選項：{mode}");
-    }
+fn set_upscale(st: &AppState, id: u64, mode: &str) -> Result<()> {
     let db = st.db()?;
     gate::ensure_idle(&db)?;
     db.set_setting(S_UPSCALE, mode)?;
@@ -628,10 +630,14 @@ pub fn set_upscale(st: &AppState, id: u64, mode: &str) -> Result<()> {
 /// admission like 播放 pressed on the page; whatever plays now ends first
 /// (`switch_away`, inside the flow).
 pub fn play_episode(st: &AppState, id: u64, ep: u32) -> Result<()> {
-    let work_id = st.now.lock().unwrap().as_ref().filter(|n| n.id == id).and_then(|n| n.work_id).context("這次播放已經結束，或不知道是哪部作品")?;
     let db = st.db()?;
+    #[cfg(test)]
+    if let Some(tx) = st.bar_workers.admitting_episode.lock().unwrap().take() {
+        let _ = tx.send(id);
+    }
     let _adm = gate::admit_media(&db, Duration::from_secs(5))?;
-    gate::ensure_idle(&db)?;
+    // A page start can replace the originating play while this worker waits.
+    let work_id = st.now.lock().unwrap().as_ref().filter(|n| n.id == id).and_then(|n| n.work_id).context("這次播放已經結束，或不知道是哪部作品")?;
     match episode_source(&db, &st.cache_root, work_id, ep)? {
         EpisodeSource::Local(id) => media_cmds::play_local(st, &db, id)?,
         EpisodeSource::Cache(id) => media_cmds::play_cache_item(st, &db, id)?,
@@ -722,7 +728,7 @@ mod tests {
 
     #[test]
     fn the_configuration_folder_holds_the_bar() {
-        let dir = config_dir().expect("the source tree has mpv-config (a development build)");
+        let dir = resolve(&candidates(false, None, None)).expect("the source tree has mpv-config");
         for f in ["scripts/aniwhale.lua", "mpv.conf", "input.conf", "shaders/anime4k/Anime4K_Clamp_Highlights.glsl", "shaders/anime4k/LICENSE"] {
             assert!(dir.join(f).is_file(), "{f}");
         }
@@ -805,13 +811,13 @@ mod episode_bar_tests {
             Episode { ep: 3, watched: false, playing: true, source: true },
             Episode { ep: 4, watched: false, playing: false, source: true },
         ];
-        assert_eq!(episodes_of(&st, &db, 1, Some(3))?, expected);
+        assert_eq!(episodes_of(&db, 1, Some(3))?, expected);
         store::add_event(&db, 1, 5, EpisodeEvent::MarkWatched, None)?;
         expected[2].playing = false;
         expected.push(Episode { ep: 5, watched: true, playing: false, source: false });
-        assert_eq!(episodes_of(&st, &db, 1, None)?, expected);
+        assert_eq!(episodes_of(&db, 1, None)?, expected);
         expected.push(Episode { ep: 6, watched: false, playing: true, source: false });
-        assert_eq!(episodes_of(&st, &db, 1, Some(6))?, expected);
+        assert_eq!(episodes_of(&db, 1, Some(6))?, expected);
         Ok(())
     }
 
@@ -821,9 +827,9 @@ mod episode_bar_tests {
         let st = crate::testkit::app(dir.path());
         let db = st.db()?;
         let work = store::upsert_work(&db, &store::NewWork { name: "One".into(), ..Default::default() })?;
-        assert!(episodes_of(&st, &db, work, None)?.is_empty());
+        assert!(episodes_of(&db, work, None)?.is_empty());
         db.conn.execute("UPDATE works SET eps = ?1 WHERE id = ?2", (MAX_EPISODE, work))?;
-        let episodes = episodes_of(&st, &db, work, None)?;
+        let episodes = episodes_of(&db, work, None)?;
         assert_eq!(episodes.len(), MAX_EPISODE as usize);
         assert_eq!(episodes.last(), Some(&Episode { ep: MAX_EPISODE, watched: false, playing: false, source: false }));
 
@@ -831,7 +837,7 @@ mod episode_bar_tests {
         let folder = store::add_folder(&db, "a", Some(work))?;
         db.conn.execute("INSERT INTO files(folder_id,path,size,episode,seen_at) VALUES (?1,'a/1',1,1,'n'), (?1,'a/bad',1,-1,'n')", [folder])?;
         store::add_event(&db, work, u32::MAX, EpisodeEvent::MarkWatched, None)?;
-        assert_eq!(episodes_of(&st, &db, work, Some(u32::MAX))?, [Episode { ep: 1, watched: false, playing: false, source: true }]);
+        assert_eq!(episodes_of(&db, work, Some(u32::MAX))?, [Episode { ep: 1, watched: false, playing: false, source: true }]);
         Ok(())
     }
 }

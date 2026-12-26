@@ -1,66 +1,8 @@
-// Phase 3b fix 1 (review 1, H2): the 統計 page's own request handling, driven in the order the review
-// described: answers to `stats_dashboard` come back late or out of order, and the background refresh
-// finishes after the owner switched the range. The same stand-ins as App.test.tsx — React replaced by
-// one that runs the component as a function (hooks in order, effects after each render), the IPC by an
-// invoker whose answers the test releases one by one. No DOM; the children are read from the element tree.
-import type { ReactElement, ReactNode } from "react";
+import type { ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { elements, mockReact, renderer, textOf, unmount } from "@/test/hooks";
 
-type Slot = { value?: unknown; set?: (v: unknown) => void; deps?: unknown[]; cleanup?: (() => void) | undefined };
-const slots: Slot[] = [];
-let cursor = 0;
-let dirty = false;
-let effects: (() => void)[] = [];
-const slot = () => (slots[cursor] ??= {}) && slots[cursor++];
-const sameDeps = (a: unknown[] | undefined, b: unknown[] | undefined) => a !== undefined && b !== undefined && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
-vi.mock("react", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("react")>();
-  const useMemo = <T,>(f: () => T, deps: unknown[]) => {
-    const s = slot();
-    if (!sameDeps(s.deps, deps)) {
-      s.value = f();
-      s.deps = deps;
-    }
-    return s.value as T;
-  };
-  return {
-    ...actual,
-    useState: (init: unknown) => {
-      const s = slot();
-      if (!("value" in s)) {
-        s.value = typeof init === "function" ? init() : init;
-        s.set = (v: unknown) => {
-          const next = typeof v === "function" ? v(s.value) : v;
-          if (!Object.is(next, s.value)) {
-            s.value = next;
-            dirty = true;
-          }
-        };
-      }
-      return [s.value, s.set];
-    },
-    useRef: (init: unknown) => {
-      const s = slot();
-      if (!("value" in s)) s.value = { current: init };
-      return s.value;
-    },
-    useMemo,
-    useCallback: (f: unknown, deps: unknown[]) => useMemo(() => f, deps),
-    useEffect: (f: () => void | (() => void), deps?: unknown[]) => {
-      const s = slot();
-      if (deps === undefined || !sameDeps(s.deps, deps)) {
-        s.deps = deps;
-        effects.push(() => {
-          s.cleanup?.();
-          const c = f();
-          s.cleanup = typeof c === "function" ? c : undefined;
-        });
-      }
-    },
-    useContext: (ctx: { _currentValue: unknown }) => ctx._currentValue,
-    useSyncExternalStore: (_sub: unknown, get: () => unknown) => get(),
-  };
-});
+vi.mock("react", () => mockReact());
 
 import { setInvoker } from "@/lib/api";
 import type { Dashboard, StatsRange, StatsRefresh, StatsScope, StatsView } from "@/lib/stats-types";
@@ -94,35 +36,7 @@ const dashboard = (range: StatsRange, scope: StatsScope, distinct: number): Dash
 });
 const view = (range: StatsRange, scope: StatsScope, distinct: number): StatsView => ({ dashboard: dashboard(range, scope, distinct), member: false, moviehub_url: "" });
 
-function render(): ReactElement {
-  let tree!: ReactElement;
-  let rounds = 0;
-  do {
-    if (++rounds > 50) throw new Error("the page never settles");
-    dirty = false;
-    cursor = 0;
-    tree = StatsPage({ onPlayStarted: () => undefined });
-    const run = effects;
-    effects = [];
-    for (const e of run) e();
-  } while (dirty);
-  return tree;
-}
-async function settle(): Promise<ReactElement> {
-  for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
-  return render();
-}
-function* elements(node: ReactNode): Generator<ReactElement> {
-  if (node === null || node === undefined || typeof node !== "object") return;
-  if (Array.isArray(node)) {
-    for (const n of node) yield* elements(n);
-    return;
-  }
-  const el = node as ReactElement<{ children?: ReactNode }>;
-  if (!("type" in el)) return;
-  yield el;
-  yield* elements(el.props.children);
-}
+const { render, settle } = renderer(() => StatsPage({ onPlayStarted: () => undefined }));
 /** The board shown (what the numbers below the toolbar are of), or none. */
 const board = (tree: ReactElement) => [...elements(tree)].find((e) => e.type === StatsBoard)?.props as { view: StatsView } | undefined;
 /** The range tab that is selected in the toolbar. */
@@ -133,22 +47,12 @@ const click = (tree: ReactElement, label: string) => {
   (el.props as { onClick: () => void }).onClick();
 };
 const stale = (tree: ReactElement) => [...elements(tree)].find((e) => (e.props as { "data-slot"?: string })["data-slot"] === "stale");
-/** Every string in an element's subtree, joined. */
-function textOf(node: ReactNode): string {
-  if (node === null || node === undefined || typeof node === "boolean") return "";
-  if (typeof node === "string" || typeof node === "number") return String(node);
-  if (Array.isArray(node)) return node.map(textOf).join("");
-  const el = node as ReactElement<{ children?: ReactNode }>;
-  return "props" in el ? textOf(el.props.children) : "";
-}
 /** The 再試一次 button, if the page offers one. */
 const retry = (tree: ReactElement) => [...elements(tree)].find((e) => typeof (e.props as { onClick?: unknown }).onClick === "function" && textOf(e) === "再試一次")?.props as { onClick: () => void } | undefined;
 /** The board's `aria-busy` wrapper is set. */
 const busy = (tree: ReactElement) => [...elements(tree)].some((e) => (e.props as { "aria-busy"?: boolean })["aria-busy"] === true);
 
 beforeEach(() => {
-  slots.length = 0;
-  effects = [];
   dashboards = [];
   refreshes = [];
   setInvoker(<T,>(cmd: string, args?: Record<string, unknown>) => {
@@ -160,20 +64,25 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
-  for (const s of slots) s.cleanup?.();
+  unmount();
   setInvoker(async () => Promise.reject(new Error("no invoker")));
 });
 
+async function showSeason() {
+  render();
+  await settle();
+  // the first visit: the dashboard of the default selection (本季) and the background refresh
+  expect(dashboards.map((d) => d.range)).toEqual(["season"]);
+  expect(refreshes).toHaveLength(1);
+  dashboards[0].resolve(view("season", "shelf", 30));
+  const tree = await settle();
+  expect(board(tree)?.view.dashboard.range).toBe("season");
+  return tree;
+}
+
 describe("StatsPage (phase 3b fix 1, review 1 H2: late and out-of-order answers never replace the selection shown)", () => {
   it("the review's order: 本週 is selected and shown, then the first background refresh finishes 'updated' — the page re-reads 本週, not the 本季 it started with", async () => {
-    render();
-    await settle();
-    // the first visit: the dashboard of the default selection (本季) and the background refresh
-    expect(dashboards.map((d) => d.range)).toEqual(["season"]);
-    expect(refreshes).toHaveLength(1);
-    dashboards[0].resolve(view("season", "shelf", 30));
-    let tree = await settle();
-    expect(board(tree)?.view.dashboard.range).toBe("season");
+    let tree = await showSeason();
     // the owner switches to 本週 and its numbers arrive
     click(tree, "本週");
     tree = render();
@@ -201,10 +110,7 @@ describe("StatsPage (phase 3b fix 1, review 1 H2: late and out-of-order answers 
   });
 
   it("two switches whose answers come back in reverse order: the newer selection's answer wins, the older one is dropped", async () => {
-    render();
-    await settle();
-    dashboards[0].resolve(view("season", "shelf", 30));
-    let tree = await settle();
+    let tree = await showSeason();
     // 今年, then 本週, quickly
     click(tree, "今年");
     tree = render();
@@ -230,10 +136,7 @@ describe("StatsPage (phase 3b fix 1, review 1 H2: late and out-of-order answers 
   });
 
   it("a refresh that says the login changed (H1) shows why and re-reads the selection shown", async () => {
-    render();
-    await settle();
-    dashboards[0].resolve(view("season", "shelf", 30));
-    await settle();
+    await showSeason();
     refreshes[0].resolve({ outcome: "session_changed" });
     const tree = await settle();
     expect(dashboards.slice(1).map((d) => d.range)).toEqual(["season"]);
@@ -244,11 +147,7 @@ describe("StatsPage (phase 3b fix 1, review 1 H2: late and out-of-order answers 
 
 describe("StatsPage (phase 3b fix 2, review 2 H2: numbers of another selection are named as such whatever happened to the request)", () => {
   it("the review's order: 本季 is shown, 本週 is selected and its read fails — the board kept is named 本季's, the failure names 本週, and 再試一次 asks for 本週 again", async () => {
-    render();
-    await settle();
-    dashboards[0].resolve(view("season", "shelf", 30));
-    let tree = await settle();
-    expect(board(tree)?.view.dashboard.range).toBe("season");
+    let tree = await showSeason();
     click(tree, "本週");
     tree = render();
     expect(dashboards[1].range).toBe("week");
@@ -299,10 +198,7 @@ describe("StatsPage (phase 3b fix 2, review 2 H2: numbers of another selection a
   });
 
   it("a re-read of the same selection (after a background refresh) that fails keeps the numbers and says they are the last ones read", async () => {
-    render();
-    await settle();
-    dashboards[0].resolve(view("season", "shelf", 30));
-    let tree = await settle();
+    let tree = await showSeason();
     refreshes[0].resolve({ outcome: "updated", history: 120, ratings: 4 });
     tree = await settle();
     expect(dashboards.map((d) => d.range)).toEqual(["season", "season"]);

@@ -41,7 +41,6 @@ export function downloadText(d: [number, number | null] | null): string | null {
   return `下載中 ${mb(got)}`;
 }
 
-/// One line for 設定 → 更新.
 export function updateSummary(s: UpdateStatus): string {
   if (!s.configured) return "這一版沒有設定更新網址，不會檢查更新";
   if (s.checking) return "正在檢查更新…";

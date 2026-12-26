@@ -1,8 +1,4 @@
-//! Phase 2A fix 4 (the e33d368 check, owner 2026-11-29): whole starts and
-//! plays through the app's own code, with the stand-in mpv
-//! (`crate::testkit`). Only what e33d368 already had is used here, so this
-//! same file runs on e33d368 too (docs/phase2a-fix4.md §5: there, every test
-//! fails).
+//! Startup, playback and shutdown with the stand-in mpv in `crate::testkit`.
 //!
 //! A disk that stops answering is a batch oplock on a play journal's
 //! temporary file (`testkit::stuck`): the next `File::create` of it waits
@@ -11,71 +7,21 @@
 use crate::media_cmds;
 use crate::plays;
 use crate::state::AppState;
-use crate::testkit::{self, alive, children_of, mpv_for, stuck, wait};
+use crate::testkit::{self, alive, cached, children_of, leases, percent, play_cached, stuck, wait, work, HASH_A};
 use anime_core::db::Db;
 use anime_core::gate;
 use anime_core::journal::{Entry, Journal, PlayKind, Writer};
-use anime_core::media::{self, BtState, NewBtItem};
+use anime_core::media;
 use anime_core::model::EpisodeEvent;
 use anime_core::secrets::{MemoryStore, SecretStore};
-use anime_core::store::{self, NewWork, Sample};
+use anime_core::store::{self, Sample};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-const HASH_A: &str = "02767050e0be2fd4db9a2ad6c12416ac806ed6ed";
 const HASH_B: &str = "1111111111111111111111111111111111111111";
-
-fn work(db: &Db) -> i64 {
-    store::upsert_work(db, &NewWork { bgm_id: Some(7), name: "テスト".into(), eps: Some(12), ..Default::default() }).unwrap()
-}
-
-fn leases(db: &Db) -> i64 {
-    db.conn.query_row("SELECT COUNT(*) FROM bt_plays", [], |r| r.get(0)).unwrap()
-}
-
-/// A finished episode in the cache (as a play would have left it).
-fn cached(st: &AppState, db: &Db, w: i64, ep: u32, hash: &str) -> (i64, PathBuf) {
-    let it = media::upsert_bt_item(
-        db,
-        &st.cache_root,
-        &NewBtItem {
-            work_id: Some(w),
-            episode: Some(ep),
-            site: "feed".into(),
-            title: format!("[G] テスト - {ep:02}"),
-            parsed: serde_json::json!({}),
-            source_url: format!("magnet:?xt=urn:btih:{hash}"),
-            info_hash: Some(hash.into()),
-        },
-    )
-    .unwrap();
-    let dir = PathBuf::from(&it.dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let name = format!("ep{ep:02}.mkv");
-    std::fs::write(dir.join(&name), vec![1u8; 4096]).unwrap();
-    media::set_bt_file(db, it.id, hash, &dir, 0, &name, 4096).unwrap();
-    media::set_bt_progress(db, it.id, 4096, 0).unwrap();
-    media::set_bt_state(db, it.id, BtState::Complete, None).unwrap();
-    (it.id, dir.join(name))
-}
-
-/// Play it from the cache, as the 「播放」 button does: its stand-in mpv and play token.
-fn play(st: &AppState, db: &Db, item: i64, file: &Path) -> (testkit::FakeMpv, String) {
-    {
-        let _adm = gate::admit_media(db, Duration::from_secs(1)).unwrap();
-        assert_eq!(media_cmds::play_cache_item(st, db, item).unwrap().source(), "cache");
-    }
-    let token = st.plays.all().iter().find(|a| a.item_id == Some(item)).expect("playing").token.clone();
-    (mpv_for(&file.to_string_lossy()), token)
-}
-
-fn percent(m: &testkit::FakeMpv, p: f64) {
-    m.say(&format!(r#"{{"event":"property-change","name":"percent-pos","data":{p}}}"#));
-    m.say(&format!(r#"{{"event":"property-change","name":"time-pos","data":{}}}"#, p * 14.0));
-}
 
 fn end_file(m: &testkit::FakeMpv) {
     m.say(r#"{"event":"end-file","reason":"eof","playlist_entry_id":1}"#);
@@ -86,6 +32,17 @@ fn on_disk(st: &AppState, token: &str, pct: f64, ended: bool) -> bool {
     st.journal().read(token).is_some_and(|e| e.sample.percent == Some(pct) && e.ended == ended)
 }
 
+fn wait_for_final_sample(st: &AppState, token: &str) -> Option<Duration> {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(8) {
+        if on_disk(st, token, 90.0, true) {
+            return Some(t.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
 /// The episode `ep` was recorded with `pct` (by the next start, or by the
 /// last run once its send was over: whoever came first, once).
 fn recorded(db: &Db, w: i64, ep: u32, pct: f32) -> bool {
@@ -94,14 +51,14 @@ fn recorded(db: &Db, w: i64, ep: u32, pct: f32) -> bool {
 
 /// A Trakt write session as a real one holds it: its row and its OS lock
 /// (a row without the lock is a session a crash left, ended at once).
-fn trakt_send(st: &AppState) -> (Db, std::fs::File) {
+pub(crate) fn trakt_send(st: &AppState) -> (Db, std::fs::File) {
     let s = plays::tests::write_session(st);
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(s.lock_path()).unwrap();
     lock.lock().unwrap();
     (s, lock)
 }
 
-fn end_send(send: (Db, std::fs::File)) {
+pub(crate) fn end_send(send: (Db, std::fs::File)) {
     plays::tests::end_session(&send.0);
     drop(send);
 }
@@ -125,7 +82,8 @@ fn snapshot(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>, SystemTime)> {
     let mut out = vec![];
     let mut todo = vec![dir.to_path_buf()];
     while let Some(d) = todo.pop() {
-        for e in std::fs::read_dir(&d).unwrap().flatten() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let e = e.unwrap();
             let md = std::fs::symlink_metadata(e.path()).unwrap();
             if md.is_dir() {
                 todo.push(e.path());
@@ -173,14 +131,6 @@ fn tokens() -> Arc<MemoryStore> {
     s
 }
 
-/// What a start did: whether it went on, what is in the data folder after
-/// it, and whether the tokens are as they were (for the log).
-fn outcome(data: &Path, secrets: &MemoryStore, started: &anyhow::Result<AppState>) -> String {
-    let mut names: Vec<String> = std::fs::read_dir(data).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
-    names.sort();
-    format!("{{\"started\":{},\"data_folder_after\":{names:?},\"tokens_as_they_were\":{}}}", started.is_ok(), tokens_as_they_were(secrets))
-}
-
 fn tokens_as_they_were(s: &MemoryStore) -> bool {
     s.get("trakt-token").unwrap().as_deref() == Some(TRAKT)
         && s.get("site_device_token").unwrap().as_deref() == Some(DEVICE)
@@ -204,7 +154,6 @@ fn fix4_a_test_versions_database_is_left_exactly_as_it_was() {
     assert!(before.iter().any(|(p, ..)| p.ends_with("anime-desktop.sqlite3-wal")) && before.iter().any(|(p, ..)| p.ends_with("anime-desktop.sqlite3-shm")));
     for _ in 0..2 {
         let started = AppState::with(data.clone(), testkit::offline, secrets.clone());
-        println!("{}", outcome(&data, &secrets, &started));
         let e = started.err().expect("the start stops");
         let text = format!("{e:#}");
         println!("{{\"message\":{text:?}}}");
@@ -235,7 +184,6 @@ fn fix4_a_wal_without_its_database_is_left_where_it_is() {
     let secrets = tokens();
     let before = snapshot(&data);
     let started = AppState::with(data.clone(), testkit::offline, secrets.clone());
-    println!("{}", outcome(&data, &secrets, &started));
     let e = started.err().expect("the start stops");
     let text = format!("{e:#}");
     assert!(text.contains(&format!("{}-wal", data.join("anime-desktop.sqlite3").display())), "{text}");
@@ -259,7 +207,6 @@ fn fix4_a_play_journal_without_its_database_is_kept() {
     let before = snapshot(&data);
     for _ in 0..2 {
         let started = AppState::with(data.clone(), testkit::offline, secrets.clone());
-        println!("{}", outcome(&data, &secrets, &started));
         let e = started.err().expect("the start stops");
         assert!(format!("{e:#}").contains(&data.join("plays").display().to_string()), "{e:#}");
     }
@@ -313,8 +260,8 @@ fn fix4_r3_06_a_stuck_play_never_holds_back_another_plays_end() {
     let w = work(&db);
     let (ia, fa) = cached(&st, &db, w, 5, HASH_A);
     let (ib, fb) = cached(&st, &db, w, 6, HASH_B);
-    let (a, ta) = play(&st, &db, ia, &fa);
-    let (b, tb) = play(&st, &db, ib, &fb);
+    let (a, ta) = play_cached(&st, &db, ia, &fa);
+    let (b, tb) = play_cached(&st, &db, ib, &fb);
     percent(&a, 30.0);
     percent(&b, 40.0);
     wait("A's 30 % and B's 40 % are on disk", 5.0, || on_disk(&st, &ta, 30.0, false) && on_disk(&st, &tb, 40.0, false));
@@ -329,16 +276,7 @@ fn fix4_r3_06_a_stuck_play_never_holds_back_another_plays_end() {
     percent(&b, 90.0);
     std::thread::sleep(Duration::from_millis(100));
     end_file(&b);
-    let t = Instant::now();
-    let landed = (|| {
-        while t.elapsed() < Duration::from_secs(8) {
-            if on_disk(&st, &tb, 90.0, true) {
-                return Some(t.elapsed());
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        None
-    })();
+    let landed = wait_for_final_sample(&st, &tb);
     println!("{{\"b_end_on_disk_after_s\":{:?},\"a_on_disk\":{:?}}}", landed.map(|d| d.as_secs_f64()), st.journal().read(&ta).and_then(|e| e.sample.percent));
     let release = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(1500));
@@ -370,8 +308,8 @@ fn fix4_r3_06_closing_the_app_waits_for_each_play_on_its_own() {
     let w = work(&db);
     let (ia, fa) = cached(&st, &db, w, 5, HASH_A);
     let (ib, fb) = cached(&st, &db, w, 6, HASH_B);
-    let (a, ta) = play(&st, &db, ia, &fa);
-    let (b, tb) = play(&st, &db, ib, &fb);
+    let (a, ta) = play_cached(&st, &db, ia, &fa);
+    let (b, tb) = play_cached(&st, &db, ib, &fb);
     percent(&a, 30.0);
     percent(&b, 40.0);
     wait("A's 30 % and B's 40 % are on disk", 5.0, || on_disk(&st, &ta, 30.0, false) && on_disk(&st, &tb, 40.0, false));
@@ -385,16 +323,7 @@ fn fix4_r3_06_closing_the_app_waits_for_each_play_on_its_own() {
     std::thread::sleep(Duration::from_millis(200));
     let s = st.clone();
     let exit = std::thread::spawn(move || plays::end_all_at_exit(&s));
-    let t = Instant::now();
-    let landed = (|| {
-        while t.elapsed() < Duration::from_secs(8) {
-            if on_disk(&st, &tb, 90.0, true) {
-                return Some(t.elapsed());
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        None
-    })();
+    let landed = wait_for_final_sample(&st, &tb);
     println!("{{\"b_final_on_disk_after_s\":{:?}}}", landed.map(|d| d.as_secs_f64()));
     drop(disk);
     exit.join().unwrap();
@@ -419,12 +348,12 @@ fn fix4_r3_07_ipc_ending_early_never_frees_the_lease_of_a_running_player() {
     let db = st.db().unwrap();
     let w = work(&db);
     let (item, file) = cached(&st, &db, w, 5, HASH_A);
-    let (mpv, _) = play(&st, &db, item, &file);
+    let (mpv, _) = play_cached(&st, &db, item, &file);
     let pid = mpv.player.id();
     wait("the player starts its own program", 5.0, || !children_of(pid).is_empty());
     let tree: Vec<u32> = std::iter::once(pid).chain(children_of(pid)).collect();
     percent(&mpv, 50.0);
-    std::thread::sleep(Duration::from_millis(200));
+    wait("progress before IPC closes", 5.0, || st.now.lock().unwrap().as_ref().and_then(|n| n.position) == Some(50.0 * 14.0));
     let watch = Watch::start(&st, &mpv);
     mpv.hang_up();
     wait("the play has ended", 15.0, || st.plays.all().is_empty());
@@ -449,7 +378,7 @@ fn fix4_r3_07_ipc_ending_early_with_a_player_that_cannot_be_closed_keeps_its_lea
     let db = st.db().unwrap();
     let w = work(&db);
     let (item, file) = cached(&st, &db, w, 5, HASH_A);
-    let (mpv, token) = play(&st, &db, item, &file);
+    let (mpv, token) = play_cached(&st, &db, item, &file);
     st.plays.all()[0].unclosable.store(true, Ordering::SeqCst);
     percent(&mpv, 92.0);
     std::thread::sleep(Duration::from_millis(200));
@@ -479,19 +408,20 @@ fn fix4_r3_07_in_the_close_race_the_lease_goes_after_the_whole_player() {
     let db = st.db().unwrap();
     let w = work(&db);
     let (item, file) = cached(&st, &db, w, 5, HASH_A);
-    let (mpv, _) = play(&st, &db, item, &file);
+    let (mpv, _) = play_cached(&st, &db, item, &file);
     let pid = mpv.player.id();
     wait("the player starts its own program", 5.0, || !children_of(pid).is_empty());
     percent(&mpv, 60.0);
-    std::thread::sleep(Duration::from_millis(200));
+    wait("progress before app exit", 5.0, || st.now.lock().unwrap().as_ref().and_then(|n| n.position) == Some(60.0 * 14.0));
     let watch = Watch::start(&st, &mpv);
     plays::end_all_at_exit(&st);
+    let gone_at_exit = mpv.player.gone();
     let seen = watch.stop();
     println!("{{\"lease_gone_while_the_player_ran\":{seen},\"leases\":{}}}", leases(&db));
     let _ = mpv.player.close(Duration::ZERO);
     assert!(!seen, "the lease went while a process of the player still ran");
     assert_eq!(leases(&db), 0);
-    assert!(mpv.player.gone());
+    assert!(gone_at_exit, "the player job was still running when app exit returned");
 }
 
 /// Watches, every millisecond, whether the lease is gone while a process
@@ -505,18 +435,20 @@ impl Watch {
     fn start(st: &AppState, mpv: &testkit::FakeMpv) -> Watch {
         let stop = Arc::new(AtomicBool::new(false));
         let (s, player, st) = (stop.clone(), mpv.player.clone(), st.clone());
+        let (ready, started) = std::sync::mpsc::sync_channel(0);
         let thread = std::thread::spawn(move || {
             let db = st.db().unwrap();
-            let mut seen = false;
+            // Check the lease first. Once the job is empty it stays empty.
+            let released_early = || leases(&db) == 0 && !player.gone();
+            let mut seen = released_early();
+            ready.send(()).unwrap();
             while !s.load(Ordering::SeqCst) {
-                // the lease first: once the job is empty it stays empty
-                if leases(&db) == 0 && !player.gone() {
-                    seen = true;
-                }
                 std::thread::sleep(Duration::from_millis(1));
+                seen |= released_early();
             }
-            seen
+            released_early() || seen
         });
+        started.recv_timeout(Duration::from_secs(10)).expect("first lease sample");
         Watch { stop, thread }
     }
 

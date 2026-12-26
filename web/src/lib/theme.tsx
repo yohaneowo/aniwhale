@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useMemo, useState } from "react";
 
 // Light and dark like the main site (class on <html>, dark by default). The main site uses
 // next-themes, whose no-flash script is inline; this site forbids inline scripts, so index.html
@@ -29,8 +29,6 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     apply(initial);
     return initial;
   });
-
-  useEffect(() => apply(theme), [theme]);
 
   const setTheme = useCallback((next: Theme) => {
     apply(next);

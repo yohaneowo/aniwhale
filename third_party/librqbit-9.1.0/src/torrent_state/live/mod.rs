@@ -1872,7 +1872,7 @@ impl PeerHandler {
                 match chunk_marking_result {
                     Some(ChunkMarkingResult::Completed) => {
                         trace!("piece={} done, will write and checksum", piece.index);
-                        // Remove from inflight to prevent others from stealing it during hash check.
+                        // Transfer ownership to the verifier before releasing the lock.
                         g.get_pieces_mut()?.take_inflight(chunk_info.piece_index)
                     }
                     Some(ChunkMarkingResult::PreviouslyCompleted) => {
@@ -1890,8 +1890,7 @@ impl PeerHandler {
                 }
             };
 
-            // We don't care about per piece lock anymore, as it's removed from inflight pieces.
-            // It shouldn't impact perf anyway, but dropping just in case.
+            // The tracker excludes verifying pieces from both reservation and stealing.
             drop(ppl_guard);
 
             let full_piece_download_time = match full_piece_download_time {
@@ -1902,9 +1901,9 @@ impl PeerHandler {
             match state
                 .file_ops()
                 .check_piece(chunk_info.piece_index)
-                .with_context(|| format!("error checking piece={index}"))?
+                .with_context(|| format!("error checking piece={index}"))
             {
-                true => {
+                Ok(true) => {
                     {
                         let mut g = state.lock_write("mark_piece_downloaded");
                         g.get_pieces_mut()?
@@ -1945,18 +1944,20 @@ impl PeerHandler {
 
                     state.transmit_haves(chunk_info.piece_index);
                 }
-                false => {
+                failed => {
+                    state
+                        .lock_write("mark_piece_broken")
+                        .get_pieces_mut()?
+                        .mark_piece_hash_failed(chunk_info.piece_index);
+                    state.new_pieces_notify.notify_waiters();
+                    // A local read error needs the same retry, without blaming the peer.
+                    failed?;
                     warn!(
                         id = state.shared.id,
                         info_hash = ?state.shared.info_hash,
                         ?addr,
                         "checksum for piece={} did not validate. disconnecting peer.", index
                     );
-                    state
-                        .lock_write("mark_piece_broken")
-                        .get_pieces_mut()?
-                        .mark_piece_hash_failed(chunk_info.piece_index);
-                    state.new_pieces_notify.notify_waiters();
                     anyhow::bail!("i am probably a bogus peer. dying.")
                 }
             };

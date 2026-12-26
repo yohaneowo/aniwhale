@@ -7,8 +7,7 @@
 //! Manager. Without a token, or while the proxy answers 503 `disabled` (no
 //! source chosen yet), danmaku are 「彈幕未啟用」.
 //!
-//! What leaves the machine for one video: its file name (without folder and
-//! extension), the MD5 of its first 16 MiB and its size. Never the video.
+//! See [`super::MatchQuery`] for the video metadata sent for matching.
 //!
 //! Fix 3 (review R3-10): a device token belongs to one site — the
 //! normalized scheme, host and port of the base it was pasted for
@@ -155,19 +154,29 @@ fn is_md5(h: &str) -> bool {
 /// What a local test server refuses to be given.
 pub const TEST_ONLY: &str = "本機測試伺服器（http）只用另外存的測試用 token（ydtest_ 開頭）：網站發的 ydt_ token 不會用 http 送出";
 
-/// Keep (or, empty, remove) the token for the site `base` names. Plain
-/// http (a local test server) takes only a test token (fix 4, R3-10).
-pub fn store_token(secrets: &dyn SecretStore, base: &str, token: &str) -> Result<()> {
+/// Validate before an identity change retires any active plays.
+pub fn validate_token(base: &str, token: &str) -> Result<()> {
     anyhow::ensure!(origin(base).is_some(), "網址要是 https://…（本機測試可以用 http://127.0.0.1:…）");
-    let key = token_key(base);
     let t = token.trim();
     if t.is_empty() {
-        return secrets.delete(&key);
+        return Ok(());
     }
     if is_local_test(base) {
         anyhow::ensure!(valid_test_token(t), "{TEST_ONLY}");
     } else {
         anyhow::ensure!(valid_token(t), "這不是網站發的裝置 token（應該是 ydt_ 開頭、共 47 個字元）");
+    }
+    Ok(())
+}
+
+/// Keep (or, empty, remove) the token for the site `base` names. Plain
+/// http (a local test server) takes only a test token (fix 4, R3-10).
+pub fn store_token(secrets: &dyn SecretStore, base: &str, token: &str) -> Result<()> {
+    validate_token(base, token)?;
+    let key = token_key(base);
+    let t = token.trim();
+    if t.is_empty() {
+        return secrets.delete(&key);
     }
     secrets.set(&key, t)
 }
@@ -205,7 +214,7 @@ impl SiteProxy {
     fn send(&self, req: &Request) -> Result<Value> {
         // the last check before anything leaves (fix 4): over plain http a
         // request goes only to this machine, with a test token or none
-        if !req.url.starts_with("https://") {
+        if !origin_of(&req.url).is_some_and(|(scheme, _, _)| scheme == "https") {
             let bearer = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Authorization")).map(|(_, v)| v.trim_start_matches("Bearer ").to_string());
             if !is_local_test(&req.url) || bearer.is_some_and(|t| !valid_test_token(&t)) {
                 return Err(Disabled(TEST_ONLY).into());
@@ -359,11 +368,6 @@ impl DanmakuSource for SiteProxy {
         let mut headers = self.headers()?;
         headers.push(("Content-Type".into(), "application/json".into()));
         let name: String = q.file_name.chars().take(512).collect();
-        // exactly these: name, hash, size (and the length when known, and
-        // the work's Bangumi id with the episode number when both are known).
-        // Phase 3d: a 放映廳 video has no file here to hash (§7.3.6): its
-        // query carries no MD5, and then no fileHash is sent (the proxy
-        // matches by name and the Bangumi episode)
         let mut body = json!({ "fileName": name, "fileSize": q.file_size });
         if is_md5(&q.file_hash) {
             body["fileHash"] = json!(q.file_hash);
@@ -380,12 +384,23 @@ impl DanmakuSource for SiteProxy {
     }
 
     fn comments(&self, episode_id: &str) -> Result<Vec<Comment>> {
+        self.comments_for(episode_id, None)
+    }
+
+    fn comments_for(&self, episode_id: &str, provider: Option<&str>) -> Result<Vec<Comment>> {
         if episode_id.is_empty() || episode_id.len() > 64 {
             bail!("彈幕集數代號不對");
         }
         let url = format!("{}/api/danmaku/comment/{}?convert=none", self.base, path_segment(episode_id));
         let req = Request { method: Method::Get, url, headers: self.headers()?, body: None };
-        Ok(parse_comments(&self.send(&req)?))
+        let reply = self.send(&req)?;
+        if let (Some(expected), Some(actual)) = (provider, reply["provider"].as_str()) {
+            if expected != actual {
+                return Err(super::ProviderChanged.into());
+            }
+        }
+        anyhow::ensure!(reply["comments"].is_array(), SiteError::BadAnswer);
+        Ok(parse_comments(&reply))
     }
 }
 
@@ -399,7 +414,7 @@ mod tests {
 
     const BASE: &str = "https://dev.example.test/";
 
-    fn proxy(http: Arc<Recorder>, token: Option<&str>) -> SiteProxy {
+    fn proxy(http: Arc<dyn Http>, token: Option<&str>) -> SiteProxy {
         let s = Arc::new(MemoryStore::default());
         if let Some(t) = token {
             store_token(s.as_ref(), BASE, t).unwrap();
@@ -409,6 +424,57 @@ mod tests {
 
     fn q() -> MatchQuery {
         MatchQuery { file_name: "[G] A - 01 [1080p]".into(), file_hash: "0123456789abcdef0123456789abcdef".into(), file_size: 734_003_200, duration: 0, bangumi_episode: None }
+    }
+
+    #[test]
+    fn uppercase_https_uses_the_same_site_token() {
+        let secrets = Arc::new(MemoryStore::default());
+        store_token(secrets.as_ref(), BASE, TOKEN).unwrap();
+        let http = Arc::new(Recorder::new(|_| json_response(200, json!({"matches": []}))));
+        SiteProxy::new(http.clone(), secrets, "HTTPS://dev.example.test").match_file(&q()).unwrap();
+        assert_eq!(http.requests().len(), 1);
+    }
+
+    #[test]
+    fn malformed_comments_do_not_poison_the_cache() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        for reply in [Value::Null, json!({}), json!({"comments": null}), json!({"comments": {}})] {
+            let p = proxy(Arc::new(Recorder::new(move |_| json_response(200, reply.clone()))), Some(TOKEN));
+            let e = super::super::comments_cached(&db, &p, "site:a", "1").unwrap_err();
+            assert_eq!(e.downcast_ref::<SiteError>(), Some(&SiteError::BadAnswer));
+            assert!(db.cache_get("danmaku:site:a:1").unwrap().is_none());
+        }
+        let p = proxy(Arc::new(Recorder::new(|_| json_response(200, json!({"comments": []})))), Some(TOKEN));
+        assert!(super::super::comments_cached(&db, &p, "site:a", "1").unwrap().is_empty());
+        assert!(db.cache_get("danmaku:site:a:1").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_provider_change_rematches_before_caching_comments() {
+        use crate::media::{self, DanmakuState};
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let key = media::media_key(&q().file_hash, q().file_size);
+        media::save_danmaku_match(&db, &key, "A", "site:a", DanmakuState::Matched, Some(("1", "A", "", 0.0)), &json!([]), None).unwrap();
+        let http = Arc::new(Recorder::new(|req| {
+            if req.url.ends_with("/match") {
+                json_response(200, json!({"provider":"b","isMatched":true,"matches":[{"episodeId":"2"}]}))
+            } else {
+                json_response(200, json!({"provider":"b","comments":[{"id":"1","time":1.0,"mode":"scroll","color":255,"text":"from B"}]}))
+            }
+        }));
+        let p = proxy(http.clone(), Some(TOKEN));
+        let tmp = tempfile::tempdir().unwrap();
+        let before = media::danmaku(&db, &key).unwrap();
+        db.conn.execute("INSERT INTO write_session(id, plan_id, account_id, started_at) VALUES (1, 1, 'a', 'n')", []).unwrap();
+        let play = || crate::danmaku::prepare(&db, &p, &q(), &Default::default(), tmp.path()).unwrap();
+        assert!(play().ass_text.unwrap().contains("from B"));
+        assert_eq!(media::danmaku(&db, &key).unwrap(), before);
+        assert_eq!(http.requests().len(), 3);
+        assert!(db.cache_get("danmaku:site:a:1").unwrap().is_none());
+        assert!(db.cache_get("danmaku:site:b:2").unwrap().is_some());
+        db.conn.execute("DELETE FROM write_session", []).unwrap();
+        assert_eq!(play().shown, 1);
+        assert_eq!(media::danmaku(&db, &key).unwrap().unwrap().source, "site:b");
     }
 
     #[test]
@@ -557,8 +623,7 @@ mod tests {
         assert!(http.requests().is_empty());
     }
 
-    /// The requests: the two endpoints, the device token as Bearer, only the
-    /// three facts about the video; the answers in the proxy's shape.
+    /// A file match without duration or Bangumi data, followed by a comment request.
     #[test]
     fn match_and_comments_through_the_proxy() {
         let http = Arc::new(Recorder::new(|r| {
@@ -642,19 +707,7 @@ mod tests {
                 anyhow::bail!("POST https://dev.example.test/api/danmaku/match: Connection refused (10.0.0.7:443) hunter2")
             }
         }
-        let s = SiteProxy::new(
-            Arc::new(Down),
-            {
-                let m = Arc::new(MemoryStore::default());
-                store_token(m.as_ref(), BASE, TOKEN).unwrap();
-                m
-            },
-            BASE,
-        )
-        .match_file(&q())
-        .map(|_| ())
-        .unwrap_err();
-        let s = format!("{s:#}");
+        let s = format!("{:#}", proxy(Arc::new(Down), Some(TOKEN)).match_file(&q()).unwrap_err());
         assert!(s.contains("site-network") && !s.contains("10.0.0.7") && !s.contains("hunter2"), "{s}");
     }
 

@@ -65,9 +65,7 @@ $conf = Get-Content (Join-Path $repo "src-tauri\tauri.conf.json") -Raw | Convert
 $product = if ($ProductName) { $ProductName } else { $conf.productName }
 Write-Output "version $version, product name $product"
 
-# ---- where the output goes (phase 3 OSC fix 2, review 2 H2): resolved and checked now, before anything
-# is built — never the repo or a source tree (src-tauri, crates, web, tools), so the program copy can
-# never land on, or take the place of, the source mpv-config (tools\build-lib.ps1)
+# Reject unsafe output paths before starting a build.
 . (Join-Path $PSScriptRoot "build-lib.ps1")
 $outDir = Resolve-OutDir $Out $repo
 Write-Output "output folder $outDir"
@@ -88,8 +86,8 @@ if ($UpdateUrl) {
         $insecure = $true
         Write-Warning "test build: updates over plain http from $UpdateUrl"
     } elseif ($u.Scheme -ne "https") { throw "an update URL must be https: $UpdateUrl" }
-    if (-not $DownloadBase) {
-        $DownloadBase = if ($urlFromRepo) { "https://github.com/$ReleaseRepo/releases/download/v$version" } else { $UpdateUrl.Substring(0, $UpdateUrl.LastIndexOf('/')) }
+    if (-not $DownloadBase -and $urlFromRepo) {
+        $DownloadBase = "https://github.com/$ReleaseRepo/releases/download/v$version"
     }
     Write-Output "update URL $UpdateUrl"
 } else {
@@ -109,11 +107,9 @@ if (-not (Test-Path $mpvLicense)) { throw "no LICENSE.GPL in ${MpvDir}: mpv is o
 $resources[(Resolve-Path $mpvLicense).Path] = "mpv/LICENSE.GPL"
 Write-Output "mpv $mpvExe ($((Get-Item $mpvExe).VersionInfo.ProductVersion))"
 
-# ---- the app's own mpv configuration (phase 3 OSC): mpv-config\ next to the app, file by file
-# (the control bar script, input.conf, mpv.conf, the Anime4K shaders and their license)
+# Stage the app configuration beside the executable.
 $mpvConfig = Join-Path $repo "src-tauri\mpv-config"
-# every file the bar needs (the same list as osc::REQUIRED; the app refuses a folder missing any,
-# so the installer never ships half a bar — phase 3 OSC fix 1, review H2)
+# Keep in sync with osc::REQUIRED.
 $requiredConfig = @(
     "scripts/aniwhale.lua",
     "mpv.conf",
@@ -159,6 +155,7 @@ try {
 
 # A queued build may have waited while an output path changed.
 $outDir = Resolve-OutDir $Out $repo
+$manifest = Get-UpdateManifestPath $outDir $UpdateUrl
 
 # ---- the WebView2 bootstrapper put in the installer (docs §1): Microsoft's, checked
 # Microsoft's code-signing roots (Microsoft Root Certificate Authority 2010 and 2011, Microsoft
@@ -268,14 +265,9 @@ $sigFile = "$($setup.FullName).sig"
 if (-not (Test-Path $sigFile)) { throw "no update signature $sigFile (is bundle.createUpdaterArtifacts on?)" }
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 Copy-Item $setup.FullName, $sigFile $outDir -Force
-# ---- a copy of the program as installed, for a run without the installer: the exe with
-# mpv-config\ beside it. A release program takes ANIME_DESKTOP_MPV_CONFIG first when it is set and
-# not empty, then the mpv-config\ next to it, never the source tree (src-tauri\src\osc.rs
-# candidates; review H2): start it without that variable. mpv itself is not copied here (only the
-# installer carries mpv\), so this copy finds no bundled mpv beside it. Fix 2
-# (review 2 H2): prepared in a new folder of this run, checked there, then put in place; an
-# mpv-config\ already in the output folder is replaced only when it is this script's own untouched
-# output (its manifest matches every file) — anything else stops the script and is left as it is
+$artifacts = @((Join-Path $outDir $setup.Name), (Join-Path $outDir "$($setup.Name).sig"))
+# Only the installer bundles mpv. Unset ANIME_DESKTOP_MPV_CONFIG to test
+# the staged mpv-config beside the executable.
 $exe = Join-Path $repo "target\release\anime-desktop.exe"
 if (-not (Test-Path $exe)) { throw "no $exe after the build" }
 $outConfig = Copy-ProgramBeside -OutDir $outDir -Exe $exe -MpvConfig $mpvConfig -Verify { param($dir) Assert-MpvConfigComplete $dir "the program copy's mpv-config" }
@@ -291,13 +283,14 @@ if ($UpdateUrl) {
         platforms = [ordered]@{
             "windows-x86_64" = [ordered]@{
                 signature = (Get-Content $sigFile -Raw).Trim()
-                url = "$DownloadBase/$($setup.Name)"
+                url = Get-InstallerUrl $u $DownloadBase $setup.Name
             }
         }
     }
-    Write-Utf8 (Join-Path $outDir "latest.json") ($latest | ConvertTo-Json -Depth 8)
+    Write-Utf8 $manifest ($latest | ConvertTo-Json -Depth 8)
+    $artifacts += $manifest
 }
-Get-ChildItem $outDir -File | Where-Object { $_.Name -like "*$version*" -or $_.Name -eq "latest.json" } | ForEach-Object { "{0}  {1} bytes  sha256 {2}" -f $_.Name, $_.Length, (Get-FileHash $_.FullName -Algorithm SHA256).Hash }
+Get-Item -LiteralPath $artifacts | ForEach-Object { "{0}  {1} bytes  sha256 {2}" -f $_.Name, $_.Length, (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
 } finally {
     if ($ownsSlot) { $buildSlot.ReleaseMutex() }
     $buildSlot.Dispose()

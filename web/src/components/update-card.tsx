@@ -2,7 +2,6 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { updateSummary, type UpdateStatus } from "@/lib/update";
 
-/// 設定 → 更新: the 自動更新 switch and 「檢查更新」.
 export function UpdateCard({ s, locked, onAuto, onCheck }: { s: UpdateStatus; locked: boolean; onAuto: (on: boolean) => void; onCheck: () => void }) {
   return (
     <Card>

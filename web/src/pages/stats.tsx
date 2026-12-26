@@ -40,7 +40,6 @@ export function StatsPage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted) =
     api
       .statsDashboard(asked.range, asked.scope)
       .then((v) => {
-        // a newer request was sent since, or this answer is not of the selection shown now: dropped
         if (mine !== seq.current) return;
         if (v.dashboard.range !== selected.current.range || v.dashboard.scope !== selected.current.scope) return;
         setView(v);
@@ -311,7 +310,7 @@ export function Bars({ bars }: { bars: Bar[] }) {
             aria-expanded={open === i}
             onClick={() => setOpen(open === i ? null : i)}
           >
-            <span className="text-[10px] leading-none text-muted-foreground opacity-0 group-hover:opacity-100 aria-expanded:opacity-100">{b.count || ""}</span>
+            <span className="text-[10px] leading-none text-muted-foreground opacity-0 group-hover:opacity-100 group-aria-expanded:opacity-100">{b.count || ""}</span>
             <span className={cn("w-full rounded-t-[4px] bg-primary transition-colors", open === i ? "bg-primary" : "bg-primary/80 group-hover:bg-primary")} style={{ height: `${Math.max(heights[i], b.count ? 4 : 0)}%` }} />
             <span className={cn("w-full truncate text-center text-[10px] leading-none text-muted-foreground", bars.length > 16 && i % 2 === 1 && "invisible")}>{b.label}</span>
           </button>

@@ -3,6 +3,7 @@
 //! * conflicts.json: the prototype's 30 conflict fixtures (labels written before
 //!   the planner ran); must still match 100 %.
 //! * exceptions.json: the two owner-approved exceptions and the episode-list check.
+//!
 //! Every set is run twice: applying run 1 to a simulated Trakt must leave
 //! nothing for run 2 (no duplicate plays), and no request is ever made.
 //! The prototype's answers include the show rating, so the fixtures run with
@@ -29,6 +30,9 @@ fn prototype_30_conflict_fixtures() {
 #[test]
 fn exception_fixtures() {
     let cases = load("model/exceptions.json");
+    let mut ids: Vec<_> = cases.iter().map(|c| c.id.as_u64().unwrap()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (101..=108).chain(201..=210).collect::<Vec<u64>>());
     let s = run(&cases);
     assert!(s.mismatches.is_empty(), "{}", s.mismatches.join("\n"));
     assert_eq!(s.matched, s.cases);

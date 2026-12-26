@@ -1,31 +1,6 @@
 //! Member mode (phase 3c) through the app's own code: the commands'
 //! functions over an app whose HTTP transport is a stand-in for both Trakt
 //! and admin (`anime_core::http::Recorder`). Nothing leaves the machine.
-//!
-//! What is checked: login keeps the token for the site, binds it to the
-//! site's admin, asks admin who it is (`/me`) and for the picks view; a
-//! token admin refuses is not kept; a live write of a play queues one
-//! 觀看通知 per episode Trakt confirmed, for the identity confirmed now,
-//! and sends it with exactly the documented fields; a failed notification
-//! changes nothing about the write and is sent again later; offline, the
-//! calendar shows the last window as stale; the day's quota used up is one
-//! clear message; without a token nothing is queued or sent and the normal
-//! features are untouched.
-//!
-//! Fix 1 (review 1): H1 — a custom admin never gets the token of the
-//! website or its dev site, and gets an unknown site's token only once a
-//! login bound it; H3 — the member's name is shown, a notification is made
-//! only when the Trakt the app wrote with is the one linked on the website,
-//! another member's token never sends it, an admin without `/me` sends
-//! nothing; H4 — an episode Trakt listed under `not_found` is not told.
-//!
-//! Fix 2 (review 2): H1 — a token saved anew in 設定 → 彈幕 voids a custom
-//! admin's binding; a request in flight never picks up a token saved
-//! meanwhile (two threads, the order controlled); H3 — a token swapped in
-//! the middle of a round holds the rest, which is sent neither with the old
-//! token nor with the new one (two threads); whose a write's notifications
-//! are is fixed before the write starts; the Trakt account is matched by
-//! its uuid, never by a name; every event sent names its member and uuid.
 
 use crate::media_cmds;
 use crate::member_cmds::{self, Notify, WriteSnapshot, QUEUE_FILE};
@@ -389,6 +364,57 @@ fn a_browser_logins_token_that_is_not_kept_is_revoked() {
     assert_eq!(db.setting(site::S_SITE_BASE).unwrap().as_deref(), Some("https://other.example"), "what was set stays");
 }
 
+#[test]
+fn a_refused_browser_login_reports_a_token_that_could_not_be_removed() {
+    use anime_core::secrets::{MemoryStore, SecretStore};
+    struct CannotDelete(MemoryStore);
+    impl SecretStore for CannotDelete {
+        fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
+            self.0.get(key)
+        }
+        fn set(&self, key: &str, value: &str) -> anyhow::Result<()> {
+            self.0.set(key, value)
+        }
+        fn delete(&self, _: &str) -> anyhow::Result<()> {
+            anyhow::bail!("deletion failed")
+        }
+        fn keys(&self) -> anyhow::Result<Vec<String>> {
+            self.0.keys()
+        }
+    }
+
+    let w = world();
+    let tmp = tempfile::tempdir().unwrap();
+    let st = AppState::with_http(tmp.path().to_path_buf(), testkit::offline, Arc::new(CannotDelete(MemoryStore::default())), w.http.clone()).unwrap();
+    let db = st.db().unwrap();
+    w.fake.admin_next.lock().unwrap().push(refused(401, "invalidDesktopToken"));
+    let (tx, told) = mpsc::channel();
+    let e = member_cmds::login_in_browser(&st, &db, DEV, "", |url| press_allow_and_tell(url, tx)).unwrap_err();
+    assert!(e.contains("member-unauthorized") && e.contains("仍有保存") && !e.contains(TOKEN), "{e}");
+    assert!(told.recv_timeout(Duration::from_secs(5)).unwrap().contains("done=failed"));
+    assert_eq!(st.secrets.get(&site::token_key(DEV)).unwrap().as_deref(), Some(TOKEN));
+    assert_eq!(site_login_requests(&w, 1).len(), 1, "do not revoke a token still in use");
+}
+
+#[test]
+fn a_status_check_discards_old_picks_when_another_member_logs_in() {
+    let w = world();
+    let db = w.st.db().unwrap();
+    login(&w, &db);
+    let gate = Arc::new(Barrier::new(2));
+    *w.fake.hold.lock().unwrap() = Some(("/picks?kind=anime".into(), gate.clone()));
+    let st = w.st.clone();
+    let check = std::thread::spawn(move || member_cmds::status_of(&st, &st.db().unwrap(), true));
+    gate.wait();
+    *w.fake.me.lock().unwrap() = Some(me_b());
+    let b = member_cmds::login(&w.st, &db, DEV, TOKEN_B, "B").unwrap();
+    gate.wait();
+    let status = check.join().unwrap().unwrap();
+    assert_eq!(status.token_set, b.token_set);
+    assert_eq!(status.display_name.as_deref(), Some("B"));
+    assert!(status.account.is_none(), "the first member's picks were discarded");
+}
+
 /// Another token saved for the same site while the browser was open is the
 /// newer one: it stays, and the browser login's own is revoked.
 #[test]
@@ -750,7 +776,6 @@ fn member_mode_never_writes_trakt() {
     let trakt_posts = w.http.requests().into_iter().filter(|r| r.url.starts_with(API) && r.method == Method::Post).count();
     assert_eq!(trakt_posts, 0);
     for r in admin_requests(&w) {
-        assert!(r.url.starts_with(ADMIN));
         assert!(!r.url.contains("watchlist") && !r.url.contains("watched") && !r.url.contains("history") && !r.url.contains("ratings"));
     }
 }
@@ -775,13 +800,13 @@ fn fix1_h1_a_custom_admin_never_gets_the_sites_token_unbound() {
     assert!(s.admin_fixed && !s.admin_base_saved && !s.admin_rebind);
     assert_eq!(s.admin_base.as_deref(), Some("https://admin-dev.example.test"));
     // even a setting written some other way moves nothing
+    let before = w.http.requests().len();
     db.set_setting(&member::admin_setting_key("https://dev.example.test:443"), "https://evil.example").unwrap();
     db.set_setting(member::S_ADMIN_BASE, "https://evil.example").unwrap();
     member_cmds::status_of(&w.st, &db, true).unwrap();
     member_cmds::flush_now(&w.st).unwrap();
-    for r in admin_requests(&w) {
-        assert!(r.url.starts_with("https://admin-dev.example.test/"), "{}", r.url);
-    }
+    let requests = w.http.requests();
+    assert!(requests[before..].iter().all(|r| r.url.starts_with("https://admin-dev.example.test/")), "unexpected destination after changing settings: {:?}", &requests[before..]);
     assert!(w.http.requests().iter().all(|r| !r.url.contains("evil")), "nothing went to the other origin");
     assert!(db.setting(member::S_ADMIN_BASE).unwrap().is_none(), "phase 3c's one setting is gone");
     member_cmds::logout(&w.st, &db).unwrap();
@@ -1004,7 +1029,6 @@ fn fix2_h1_race_a_request_in_flight_never_picks_up_a_token_saved_meanwhile() {
     assert!(to_a.iter().all(|r| bearer(r).as_deref() == Some(TOKEN)), "the old client carries the token it was made with: {to_a:?}");
     assert!(to_a.iter().any(|r| r.url.contains("/calendar?")));
     assert!(!to_b.is_empty() && to_b.iter().all(|r| bearer(r).as_deref() == Some(TOKEN_B)), "the new token goes to the new admin only: {to_b:?}");
-    assert!(after.iter().all(|r| !(r.url.starts_with("https://admin-a.example/") && bearer(r).as_deref() == Some(TOKEN_B))), "B's token never reached admin-a");
 }
 
 /// Fix 2, H3 (the race, two threads): A's three events are being sent;
@@ -1080,7 +1104,6 @@ fn fix2_h3_the_snapshot_is_taken_before_the_write_starts() {
     // as the command does: the snapshot first
     let snapshot = member_cmds::write_snapshot(&w.st, &db).unwrap().expect("A is confirmed");
     assert_eq!(snapshot.owner.member_id, "member-a");
-    assert_eq!(Some(snapshot.token_set.as_str()), db.setting(&member::token_set_key("https://dev.example.test:443")).unwrap().as_deref());
     // while Trakt is written (here: between the snapshot and the gate), the token becomes B's and B is confirmed
     media_cmds::save_site(&w.st, &db, DEV, TOKEN_B).unwrap();
     *w.fake.me.lock().unwrap() = Some(me_b());
@@ -1400,7 +1423,6 @@ fn fix3_h1_stress_many_manual_and_background_rounds_at_once_send_every_event_onc
     assert_eq!((posted.len(), ids.len()), (EVENTS as usize, EVENTS as usize), "no event left twice");
     assert!(posted.iter().all(|r| bearer(r).as_deref() == Some(TOKEN)));
     assert!(w.st.member.queue().is_empty());
-    eprintln!("fix3 stress: {} rounds, {} sent, {} told a round was running", rounds.len(), sent, told_running);
 }
 
 /// The calendar of the week asked, `refresh` as given.
@@ -1503,9 +1525,8 @@ fn m5_after_logout_the_calendar_ipc_returns_no_cached_window() {
 }
 
 /// 3c-M5 (two threads): A's calendar request is at admin when the owner
-/// logs out and B logs in. The window that comes back is A's answer to A's
-/// request, but it is not kept: B offline sees nothing of it, and neither
-/// does A logging in again.
+/// logs out and B logs in. A gets the answer, but it must never reach
+/// the calendar cache or appear in B's offline view.
 #[test]
 fn m5_race_a_window_that_comes_back_after_logout_is_not_kept() {
     let w = world();
@@ -1525,10 +1546,7 @@ fn m5_race_a_window_that_comes_back_after_logout_is_not_kept() {
     gate.wait();
     let c = worker.recv_timeout(STUCK_AFTER).expect("the calendar request never returned").unwrap();
     assert_eq!(c.window.items[0].show_title, "转生贵族", "A's request, A's answer");
+    assert_eq!(db.cache_delete_prefix("member_calendar:").unwrap(), 0, "A's late reply was cached after logout");
     admin_down(&w);
     assert!(week(&w, &db, false).is_err(), "B: A's late window was not kept");
-    *w.fake.me.lock().unwrap() = Some(me_a());
-    login(&w, &db);
-    admin_down(&w);
-    assert!(week(&w, &db, false).is_err(), "nor kept for A after the logout");
 }

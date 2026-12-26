@@ -3,9 +3,7 @@
 //! hold no junction, symlink, reparse point or hard link; one found, nothing
 //! is added and the owner is told where it is.
 //!
-//! On c68b7bc only the path down to the info hash folder was checked: a
-//! junction below it, or a file hard-linked to a file outside, was followed
-//! by librqbit's storage and written to (docs/evidence/fix2_bt_on_c68b7bc.rs).
+//! A junction or hard link below the hash folder used to redirect writes outside the cache.
 
 #![cfg(windows)]
 
@@ -81,15 +79,7 @@ fn r3_04_bt_never_writes_through_a_link_above_the_cache() {
     junction(&data, &real);
     let cache = data.join("bt-cache");
     let started = Engine::start(offline(&cache));
-    let added = started.as_ref().ok().map(|e| {
-        let (_, bytes) = made_up_torrent(&tmp.path().join("src"), "ep01.mkv", 256 * 1024, 4);
-        let meta = e.inspect(&Source::Torrent(bytes), &[], Duration::from_secs(10)).unwrap();
-        let dir = cache.join(&meta.info_hash);
-        let _ = std::fs::create_dir_all(&dir);
-        e.add(&meta, &dir, 0, &[]).is_ok()
-    });
     let behind: Vec<String> = std::fs::read_dir(&real).unwrap().flatten().map(|d| d.file_name().to_string_lossy().to_string()).collect();
-    println!("{{\"engine_started\":{},\"torrent_added\":{added:?},\"behind_the_junction\":{behind:?}}}", started.is_ok());
     let e = started.err().expect("BT does not start on a cache under a junction");
     assert!(format!("{e:#}").contains("連結"), "{e:#}");
     assert!(behind.is_empty(), "nothing written through the junction: {behind:?}");

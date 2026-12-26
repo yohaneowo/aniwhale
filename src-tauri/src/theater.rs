@@ -30,26 +30,11 @@
 //! Lock order (§7.5): `credentials` → `TheaterState`. `TheaterState` is a
 //! leaf: nothing is locked, written or asked over the network under it.
 //!
-//! **The generation** (review H1, H2, H4): the theater's generation moves
-//! on with every identity change, in the same credentials hold. It carries
-//! no secret; the page reads it ([`theater_identity`], and the
-//! `theater-identity` event on every change) and sends it with every
-//! command. A command whose generation is not the one now answers
-//! `theater-identity-changed` before anything is asked, and so does one
-//! whose generation moved on while it waited for the network (its answer
-//! is dropped). A play's every step that reaches beyond itself — coming to
-//! the front, taking the video area, starting mpv, asking for danmaku — is
-//! checked against its own generation first.
-//!
-//! **One gate for every side effect** (review 2, docs/phase3d-1-spec.md
-//! §18.4): the generation moves on only inside a hold of `credentials` (the
-//! caller of [`retire_locked`] holds it). A side effect of a snapshot is
-//! approved in such a hold too ([`approve`], [`approve_play`]): the
-//! generation is checked and the step that cannot be taken back — handing a
-//! request to the network, publishing a player — follows with no waiting in
-//! between. So every side effect is ordered against every identity change:
-//! approved before it (then it is that change's to clean up, like a request
-//! on its way) or refused after it.
+//! Identity changes advance the generation under `credentials` and notify
+//! the page via `theater-identity`. The page includes that generation in
+//! commands. Stale requests and replies return `theater-identity-changed`.
+//! [`approve`] and [`approve_play`] use the same lock to order publication
+//! or approval against identity changes. Network I/O runs outside the lock.
 
 use crate::member_cmds;
 use crate::plays::{Active, Key, Taken};
@@ -677,6 +662,7 @@ pub fn status_of(st: &AppState, gen: u64) -> R<Status> {
     with_snapshot(st, gen, |_, s| s.client.status())
 }
 
+// Keep the registered IPC contract for clients using the previous frontend adapters.
 #[tauri::command(async)]
 pub fn theater_lookup(state: tauri::State<AppState>, gen: u64, tmdb_id: u64, season: Option<u32>, episode: Option<u32>) -> R<Vec<Item>> {
     lookup_of(&state, gen, tmdb_id, season, episode)
@@ -935,6 +921,12 @@ impl Job {
         self.ended.load(Ordering::SeqCst)
     }
 
+    /// Tests: identify the live stand-in before spawn returns its pipe.
+    #[cfg(test)]
+    pub fn proxy_url(&self) -> String {
+        self.proxy.lock().unwrap().as_ref().unwrap().url()
+    }
+
     /// Tests: the pipe of its mpv, once one was started.
     #[cfg(test)]
     pub fn pipe_now(&self) -> Option<String> {
@@ -950,11 +942,13 @@ impl Job {
     /// What mpv reports (the IPC thread: memory only, never the disk).
     pub fn sample(&self, p: &Progress) {
         let mut g = self.pos.lock().unwrap_or_else(|e| e.into_inner());
-        if p.position.is_some() && p.position != g.position {
+        let position = p.position.or(g.position);
+        let duration = p.duration.or(g.duration);
+        if position != g.position || duration != g.duration {
             g.saved = false;
         }
-        g.position = p.position.or(g.position);
-        g.duration = p.duration.or(g.duration);
+        g.position = position;
+        g.duration = duration;
         g.watched = g.watched.max(p.watched_sec);
     }
 
@@ -1042,7 +1036,7 @@ impl Job {
         }
         st.db().and_then(|db| rows::write_resume(&db, &self.snap.member_key, &self.item_id, &self.source_id, &self.uid, p.position, p.duration))?;
         let mut g = self.pos.lock().unwrap_or_else(|e| e.into_inner());
-        if g.position == p.position {
+        if g.position == p.position && g.duration == p.duration {
             g.saved = true;
         }
         Ok(())
@@ -1197,14 +1191,10 @@ fn purchase_of_press(args: &PlayArgs) -> Result<(Option<Ack>, Option<HoldingArgs
 /// kept, sent or started.
 fn press_as_read(st: &AppState, snap: &Snapshot, item_id: &str, source_id: &str, read: Option<u64>, holding: Option<&HoldingArgs>, ack: Option<&Ack>) -> Result<()> {
     let read = read.filter(|r| *r > 0).ok_or(core_theater::TheaterError::BadRequest)?;
-    let ok = st.theater.reading(snap, item_id, read).is_some_and(|r| {
-        let confirmed = match (ack, &r.confirm) {
-            (Some(a), Some(c)) => a == c,
-            (None, None) => true,
-            _ => false,
-        };
-        r.playable && r.sources.iter().any(|s| s == source_id) && r.holding.as_ref() == holding && confirmed
-    });
+    let ok = st
+        .theater
+        .reading(snap, item_id, read)
+        .is_some_and(|r| r.playable && r.sources.iter().any(|s| s == source_id) && r.holding.as_ref() == holding && ack == r.confirm.as_ref());
     if ok {
         Ok(())
     } else {
@@ -1522,7 +1512,6 @@ fn operation_for(db: &Db, snap: &Snapshot, item_id: &str, source_id: &str, holdi
             return Ok(Operation { setting, request_id: p.request_id, fresh: false, ack });
         }
     }
-    final_ack_ok(holding, ack.as_ref())?;
     let p = PendingPlan {
         request_id: core_theater::new_request_id(),
         member_key: snap.member_key.clone(),
@@ -1624,8 +1613,7 @@ pub fn pending_settings_raw(db: &Db) -> Vec<(String, String)> {
 /// Tests: every operation kept, as stored.
 #[cfg(test)]
 pub fn pending_plans_raw(db: &Db) -> Vec<String> {
-    let mut q = db.conn.prepare("SELECT value FROM settings WHERE substr(key, 1, length(?1)) = ?1").unwrap();
-    q.query_map([PENDING_PLAN_PREFIX], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    pending_settings_raw(db).into_iter().map(|(_, value)| value).collect()
 }
 
 fn start(st: &AppState, db: &Db, job: &Arc<Job>, args: &PlayArgs, key: Key, mpv: std::path::PathBuf) -> Result<TheaterStarted> {
@@ -1763,10 +1751,13 @@ impl DanmakuSource for PlayDanmaku {
         a
     }
     fn comments(&self, episode_id: &str) -> Result<Vec<anime_core::danmaku::Comment>> {
+        self.comments_for(episode_id, None)
+    }
+    fn comments_for(&self, episode_id: &str, provider: Option<&str>) -> Result<Vec<anime_core::danmaku::Comment>> {
         #[cfg(test)]
         hold(&self.theater.holds.danmaku);
         self.current()?;
-        let c = self.src.comments(episode_id);
+        let c = self.src.comments_for(episode_id, provider);
         self.current()?;
         c
     }
@@ -1894,6 +1885,12 @@ fn worker(st: AppState, job: Arc<Job>) {
             let _ = job.write_resume(&st, false);
             next_resume = now + t.resume;
         }
+        // SQLite may have waited for a writer across the grant deadline.
+        let now = Instant::now();
+        if now >= grant_until {
+            job.stop(RENEW_LAPSED_NOTE);
+            return;
+        }
         if now < next_renew {
             continue;
         }
@@ -1904,7 +1901,6 @@ fn worker(st: AppState, job: Arc<Job>) {
             return;
         }
         let played = job.played.lock().unwrap_or_else(|p| p.into_inner()).next(job.watched());
-        job.renewals.fetch_add(1, Ordering::SeqCst);
         // review M6: the call is waited for only until the grant ends (the
         // answer of a call still on its way then is dropped)
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1914,7 +1910,11 @@ fn worker(st: AppState, job: Arc<Job>) {
             hold(&s.theater.holds.renew_thread);
             // review 2: approved on this thread, right before it goes to the
             // network (the thread's start is a wait of its own)
-            let answer = approve_play(&s, &j, || ()).and_then(|()| j.snap.client.renew(&j.plan.plan_id, Some(played)));
+            let answer = approve_play(&s, &j, || Instant::now() < grant_until).and_then(|valid| {
+                anyhow::ensure!(valid, RENEW_LAPSED_NOTE);
+                j.renewals.fetch_add(1, Ordering::SeqCst);
+                j.snap.client.renew(&j.plan.plan_id, Some(played))
+            });
             let _ = tx.send(answer);
         });
         let answer = match rx.recv_timeout(grant_until.saturating_duration_since(Instant::now())) {

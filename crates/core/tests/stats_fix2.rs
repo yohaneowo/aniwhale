@@ -1,70 +1,26 @@
-//! Phase 3b fix 2: the review-2 High findings still open after fix 1 (H1, H5),
-//! each as a test that fails on `2088bba` and passes with the fix
-//! (docs/phase3b-report.md §10). An integration test over the public API
-//! only, so the same file runs on the old commit. Everything runs against
-//! stand-ins: a throw-away SQLite file, an in-memory credential store, a
-//! recorded HTTP client. No network, no Credential Manager, no Trakt.
-//!
-//! The H1 tests drive the order the review described: a login or logout
-//! that has already written the credential store but whose database row is
-//! not committed yet (the app writes both inside one IMMEDIATE transaction;
-//! here a second connection holds that transaction open for a moment), while
-//! the statistics are at the step the review named.
+//! Statistics refresh uses a temporary SQLite file, in-memory secrets and recorded HTTP.
+//! A second connection pauses a login or logout after updating the credentials,
+//! before its IMMEDIATE transaction commits the account row.
 
 use anime_core::db::Db;
-use anime_core::http::{json_response, Method, Recorder, Request};
-use anime_core::model::{Kind, MapStatus, Mapping};
+use anime_core::http::{Method, Recorder, Request};
+use anime_core::model::Mapping;
 use anime_core::secrets::{MemoryStore, SecretStore};
 use anime_core::stats::*;
 use anime_core::store::{self, Shelf};
 use anime_core::trakt::{Trakt, TOKEN_KEY};
-use chrono::{DateTime, Duration, FixedOffset, Utc};
+use chrono::{Duration, Utc};
 use serde_json::json;
 use std::cell::Cell;
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock, Weak};
 use std::thread;
 use std::time::Duration as StdDuration;
 
-fn tpe() -> FixedOffset {
-    FixedOffset::east_opt(8 * 3600).unwrap()
-}
-
-fn at(s: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(s).unwrap().to_utc()
-}
-
-/// 2026-11-29 21:30 Taipei.
-fn now() -> DateTime<FixedOffset> {
-    at("2026-11-29T13:30:00Z").with_timezone(&tpe())
-}
-
-fn ep(id: u64, show: u64, season: u32, number: u32, when: &str) -> HistoryItem {
-    HistoryItem { id, watched_at: at(when), key: ItemKey::Episode { show, season, number }, title: format!("show{show}") }
-}
-
-fn snapshot(history: Vec<HistoryItem>) -> Snapshot {
-    Snapshot { account: "u1".into(), fetched_at: at("2026-11-29T13:00:00Z"), activities: Activities::default(), history, ratings: vec![], skipped: 0 }
-}
-
-fn work(id: i64, title: &str, eps: Option<u32>, mapping: Mapped) -> ShelfWork {
-    ShelfWork {
-        id,
-        title: title.into(),
-        shelf: Some(Shelf::Watching),
-        eps,
-        mapping_status: Some(MapStatus::Manual),
-        mapping: Some(mapping),
-        local_watched: BTreeSet::new(),
-        last_local_at: None,
-    }
-}
-
-fn build(range: Range, s: &Snapshot, works: &[ShelfWork]) -> Dashboard {
-    dashboard(range, Scope::Shelf, Inputs { snapshot: Some(s), works, resume: vec![], now: now(), logged_in: true })
-}
+#[path = "common/stats.rs"]
+mod fixtures;
+use fixtures::*;
 
 // ------------------------------------------------------------ H5: 追完 and 停滯 share the cut
 
@@ -76,22 +32,10 @@ fn build(range: Range, s: &Snapshot, works: &[ShelfWork]) -> Dashboard {
 /// cut is the planner's, not "one short is fine".
 #[test]
 fn h5_a_work_the_cut_finishes_is_not_stalled() {
-    let cut = Mapping {
-        status: MapStatus::Manual,
-        kind: Kind::Show,
-        trakt_id: 44,
-        season: 1,
-        episode_start: 1,
-        unit_eps: Some(13),
-        trakt_season_eps: Some(12),
-        target_eps: None,
-        trakt_aired: Some((1..=12).collect()),
-        airing: false,
-        air_unknown: false,
-    };
+    let cut = mapping_with_special();
     let no_cut = Mapping { trakt_id: 45, unit_eps: Some(13), trakt_season_eps: Some(13), trakt_aired: Some((1..=13).collect()), ..cut.clone() };
-    let e = work(1, "E", Some(13), Mapped::of(&cut, None));
-    let f = work(2, "F", Some(13), Mapped::of(&no_cut, None));
+    let e = work(1, "E", Some(Shelf::Watching), Some(13), Some(Mapped::of(&cut, None)));
+    let f = work(2, "F", Some(Shelf::Watching), Some(13), Some(Mapped::of(&no_cut, None)));
     let mut history: Vec<HistoryItem> = (1..=12).map(|n| ep(n as u64, 44, 1, n, &format!("2026-11-{:02}T12:00:00Z", n))).collect();
     history.extend((1..=12).map(|n| ep(100 + n as u64, 45, 1, n, &format!("2026-11-{:02}T12:00:00Z", n))));
     let d = build(Range::Season, &snapshot(history), &[e, f]);
@@ -113,38 +57,8 @@ fn fresh(access: &str) -> String {
     token_json(access, Utc::now().timestamp())
 }
 
-/// A token that crosses its renewal threshold (a day before expiry) `secs`
-/// seconds from now: until then it is used as is, after that a client that
-/// asks the store again would renew it — or take whatever is stored by then.
-fn expiring_in(access: &str, secs: i64) -> (String, i64) {
-    let threshold = Utc::now().timestamp() + secs;
-    (token_json(access, threshold + 86_400 - 7_776_000), threshold)
-}
-
 fn bearer(r: &Request) -> Option<String> {
     r.headers.iter().find(|(k, _)| k == "Authorization").map(|(_, v)| v.trim_start_matches("Bearer ").to_string())
-}
-
-/// A short Trakt: activities, two pages of episodes, no movies, no ratings.
-/// `hook` sees every request's path before it is answered (and may block).
-fn stand_in(hook: impl Fn(&str) + Send + std::marker::Sync + 'static) -> Arc<Recorder> {
-    Arc::new(Recorder::new(move |r| {
-        let path = r.url.trim_start_matches("https://api.trakt.tv").to_string();
-        hook(&path);
-        if path.starts_with("/sync/last_activities") {
-            return json_response(200, json!({"episodes": {"watched_at": "a1"}}));
-        }
-        if path.starts_with("/sync/history/episodes") {
-            let page2 = path.contains("page=2");
-            let mut resp = json_response(
-                200,
-                json!([{"id": if page2 { 2 } else { 1 }, "watched_at": "2026-10-05T12:00:00Z", "type": "episode", "episode": {"season": 1, "number": if page2 { 2 } else { 1 }}, "show": {"title": "S", "ids": {"trakt": 42}}}]),
-            );
-            resp.headers.push(("X-Pagination-Page-Count".into(), "2".into()));
-            return resp;
-        }
-        json_response(200, json!([]))
-    }))
 }
 
 // rusqlite takes a function pointer. Each test runs its synchronous refresh
@@ -209,20 +123,30 @@ fn h1_a_token_switched_under_a_running_read_is_not_used_and_nothing_is_committed
     let db = open_reader(&path);
     store::set_account(&db, Some(("u1", "a"))).unwrap();
     let secrets = Arc::new(MemoryStore::default());
-    let (token_a, threshold) = expiring_in("A", 3);
-    secrets.set(TOKEN_KEY, &token_a).unwrap();
+    secrets.set(TOKEN_KEY, &fresh("A")).unwrap();
+    let reader = Arc::new(OnceLock::<Weak<Trakt>>::new());
+    let in_flight = reader.clone();
     let (login_secrets, login_path, opened) = (secrets.clone(), path.clone(), AtomicBool::new(false));
-    let http = stand_in(move |path| {
+    let http = stand_in([1, 2], move |path| {
         if path.starts_with("/sync/ratings/seasons") && !opened.swap(true, Ordering::SeqCst) {
-            // A's token crosses its renewal threshold now …
-            while Utc::now().timestamp() <= threshold {
-                thread::sleep(StdDuration::from_millis(50));
-            }
-            // … and B's login has written B's token, its row still uncommitted, when the next GET is built
+            // Age the already-pinned token and the client's ordinary cache together.
+            // An unpinned GET would now look in the store for a newer login.
+            let client = in_flight.get().unwrap().upgrade().unwrap();
+            let mut a = client.pinned_token().expect("the session pinned A at open");
+            assert_eq!(a.access_token, "A");
+            let now = Utc::now().timestamp();
+            assert!(!a.needs_refresh(now));
+            a.created_at = now - a.expires_in + 3600;
+            assert!(a.needs_refresh(now));
+            login_secrets.set(TOKEN_KEY, &serde_json::to_string(&a).unwrap()).unwrap();
+            assert_eq!(client.reload_token().unwrap().as_ref(), Some(&a));
+            client.pin_token(a);
+            // Keep B's login uncommitted while the next GET is built.
             login_window(&login_path, login_secrets.clone(), Some(("u2", "b", "B")));
         }
     });
-    let t = Trakt::new(http.clone(), secrets.clone(), "cid", "").unpaced();
+    let t = Arc::new(Trakt::new(http.clone(), secrets.clone(), "cid", "").unpaced());
+    reader.set(Arc::downgrade(&t)).unwrap();
     let r = refresh(&db, &t, at("2026-11-29T13:00:00Z"), true).unwrap();
     let reqs = http.requests();
     let paths: Vec<&str> = reqs.iter().map(|r| r.url.trim_start_matches("https://api.trakt.tv")).collect();
@@ -241,26 +165,27 @@ fn h1_a_token_switched_under_a_running_read_is_not_used_and_nothing_is_committed
     assert_eq!(load_snapshot(&db, "u2").unwrap().unwrap().account, "u2");
 }
 
-/// Review 2's second trigger: A logs out while the last GET is being
-/// answered — the logout has deleted the token and its row is about to
-/// commit. The last check passed before fix 2 and the snapshot was written
-/// after the logout committed, under an account no longer logged in. The
-/// check and the write are one transaction now.
-#[test]
-fn h1_a_logout_landing_between_the_last_check_and_the_snapshot_keeps_no_snapshot() {
+fn logout_during(endpoint: &'static str) -> (tempfile::TempDir, Db, Arc<MemoryStore>, Arc<Recorder>, Trakt) {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("t.sqlite3");
     let db = open_reader(&path);
     store::set_account(&db, Some(("u1", "a"))).unwrap();
     let secrets = Arc::new(MemoryStore::default());
     secrets.set(TOKEN_KEY, &fresh("A")).unwrap();
-    let (logout_secrets, logout_path, opened) = (secrets.clone(), path.clone(), AtomicBool::new(false));
-    let http = stand_in(move |path| {
-        if path.starts_with("/sync/ratings/movies") && !opened.swap(true, Ordering::SeqCst) {
+    let (logout_secrets, logout_path, opened) = (secrets.clone(), path, AtomicBool::new(false));
+    let http = stand_in([1, 2], move |path| {
+        if path.starts_with(endpoint) && !opened.swap(true, Ordering::SeqCst) {
             login_window(&logout_path, logout_secrets.clone(), None);
         }
     });
     let t = Trakt::new(http.clone(), secrets.clone(), "cid", "").unpaced();
+    (tmp, db, secrets, http, t)
+}
+
+/// A logout during the last GET must prevent the snapshot commit.
+#[test]
+fn h1_a_logout_landing_between_the_last_check_and_the_snapshot_keeps_no_snapshot() {
+    let (_tmp, db, secrets, http, t) = logout_during("/sync/ratings/movies");
     let r = refresh(&db, &t, at("2026-11-29T13:00:00Z"), true).unwrap();
     assert_eq!(r, Refresh::SessionChanged, "the logout landed before the snapshot was committed");
     assert!(WRITER.take().is_none(), "the reader never waited for the login transaction");
@@ -308,7 +233,7 @@ fn h1_a_session_opening_while_a_login_is_half_written_waits_and_opens_as_the_new
             self.inner.keys()
         }
     }
-    let http = stand_in(|_| ());
+    let http = stand_in([1, 2], |_| ());
     let t = Trakt::new(http.clone(), Arc::new(HalfLogin { inner: secrets.clone(), db_path: path.clone(), switched: AtomicBool::new(false) }), "cid", "").unpaced();
     let r = refresh(&db, &t, at("2026-11-29T13:00:00Z"), true).unwrap();
     assert!(WRITER.take().is_none(), "the reader never waited for the login transaction");
@@ -329,19 +254,7 @@ fn h1_a_session_opening_while_a_login_is_half_written_waits_and_opens_as_the_new
 /// later would be told to wait ten minutes for a read that never happened.
 #[test]
 fn h1_a_logout_landing_as_the_check_time_is_written_records_no_check() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("t.sqlite3");
-    let db = open_reader(&path);
-    store::set_account(&db, Some(("u1", "a"))).unwrap();
-    let secrets = Arc::new(MemoryStore::default());
-    secrets.set(TOKEN_KEY, &fresh("A")).unwrap();
-    let (logout_secrets, logout_path, opened) = (secrets.clone(), path.clone(), AtomicBool::new(false));
-    let http = stand_in(move |path| {
-        if path.starts_with("/sync/last_activities") && !opened.swap(true, Ordering::SeqCst) {
-            login_window(&logout_path, logout_secrets.clone(), None);
-        }
-    });
-    let t = Trakt::new(http.clone(), secrets.clone(), "cid", "").unpaced();
+    let (_tmp, db, secrets, http, t) = logout_during("/sync/last_activities");
     let now = at("2026-11-29T13:00:00Z");
     assert_eq!(refresh(&db, &t, now, true).unwrap(), Refresh::SessionChanged);
     assert!(WRITER.take().is_none(), "the reader never waited for the login transaction");

@@ -1,19 +1,15 @@
-//! A model checker for the show-rating origin (review round 6,
-//! docs/fix-round3.md §12).
+//! Model checker for show-rating origins on current-schema databases.
 //!
 //! It runs the real code — `sync::prepare_plan`, `gate::confirm_live`,
 //! `gate::release_hold`, `gate::recover`, `store::resolve_holds`,
 //! `sync::plan_for`, the real migrations — on an in-memory SQLite database
-//! and a fake Trakt, and checks the invariants of §12.1 after every step:
+//! and a fake Trakt. It checks invariants after every step, including
 //!
-//! * every answer a show-rating or season-rating POST can get (clear 2xx,
-//!   2xx that cannot be read or does not count the write, 4xx, 2xx with
-//!   `not_found`, 5xx, no answer), each with Trakt having or not having
-//!   stored the write;
+//! * eleven show-rating outcomes and three season-rating outcomes, with
+//!   applied and unapplied variants for selected failures,
 //! * the power cut at any commit and at any POST (before it leaves, or
 //!   after Trakt stored it and before the reply), then the app starts again
 //!   (`gate::recover` on what was committed);
-//! * databases left by versions 2, 3, 4 and 5, upgraded;
 //! * read-backs taken earlier and handed in later, two previews each
 //!   settling one season (a preview can stop between two holds);
 //! * removing and re-adding a work; a stale window pressing
@@ -30,10 +26,10 @@
 //! long seeded random sequences. Both also check, from the states they
 //! reach, that a quiet completion (honest releases, clean syncs) settles
 //! every hold and puts back the origin when every season rating is gone.
-//! Sizes come from `ORIGIN_MODEL_DEPTH`, `ORIGIN_MODEL_LEGACY_DEPTH`,
+//! Sizes come from `ORIGIN_MODEL_DEPTH`, `ORIGIN_MODEL_READ_DEPTH`,
 //! `ORIGIN_MODEL_WALKS`, `ORIGIN_MODEL_WALK_LEN`, `ORIGIN_MODEL_SEED`.
 //!
-//! Assumptions (outside what any rule can guarantee, §12.1): the owner
+//! Assumptions: the owner
 //! releases a show-rating hold only when its request did not take effect
 //! (A1), and other holds only when Trakt does not show the item; the owner
 //! does not change the show rating on the website while an app request for
@@ -166,9 +162,6 @@ enum Truth {
     /// a write of the app is in effect; this is what Trakt had before the
     /// first one (the origin, ADR §3)
     Dirty(Option<u8>),
-    /// an older version wrote it and its database does not say what
-    /// happened: the app must never restore it
-    Unknowable,
 }
 
 #[derive(Clone, Debug)]
@@ -250,13 +243,10 @@ impl Http for ModelNet {
                     let truth = st.truth;
                     if fate.applied() {
                         if empty {
-                            if st.truth != Truth::Unknowable {
-                                st.truth = Truth::Clean;
-                            }
+                            st.truth = Truth::Clean;
                         } else if st.truth == Truth::Clean {
                             st.truth = Truth::Dirty(pre_show);
                         }
-                        st.owed = false;
                     }
                     PostKind::Show { restore: empty, value, truth }
                 }
@@ -298,9 +288,9 @@ fn snapshot(c: &Connection) -> Vec<u8> {
 fn load(c: &mut Connection, bytes: &[u8]) {
     // SAFETY: the buffer is allocated by sqlite3_malloc64, as deserialize requires
     unsafe {
-        let p = rusqlite::ffi::sqlite3_malloc64(bytes.len() as u64) as *mut u8;
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-        let data = rusqlite::serialize::OwnedData::from_raw_nonnull(NonNull::new(p).unwrap(), bytes.len());
+        let p = NonNull::new(rusqlite::ffi::sqlite3_malloc64(bytes.len() as u64).cast::<u8>()).expect("allocate SQLite snapshot");
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.as_ptr(), bytes.len());
+        let data = rusqlite::serialize::OwnedData::from_raw_nonnull(p, bytes.len());
         c.deserialize(DatabaseName::Main, data, false).unwrap();
     }
 }
@@ -353,7 +343,6 @@ struct Snap {
     local: [Option<Option<u8>>; 2],
     requests: HashMap<String, Req>,
     seen: Vec<i64>,
-    legacy: bool,
     trace: Vec<String>,
 }
 
@@ -366,6 +355,9 @@ struct Preview {
     work: i64,
     m: Mapping,
     version: i64,
+    // Keep the remaining holds separate so the fingerprint can normalize
+    // their identities without losing BeforeRead's private debt marks.
+    remaining: Vec<store::Hold>,
     before: BeforeRead,
     t: TraktState,
 }
@@ -414,7 +406,6 @@ struct Sim {
     previews: Vec<Preview>,
     /// hold ids some window has shown
     seen: Vec<i64>,
-    legacy: bool,
     trace: Vec<String>,
 }
 
@@ -465,7 +456,6 @@ impl Sim {
             requests: snap.requests.clone(),
             previews: vec![],
             seen: snap.seen.clone(),
-            legacy: snap.legacy,
             trace: snap.trace.clone(),
         }
     }
@@ -483,7 +473,6 @@ impl Sim {
             local: self.local,
             requests: self.requests.clone(),
             seen: self.seen.clone(),
-            legacy: self.legacy,
             trace: self.trace.clone(),
         })
     }
@@ -546,12 +535,25 @@ impl Sim {
         let seen: Vec<String> = self.seen.iter().map(|s| ids.iter().position(|i| i == s).map_or("gone".to_string(), |p| p.to_string())).collect();
         let origins: Vec<String> = o.origins.iter().map(|r| format!("{}:{}:{}:{:?}:{:?}:{:?}:{:?}", r.0, r.1, r.2, r.3, r.4, r.5, r.5.as_deref().and_then(applied))).collect();
         let plans: Vec<String> = o.pending_plans.iter().map(|p| format!("{:?}:{}", self.slot_of(p.0), p.1)).collect();
-        let previews: Vec<String> = self.previews.iter().map(|p| format!("{:?}:{}:{:?}:{:?}", self.slot_of(p.work), p.version == self.version(p.work), p.before, p.t)).collect();
+        let previews: Vec<String> = self
+            .previews
+            .iter()
+            .map(|p| {
+                let remaining: Vec<_> = p
+                    .remaining
+                    .iter()
+                    .map(|h| {
+                        let current = ids.iter().position(|id| *id == h.id);
+                        (current, &h.account_id, h.kind, h.trakt_id, &h.item, &h.atom, &h.state, &h.request_id)
+                    })
+                    .collect();
+                format!("{:?}:{}:{:?}:{:?}:{:?}", self.slot_of(p.work), p.version == self.version(p.work), remaining, p.before, p.t)
+            })
+            .collect();
         let st = self.fake.st.lock().unwrap();
         let net = self.net.st.lock().unwrap();
         let raw = format!(
-            "{}|O{:?}|H{:?}|D{:?}|L{:?}|W{:?}|P{:?}|T{:?}{:?}|G{:?}{}|V{:?}|S{:?}",
-            self.legacy,
+            "O{:?}|H{:?}|D{:?}|L{:?}|W{:?}|P{:?}|T{:?}{:?}|G{:?}{}|V{:?}|S{:?}",
             origins,
             holds,
             o.marks,
@@ -594,8 +596,7 @@ impl Sim {
                     v.push(Action::Rate(slot, *r));
                 }
             }
-            // every answer for each POST the sync sends (the others never
-            // reach Trakt, so their answers do not matter)
+            // Enumerate modeled outcomes only for POSTs reached by the probe.
             let (points, show, season) = self.probe(Action::Sync(slot, Fate::Ok, Fate::Ok));
             let shows: &[Fate] = if show { &SHOW_FATES } else { &[Fate::Ok] };
             let seasons: &[Fate] = if season { &SEASON_FATES } else { &[Fate::Ok] };
@@ -635,12 +636,11 @@ impl Sim {
                 v.push(Action::Release(i));
             }
         }
-        for (i, id) in self.gone_ids(&o).iter().enumerate() {
-            let _ = id;
+        for i in 0..self.gone_ids(&o).len() {
             v.push(Action::StaleRelease(i));
         }
-        for i in 0..self.previews.len() {
-            if !self.previews[i].before.holds.is_empty() {
+        for (i, preview) in self.previews.iter().enumerate() {
+            if !preview.remaining.is_empty() {
                 v.push(Action::PreviewSettleOne(i));
             }
             v.push(Action::PreviewApply(i));
@@ -673,8 +673,8 @@ impl Sim {
                 v.push(Action::Sync(slot, Fate::Ok, Fate::Ok));
             }
         }
-        for i in 0..self.previews.len() {
-            if !self.previews[i].before.holds.is_empty() {
+        for (i, preview) in self.previews.iter().enumerate() {
+            if !preview.remaining.is_empty() {
                 v.push(Action::PreviewSettleOne(i));
             }
             v.push(Action::PreviewApply(i));
@@ -820,21 +820,22 @@ impl Sim {
             Action::PreviewRead(slot) => {
                 let work = self.works[slot].unwrap();
                 if let Some((m, version)) = self.mapping(work) {
-                    let before = store::before_read(&self.db, OWNER, Kind::Show, SHOW).unwrap();
+                    let mut before = store::before_read(&self.db, OWNER, Kind::Show, SHOW).unwrap();
                     if let Ok(t) = self.trakt.trakt_state(&m) {
-                        self.previews.push(Preview { work, m, version, before, t });
+                        let remaining = std::mem::take(&mut before.holds);
+                        self.previews.push(Preview { work, m, version, remaining, before, t });
                     }
                 }
             }
             Action::PreviewSettleOne(i) => {
                 let p = &mut self.previews[i];
-                let rest = std::mem::take(&mut p.before.holds);
-                p.before.holds = vec![rest[0].clone()];
+                p.before.holds.push(p.remaining.remove(0));
                 let _ = store::resolve_holds(&self.db, OWNER, &p.m, &p.t, &p.before);
-                p.before.holds = rest[1..].to_vec();
+                p.before.holds.clear();
             }
             Action::PreviewApply(i) | Action::PreviewCrash(i, _) => {
-                let p = self.previews.remove(i);
+                let mut p = self.previews.remove(i);
+                p.before.holds = p.remaining;
                 if let Ok(plan) = sync::plan_for(&self.db, OWNER, p.work, &p.m, &p.t, &p.before) {
                     if !plan.ops.is_empty() {
                         let target = Target { kind: Kind::Show, trakt_id: SHOW, title: "show".into() };
@@ -850,7 +851,6 @@ impl Sim {
     fn step(&mut self, a: Action) -> Result<(), String> {
         self.trace.push(format!("{a:?}"));
         let before = self.obs();
-        let truth_before = self.truth();
         self.net.st.lock().unwrap().posts.clear();
         let cut = match a {
             Action::Crash(_, k) | Action::PreviewCrash(_, k) => k,
@@ -907,7 +907,7 @@ impl Sim {
             self.net.st.lock().unwrap().owed = true;
         }
         self.settle_owed();
-        self.check(&before, &after, &posts, truth_before)
+        self.check(&before, &after, &posts)
     }
 
     /// Pair the journal entries written during the step with the POSTs that
@@ -945,8 +945,7 @@ impl Sim {
         seasons
     }
 
-    fn check(&self, before: &Obs, after: &Obs, posts: &[Post], truth_before: Truth) -> Result<(), String> {
-        let _ = truth_before;
+    fn check(&self, before: &Obs, after: &Obs, posts: &[Post]) -> Result<(), String> {
         let truth = self.truth();
         // I5: after every step (and after a restart) nothing is left half done
         if after.sessions != 0 || after.sending_logs != 0 || after.sending_plans != 0 {
@@ -962,43 +961,34 @@ impl Sim {
         let now = mine(after);
         let value = |r: &OriginRow| if r.2 == "none" { None } else { r.3.map(|v| v as u8) };
         // I1: an origin the app may restore is the one Trakt really had
-        match truth {
-            Truth::Unknowable => {
-                if let Some(r) = &now {
-                    if r.2 != "unverified" {
-                        return Err(format!("an older version's origin became restorable: {r:?}"));
+        match &now {
+            None if truth != Truth::Clean => return Err(format!("no origin, but the app's write is on Trakt (origin {truth:?})")),
+            None => {}
+            Some(r) if r.2 == "unverified" => return Err(format!("this version made an origin 無法核實: {r:?} ({truth:?})")),
+            Some(r) => {
+                let v = value(r);
+                match (r.4.as_deref(), r.5.as_deref()) {
+                    (None, None) => {
+                        if truth != Truth::Dirty(v) {
+                            return Err(format!("confirmed origin {v:?}, but Trakt's origin is {truth:?}"));
+                        }
                     }
+                    (Some(p), Some(rid)) => {
+                        let Some(q) = self.requests.get(rid) else { return Err(format!("the origin waits on a request nobody sent: {r:?}")) };
+                        let ok = match (p, q.applied) {
+                            ("overwrite", true) => truth == Truth::Dirty(v),
+                            ("overwrite", false) => truth == Truth::Clean && self.trakt_show() == v,
+                            ("restore", true) => truth == Truth::Clean,
+                            ("restore", false) => truth == Truth::Dirty(v),
+                            _ => false,
+                        };
+                        if !ok {
+                            return Err(format!("origin {r:?} (request took effect: {}), but Trakt's origin is {truth:?}", q.applied));
+                        }
+                    }
+                    _ => return Err(format!("malformed origin {r:?}")),
                 }
             }
-            _ => match &now {
-                None if truth != Truth::Clean => return Err(format!("no origin, but the app's write is on Trakt (origin {truth:?})")),
-                None => {}
-                Some(r) if r.2 == "unverified" => return Err(format!("this version made an origin 無法核實: {r:?} ({truth:?})")),
-                Some(r) => {
-                    let v = value(r);
-                    match (r.4.as_deref(), r.5.as_deref()) {
-                        (None, None) => {
-                            if truth != Truth::Dirty(v) {
-                                return Err(format!("confirmed origin {v:?}, but Trakt's origin is {truth:?}"));
-                            }
-                        }
-                        (Some(p), Some(rid)) => {
-                            let Some(q) = self.requests.get(rid) else { return Err(format!("the origin waits on a request nobody sent: {r:?}")) };
-                            let ok = match (p, q.applied) {
-                                ("overwrite", true) => truth == Truth::Dirty(v),
-                                ("overwrite", false) => truth == Truth::Clean && self.trakt_show() == v,
-                                ("restore", true) => truth == Truth::Clean,
-                                ("restore", false) => truth == Truth::Dirty(v),
-                                _ => false,
-                            };
-                            if !ok {
-                                return Err(format!("origin {r:?} (request took effect: {}), but Trakt's origin is {truth:?}", q.applied));
-                            }
-                        }
-                        _ => return Err(format!("malformed origin {r:?}")),
-                    }
-                }
-            },
         }
         // I3: a waiting origin belongs to one request, and that request is held
         if let Some(rid) = now.as_ref().and_then(|r| r.5.clone()) {
@@ -1142,13 +1132,10 @@ fn native_root(show: Option<u8>) -> Root {
             local: [None, None],
             requests: HashMap::new(),
             seen: vec![],
-            legacy: false,
             trace: vec![format!("this version, Trakt's show rating {show:?}")],
         },
     }
 }
-
-// ------------------------------------------------------------------ older versions
 
 // ------------------------------------------------------------------ drivers
 
@@ -1172,7 +1159,6 @@ struct Stats {
     completions: usize,
     /// ORIGIN_MODEL_COLLECT=1: counterexamples are collected (first trace of
     /// each kind) instead of stopping at the first
-    #[allow(dead_code)]
     counterexamples: usize,
 }
 
@@ -1289,17 +1275,15 @@ fn read_back_roots() -> Vec<Root> {
     let mut out = vec![];
     let base = [Action::Rate(0, Some(8)), Action::Sync(0, Fate::Ok, Fate::Ok), Action::Rate(1, Some(9)), Action::Sync(1, Fate::Ok, Fate::Ok)];
     for first in [0usize, 1] {
-        for f_first in [Fate::Gateway] {
-            for f_second in [Fate::Gateway, Fate::TimeoutApplied] {
-                let mut s = Sim::new(&native_root(Some(5)).snap);
-                let mut steps = base.to_vec();
-                steps.extend([Action::Rate(0, None), Action::Rate(1, None), Action::Sync(first, Fate::Ok, f_first), Action::Sync(1 - first, Fate::Ok, f_second)]);
-                for a in &steps {
-                    s.step(*a).unwrap_or_else(|e| panic!("building a read-back root: {e}\n{}", s.trace.join("\n  ")));
-                }
-                assert_eq!(s.obs().holds.len(), 2, "both removals are held: {:?}", s.trace);
-                out.push(Root { snap: s.snap().unwrap() });
+        for f_second in [Fate::Gateway, Fate::TimeoutApplied] {
+            let mut s = Sim::new(&native_root(Some(5)).snap);
+            let mut steps = base.to_vec();
+            steps.extend([Action::Rate(0, None), Action::Rate(1, None), Action::Sync(first, Fate::Ok, Fate::Gateway), Action::Sync(1 - first, Fate::Ok, f_second)]);
+            for a in &steps {
+                s.step(*a).unwrap_or_else(|e| panic!("building a read-back root: {e}\n{}", s.trace.join("\n  ")));
             }
+            assert_eq!(s.obs().holds.len(), 2, "both removals are held: {:?}", s.trace);
+            out.push(Root { snap: s.snap().unwrap() });
         }
     }
     out
@@ -1336,7 +1320,7 @@ fn exhaustive_this_version() {
     report_found("exhaustive_this_version");
 }
 
-/// Long seeded random sequences from every start state.
+/// Long seeded walks from fresh databases, with and without an initial Trakt rating.
 #[test]
 fn random_walks() {
     let walks = env("ORIGIN_MODEL_WALKS", 60);
@@ -1353,6 +1337,51 @@ fn random_walks() {
     report_found("random_walks");
 }
 
+#[test]
+fn preview_fingerprint_tracks_current_holds_without_row_metadata() {
+    let mut s = Sim::new(&read_back_roots()[0].snap);
+    s.step(Action::PreviewRead(0)).unwrap();
+    let current = s.fingerprint();
+    let hold = &mut s.previews[0].remaining[0];
+    hold.created_at = "a different second".into();
+    hold.plan_id = Some(999);
+    hold.work_id = Some(999);
+    assert_eq!(current, s.fingerprint());
+
+    s.previews[0].remaining[0].id = -1;
+    let stale = s.fingerprint();
+    assert_ne!(current, stale);
+    s.previews[0].remaining[0].id = -2;
+    assert_eq!(stale, s.fingerprint());
+    s.previews[0].remaining[0].request_id = "another request".into();
+    assert_ne!(stale, s.fingerprint());
+}
+
+#[test]
+fn an_applied_wrong_mean_does_not_settle_a_carried_debt() {
+    let mut s = Sim::new(&native_root(Some(5)).snap);
+    s.step(Action::Rate(0, Some(8))).unwrap();
+    s.step(Action::Sync(0, Fate::Reject, Fate::Ok)).unwrap();
+    assert!(s.net.st.lock().unwrap().owed);
+    assert_eq!(s.r5_target(), Some(Some(8)));
+    // Plant a wrong show write, with no new season confirmation to re-open the debt.
+    for rating in [9_u8, 8] {
+        let response = s
+            .net
+            .send(&Request {
+                method: Method::Post,
+                url: "https://api.trakt.tv/sync/ratings".into(),
+                headers: vec![],
+                body: Some(json!({"shows": [{"ids": {"trakt": SHOW}, "rating": rating}]})),
+            })
+            .unwrap();
+        assert_eq!(response.status, 201);
+        assert_eq!(s.trakt_show(), Some(rating));
+        s.settle_owed();
+        assert_eq!(s.net.st.lock().unwrap().owed, rating != 8);
+    }
+}
+
 /// The model is only worth something if it would catch a wrong move: these
 /// sequences must be caught (each is a counterexample on 0bdc29e or a
 /// planted mistake).
@@ -1365,14 +1394,14 @@ fn the_checker_itself_catches_a_wrong_origin() {
     s.step(Action::Sync(0, Fate::Ok, Fate::Ok)).unwrap();
     s.db.conn.execute("UPDATE show_origins SET value = 7", []).unwrap();
     let before = s.obs();
-    assert!(s.check(&before, &s.obs(), &[], Truth::Clean).is_err(), "a wrong confirmed value is caught");
+    assert!(s.check(&before, &s.obs(), &[]).is_err(), "a wrong confirmed value is caught");
     // a restore that is not Trakt's origin
     let p = Post { path: "/sync/ratings".into(), body: Value::Null, applied: true, kind: PostKind::Show { restore: true, value: Some(8), truth: Truth::Dirty(Some(5)) } };
     s.db.conn.execute("UPDATE show_origins SET value = 5", []).unwrap();
-    assert!(s.check(&before, &s.obs(), &[p], Truth::Clean).is_err(), "a wrong restore is caught");
+    assert!(s.check(&before, &s.obs(), &[p]).is_err(), "a wrong restore is caught");
     // an unverified origin that disappears
     s.db.conn.execute("INSERT INTO show_origins(account_id, show_id, state, value, recorded_at) VALUES ('', 901, 'unverified', 4, 'n')", []).unwrap();
     let with = s.obs();
     s.db.conn.execute("DELETE FROM show_origins WHERE account_id = ''", []).unwrap();
-    assert!(s.check(&with, &s.obs(), &[], Truth::Clean).is_err(), "a lost 無法核實 origin is caught");
+    assert!(s.check(&with, &s.obs(), &[]).is_err(), "a lost 無法核實 origin is caught");
 }

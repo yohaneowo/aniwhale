@@ -1,14 +1,7 @@
 -- aniwhale.lua — AniWhale's control bar (OSC), drawn by mpv inside the app's window.
 --
--- Phase 3 OSC (owner 2026-11-29): mpv's own OSC was too plain. This script
--- draws the bar of the reference picture: a thin progress line with a round
--- handle on top; left: play/pause, next episode, time; middle: danmaku
--- on/off and danmaku settings (the place of the "send a danmaku" box is left
--- empty for now: there is no danmaku source the app can write to yet);
--- right: 超分辨率 (Anime4K), 倍速, 小窗, 選集, 全螢幕. A dark translucent
--- panel, line icons drawn as vector shapes (no icon font), hidden when the
--- mouse rests. In a small window (the app's corner box) only play/pause and
--- the progress line are drawn.
+-- Icons use vector shapes so the bar needs no icon font. The mini player
+-- shows only play/pause and progress.
 --
 -- The app is the source of truth for everything that is not mpv's own. It
 -- sends its state with `script-message-to aniwhale aniwhale-state <json>`
@@ -43,7 +36,7 @@ local opts = {
     font = "Microsoft JhengHei",
     -- seconds the mouse may rest before the bar hides (while playing)
     hide_after = 2.5,
-    -- the bar is the small one below this window width (device pixels)
+    -- the bar is the small one below this window width (logical pixels)
     mini_below = 600,
     -- colours as RRGGBB
     accent = "34D399",
@@ -94,11 +87,9 @@ local state = {
     menu = nil, -- the open menu, see open_menu
     buttons = {}, -- hit boxes of the last render
     progress = nil, -- hit box of the progress line
-    layout = "full",
     -- the app's state (aniwhale-state); nothing is known until it arrives
     app = nil,
     ready_timer = nil,
-    render_timer = nil,
     render_asked = false,
     show_until = 0,
     applied_upscale = nil,
@@ -147,9 +138,8 @@ end
 local function request_render()
     if state.render_asked then return end
     state.render_asked = true
-    state.render_timer = mp.add_timeout(0.016, function()
+    mp.add_timeout(0.016, function()
         state.render_asked = false
-        -- defined below
         state.render()
     end)
 end
@@ -330,25 +320,22 @@ local function speed_menu(anchor)
 end
 
 local function upscale_menu(anchor)
-    local function build()
-        local items = {}
-        local cur = app().upscale or state.applied_upscale or "off"
-        for _, u in ipairs(UPSCALE) do
-            items[#items + 1] = {
-                label = u.label,
-                hint = u.hint,
-                active = cur == u.id,
-                on = function()
-                    apply_upscale(u.id)
-                    if state.app then state.app.upscale = u.id end
-                    tell("aniwhale-upscale", u.id)
-                    close_menu()
-                end,
-            }
-        end
-        return items
+    local items = {}
+    local cur = app().upscale or state.applied_upscale or "off"
+    for _, u in ipairs(UPSCALE) do
+        items[#items + 1] = {
+            label = u.label,
+            hint = u.hint,
+            active = cur == u.id,
+            on = function()
+                apply_upscale(u.id)
+                if state.app then state.app.upscale = u.id end
+                tell("aniwhale-upscale", u.id)
+                close_menu()
+            end,
+        }
     end
-    open_menu("upscale", anchor, "超分辨率", build())
+    open_menu("upscale", anchor, "超分辨率", items)
 end
 
 local function episodes_menu(anchor)
@@ -409,7 +396,6 @@ local function danmaku_menu(anchor)
                             active = cur and math.abs(cur - val) < 1e-6 or false,
                             on = function()
                                 tell("aniwhale-danmaku-style", c.key, tostring(val))
-                                if state.app and state.app.style then state.app.style[c.key] = val end
                                 state.menu.items = root()
                                 state.menu.in_sub = false
                                 state.menu.sel = nil
@@ -485,6 +471,7 @@ local ACTIONS = {
     upscale = function() toggle_menu("upscale") end,
     speed = function() toggle_menu("speed") end,
     mini = function()
+        mp.set_property_bool("fullscreen", false)
         tell("aniwhale-mini")
         close_menu()
     end,
@@ -636,12 +623,10 @@ local function bubble(cx, cy, s, off, inner)
     local tx1, _ = g(cx, cy, s, 10, 17)
     parts[#parts + 1] = { round_rect(x0, y0, x1, y1, 3 * s), 1.6 * s }
     parts[#parts + 1] = { string.format("m %.1f %.1f l %.1f %.1f l %.1f %.1f", tx0, y1 - 0.5 * s, tail_x, tail_y, tx1, y1 - 0.5 * s) }
-    if inner then
-        for _, l in ipairs(inner) do
-            local lx0, ly = g(cx, cy, s, l[1], l[3])
-            local lx1, _ = g(cx, cy, s, l[2], l[3])
-            parts[#parts + 1] = { line(lx0, ly, lx1, ly, 1.6 * s) }
-        end
+    for _, l in ipairs(inner) do
+        local lx0, ly = g(cx, cy, s, l[1], l[3])
+        local lx1, _ = g(cx, cy, s, l[2], l[3])
+        parts[#parts + 1] = { line(lx0, ly, lx1, ly, 1.6 * s) }
     end
     if off then
         local sx0, sy0 = g(cx, cy, s, 4, 21)
@@ -783,14 +768,13 @@ local function draw_progress(ass, x0, x1, y, thick, handle_r, hovering)
         shape(ass, round_rect(bx, y - 34 * s, bx + tw, y - 14 * s, 4 * s), "000000", 0x30)
         text(ass, bx + tw / 2, y - 24 * s, 5, 12 * s, label, "FFFFFF", 0)
     end
-    state.progress = { x0 = x0, x1 = x1, y0 = y - 10 * state.scale, y1 = y + 10 * state.scale, panel_y0 = state.progress and state.progress.panel_y0 or 0 }
+    state.progress = { x0 = x0, x1 = x1, y0 = y - 10 * state.scale, y1 = y + 10 * state.scale }
 end
 
 local function add_button(id, cx, cy, half_w, half_h, draw)
     local b = { id = id, x0 = cx - half_w, y0 = cy - half_h, x1 = cx + half_w, y1 = cy + half_h, cx = cx, cy = cy }
     state.buttons[#state.buttons + 1] = b
     draw(b)
-    return b
 end
 
 local function button_alpha(id, enabled)
@@ -838,12 +822,9 @@ local function render_menu(ass)
             shape(ass, round_rect(x + pad, ry0 + 2 * s, x + width - pad, ry1 - 2 * s, 6 * s), "FFFFFF", 0xE0)
         end
         local a = it.disabled and 0x90 or 0x00
-        local label_x = x + 16 * s
+        local label_x = x + 36 * s
         if it.check or it.active then
             draw_icon(ass, "check", x + 22 * s, (ry0 + ry1) / 2, 0.6 * s, it.active and opts.accent or "FFFFFF", it.active and 0 or (it.disabled and 0x90 or 0x40))
-            label_x = x + 36 * s
-        else
-            label_x = x + 36 * s
         end
         text(ass, label_x, (ry0 + ry1) / 2, 4, 13 * s, it.label, it.active and opts.accent or "FFFFFF", a)
         if it.hint then
@@ -869,7 +850,6 @@ local function render_full(ass, W, H, s)
     local x0, x1 = margin, W - margin
     local y1 = H - margin
     local y0 = y1 - panel_h
-    state.progress = { panel_y0 = y0 }
     shape(ass, round_rect(x0, y0, x1, y1, 10 * s), "0B0D12", opts.panel_alpha)
     -- the progress line across the top of the panel
     draw_progress(ass, x0 + 16 * s, x1 - 16 * s, y0 + 14 * s, 3 * s, 6 * s, state.visible)
@@ -947,7 +927,6 @@ end
 local function render_mini(ass, W, H, s)
     local panel_h = 30 * s
     local y0 = H - panel_h
-    state.progress = { panel_y0 = y0 }
     shape(ass, rect(0, y0, W, H), "0B0D12", opts.panel_alpha)
     local half = 11 * s
     add_button("play", 16 * s, y0 + panel_h / 2 + 3 * s, half, half, function(b)
@@ -978,9 +957,8 @@ function state.render()
     end
     local ass = Ass.new()
     local s = state.scale
-    state.layout = (W < opts.mini_below) and "mini" or "full"
     if state.visible then
-        if state.layout == "mini" then
+        if W / s < opts.mini_below then
             render_mini(ass, W, H, s)
         else
             render_full(ass, W, H, s)
@@ -988,8 +966,6 @@ function state.render()
         render_menu(ass)
     else
         state.progress = nil
-        -- while hidden, the open menu closes
-        if state.menu then close_menu() end
     end
     update_mouse_area()
     mp.set_osd_ass(W, H, ass:text())
@@ -1090,7 +1066,11 @@ end
 local function on_wheel(d)
     local m = state.menu
     if m then
-        m.scroll = clamp(m.scroll + d, 0, math.max(0, #m.items - (m.rows or 1)))
+        local scroll = clamp(m.scroll + d, 0, math.max(0, #m.items - (m.rows or 1)))
+        if scroll == m.scroll then return end
+        m.scroll = scroll
+        -- The old hit boxes and keyboard selection belong to the previous rows.
+        m.hover, m.sel, m.item_boxes = nil, nil, nil
         request_render()
     end
 end

@@ -39,10 +39,8 @@ impl Shelf {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Work {
     pub id: i64,
-    /// phase 3a fix 1 (M4): the identity that is never reused — `bgm:<id>`
-    /// for a work from Bangumi, `local:<random>` for one without — given
-    /// when the row is made (`crate::db::WORK_UID_SQL`); `watch_time` keeps
-    /// this, not the row id
+    /// Stable identity for watch history, assigned on insertion by [`crate::db::WORK_UID_SQL`].
+    /// Re-adding a Bangumi subject restores its history. Local works get fresh IDs.
     #[serde(default)]
     pub uid: String,
     pub bgm_id: Option<i64>,
@@ -87,27 +85,20 @@ fn work_row(r: &Row) -> rusqlite::Result<Work> {
 }
 
 pub fn upsert_work(db: &Db, w: &NewWork) -> Result<i64> {
-    let t = now();
-    if let Some(bgm) = w.bgm_id {
-        if let Some(id) = db.conn.query_row("SELECT id FROM works WHERE bgm_id = ?1", [bgm], |r| r.get::<_, i64>(0)).optional()? {
-            db.conn.execute(
-                "UPDATE works SET name = ?2, name_cn = ?3, air_date = COALESCE(?4, air_date), platform = CASE WHEN ?5 = '' THEN platform ELSE ?5 END,
-                 eps = COALESCE(?6, eps), image_url = CASE WHEN ?7 = '' THEN image_url ELSE ?7 END, updated_at = ?8 WHERE id = ?1",
-                params![id, w.name, w.name_cn, w.air_date, w.platform, w.eps, w.image_url, t],
-            )?;
-            return Ok(id);
-        }
-    }
-    // phase 3a fix 1 (M4): the row's never-reused identity is given here
-    db.conn.execute(
+    Ok(db.conn.query_row(
         &format!(
             "INSERT INTO works(bgm_id, name, name_cn, air_date, platform, eps, image_url, added_at, updated_at, uid)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, {})",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, {})
+             ON CONFLICT(bgm_id) DO UPDATE SET
+                 name = excluded.name, name_cn = excluded.name_cn, air_date = COALESCE(excluded.air_date, works.air_date),
+                 platform = COALESCE(NULLIF(excluded.platform, ''), works.platform), eps = COALESCE(excluded.eps, works.eps),
+                 image_url = COALESCE(NULLIF(excluded.image_url, ''), works.image_url), updated_at = excluded.updated_at
+             RETURNING id",
             crate::db::WORK_UID_SQL
         ),
-        params![w.bgm_id, w.name, w.name_cn, w.air_date, w.platform, w.eps, w.image_url, t],
-    )?;
-    Ok(db.conn.last_insert_rowid())
+        params![w.bgm_id, w.name, w.name_cn, w.air_date, w.platform, w.eps, w.image_url, now()],
+        |r| r.get(0),
+    )?)
 }
 
 pub fn work(db: &Db, id: i64) -> Result<Work> {
@@ -120,8 +111,7 @@ pub fn works(db: &Db) -> Result<Vec<Work>> {
     Ok(rows)
 }
 
-/// Remove a work. Its mapping version is remembered, so a work that later
-/// gets the same id never gets a version a page of this one showed (3H6).
+/// Preserve the mapping version high-water mark when deleting a work.
 pub fn delete_work(db: &Db, id: i64) -> Result<()> {
     db.immediate(|| {
         if let Some(v) = mapping_version(db, id)? {
@@ -142,11 +132,13 @@ fn touch(db: &Db, id: i64) -> Result<()> {
 /// Put a work on a shelf. Moving to "want" records an AddWant event (the
 /// planner turns it into a watchlist write only if nothing was watched, R2/R3).
 pub fn set_shelf(db: &Db, id: i64, shelf: Option<Shelf>) -> Result<()> {
-    db.conn.execute("UPDATE works SET shelf = ?2, updated_at = ?3 WHERE id = ?1", params![id, shelf.map(|s| s.as_str()), now()])?;
-    if shelf == Some(Shelf::Want) {
-        add_event(db, id, 1, EpisodeEvent::AddWant, None)?;
-    }
-    Ok(())
+    db.immediate(|| {
+        db.conn.execute("UPDATE works SET shelf = ?2, updated_at = ?3 WHERE id = ?1", params![id, shelf.map(|s| s.as_str()), now()])?;
+        if shelf == Some(Shelf::Want) {
+            add_event(db, id, 1, EpisodeEvent::AddWant, None)?;
+        }
+        Ok(())
+    })
 }
 
 // ------------------------------------------------------------ events
@@ -156,9 +148,10 @@ pub fn event_to_str(e: &EpisodeEvent) -> String {
 }
 
 pub fn add_event(db: &Db, work_id: i64, ep: u32, e: EpisodeEvent, at: Option<String>) -> Result<()> {
-    db.conn.execute("INSERT INTO events(work_id, ep, event, at) VALUES (?1, ?2, ?3, ?4)", params![work_id, ep, event_to_str(&e), at.unwrap_or_else(now)])?;
-    touch(db, work_id)?;
-    Ok(())
+    db.immediate(|| {
+        db.conn.execute("INSERT INTO events(work_id, ep, event, at) VALUES (?1, ?2, ?3, ?4)", params![work_id, ep, event_to_str(&e), at.unwrap_or_else(now)])?;
+        touch(db, work_id)
+    })
 }
 
 pub fn events(db: &Db, work_id: i64) -> Result<Vec<LocalEvent>> {
@@ -170,14 +163,8 @@ pub fn events(db: &Db, work_id: i64) -> Result<Vec<LocalEvent>> {
 /// Episode numbers whose local state reached Watched.
 pub fn watched_episodes(db: &Db, work_id: i64) -> Result<BTreeSet<u32>> {
     use crate::model::{next_state, EpisodeState};
-    let mut state = std::collections::BTreeMap::new();
-    for e in events(db, work_id)? {
-        if matches!(e.event, EpisodeEvent::Progress(_) | EpisodeEvent::MarkWatched) {
-            let s = state.get(&e.ep).copied().unwrap_or(EpisodeState::None);
-            state.insert(e.ep, next_state(s, e.event));
-        }
-    }
-    Ok(state.into_iter().filter(|(_, s)| matches!(s, EpisodeState::Watched | EpisodeState::Rated)).map(|(e, _)| e).collect())
+    // A single qualifying event is enough, and later rewatches cannot undo it.
+    Ok(events(db, work_id)?.into_iter().filter(|e| next_state(EpisodeState::None, e.event) == EpisodeState::Watched).map(|e| e.ep).collect())
 }
 
 /// The latest in-app rating of the work (None = never rated or removed).
@@ -227,10 +214,8 @@ pub struct MappingRow {
     pub reasons: Vec<String>,
     pub candidates: serde_json::Value,
     pub updated_at: String,
-    /// Bumped on every changed decision (auto match, manual pick, confirm,
-    /// skip). Season facts read from Trakt are only stored while it is
-    /// unchanged, and a plan is only sent for the version it was computed for
-    /// (review H3).
+    /// Each changed mapping decision invalidates season reads and plans
+    /// computed for the previous version.
     #[serde(default)]
     pub version: i64,
     /// "airing" | "finished" | "unknown" (from the last season refresh)
@@ -256,10 +241,8 @@ fn mapping_seq(db: &Db) -> Result<i64> {
     Ok(db.setting(S_MAPPING_SEQ)?.and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
-/// Mapping versions are never handed out twice, across all works: SQLite
-/// gives a new work the id of a deleted one, and a page still showing the
-/// deleted work's mapping must not be able to confirm the new work's
-/// mapping with its version (review 3H6).
+/// SQLite may reuse deleted work IDs. Never reuse mapping versions,
+/// so an old page cannot confirm a replacement work's mapping.
 fn next_mapping_version(db: &Db, cur: i64) -> Result<i64> {
     let max: i64 = db.conn.query_row("SELECT COALESCE(MAX(version), 0) FROM mappings", [], |r| r.get(0))?;
     let v = cur.max(max).max(mapping_seq(db)?) + 1;
@@ -440,11 +423,8 @@ pub const S_ACCOUNT_NAME: &str = "trakt_account_name";
 /// Write the show rating to Trakt (owner decision 2026-11-27: optional, off).
 pub const S_SHOW_RATING: &str = "trakt_write_show_rating";
 
-/// Phase 3b fix 1 (H1): grows by one on every login and logout
-/// ([`set_account`]). A long read of the account's data (the statistics)
-/// remembers the generation it started in and stops as soon as it changes:
-/// what it read was then asked with another login's token, or for an
-/// account that is no longer the one logged in.
+/// [`set_account`] advances this on every logout and login, even to the
+/// same account, so outstanding reads cannot commit across logins.
 pub const S_LOGIN_GENERATION: &str = "trakt_login_generation";
 
 pub fn account_id(db: &Db) -> Result<Option<String>> {
@@ -475,7 +455,6 @@ pub fn set_account(db: &Db, who: Option<(&str, &str)>) -> Result<usize> {
                 db.delete_setting(S_ACCOUNT_NAME)?;
             }
         }
-        // 3b fix 1 (H1): every login and logout is a new generation
         db.set_setting(S_LOGIN_GENERATION, &(login_generation(db)? + 1).to_string())?;
         Ok(db.conn.execute(
             "UPDATE write_plans SET status = 'superseded', decided_at = ?1, result_json = ?2
@@ -499,9 +478,7 @@ pub fn show_rating_owed(db: &Db, account: &str, show_id: u64) -> Result<bool> {
     Ok(db.conn.query_row("SELECT 1 FROM show_rating_owed WHERE account_id = ?1 AND show_id = ?2", params![account, show_id as i64], |_| Ok(())).optional()?.is_some())
 }
 
-/// The debt's marks: one row per read-back that confirmed a season rating
-/// the app wrote (migration 6; before it one row, its mark replaced, 6
-/// new High 3), so a read can tell which of them it speaks for (5H4).
+/// Each confirmed season-rating change adds a separate debt mark.
 fn show_rating_owed_marks(db: &Db, account: &str, show_id: u64) -> Result<Vec<String>> {
     let mut st = db.conn.prepare("SELECT mark FROM show_rating_owed WHERE account_id = ?1 AND show_id = ?2 ORDER BY rowid")?;
     let rows = st.query_map(params![account, show_id as i64], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
@@ -516,12 +493,8 @@ fn owe_show_rating(db: &Db, account: &str, show_id: u64) -> Result<String> {
     Ok(mark)
 }
 
-/// The show rating on Trakt already is what R5 wants, as `before`'s read
-/// shows it: the debt ends as far as that read can speak for it — the rows
-/// that were there before the read, and the ones the read itself made. A
-/// row another read-back added meanwhile (its read may be newer and show
-/// what this one did not) stays, so the work it owes is never lost (5H4, 6
-/// new High 3). Returns whether every row is gone.
+/// When the show rating matches the mean, clear the captured debt and any
+/// marks this read itself created. Return true if no other debt remains.
 pub fn end_show_rating_debt(db: &Db, account: &str, show_id: u64, before: &BeforeRead) -> Result<bool> {
     let made = before.made.borrow();
     for mark in before.owed_marks.iter().chain(made.iter()) {
@@ -530,10 +503,9 @@ pub fn end_show_rating_debt(db: &Db, account: &str, show_id: u64, before: &Befor
     Ok(!show_rating_owed(db, account, show_id)?)
 }
 
-/// What one read-back can speak for (5H4): the account's holds on a Trakt
-/// entry and the show rating's debt, as they were right before the read.
-/// Take it with [`before_read`] right before reading Trakt, and hand the
-/// same one to everything that uses that read.
+/// Capture holds and debt marks with [`before_read`] immediately before
+/// reading Trakt. Reuse this snapshot for every operation on that response
+/// so it cannot settle requests or debt added while the read was in flight.
 #[derive(Debug, Default)]
 pub struct BeforeRead {
     pub holds: Vec<Hold>,
@@ -550,13 +522,9 @@ pub fn before_read(db: &Db, account: &str, kind: Kind, trakt_id: u64) -> Result<
     })
 }
 
-// ------------------------------------------------------------ reconcile holds (owner decision 2, 2026-11-27)
-
-/// A Trakt item the app sent and has not yet seen in a read-back: `sent`
-/// (Trakt answered 2xx) or `unknown` (no clear answer). It is not written
-/// again until a read-back shows it or the owner releases it. A hold is one
-/// request's (`request_id`); its `id` is never reused nor pointed at another
-/// request (migration 5), so the id a page shows names that request (5H3).
+/// A sent item awaiting confirmation (`sent` for 2xx, `unknown` for an
+/// unclear answer). Block retries until read-back or owner release.
+/// A hold ID always identifies the same request, even on a stale page.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Hold {
     pub id: i64,
@@ -637,16 +605,10 @@ pub fn release_hold(db: &Db, id: i64) -> Result<bool> {
     })
 }
 
-/// A read-back (`t`, for mapping `m`) that shows a held item ends its hold.
-/// `before` is what that read can speak for ([`before_read`], taken right
-/// before the read): only the holds that existed then, and only while each
-/// still waits on the same request, can be ended by `t` — a read-back says
-/// nothing about a request sent after it (5H4). A season rating confirmed
-/// this way is a change the app made: the show rating now owes the mean
-/// (R5). A show rating confirmed this way settles the origin that waits on
-/// its request, in the same transaction as the hold
-/// ([`crate::origin::on_read_back`]). Holds under no account are only
-/// released by the owner.
+/// Resolve confirmed holds only while they still name the captured request.
+/// Accountless holds require owner release. Confirming a season rating adds
+/// debt for the show mean. Confirming a show rating settles its origin in
+/// the same transaction as removing the hold ([`crate::origin::on_read_back`]).
 pub fn resolve_holds(db: &Db, account: &str, m: &Mapping, t: &TraktState, before: &BeforeRead) -> Result<usize> {
     let mut n = 0;
     for h in &before.holds {
@@ -860,14 +822,21 @@ pub fn unanswered_requests(db: &Db) -> Result<Vec<(i64, i64, String, Vec<Atom>)>
     let rows = st
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows
-        .into_iter()
+    rows.into_iter()
         .map(|(id, plan, rid, a, path, body)| {
-            let atoms =
-                a.and_then(|a| serde_json::from_str(&a).ok()).unwrap_or_else(|| crate::trakt::write::atoms_of_body(&path, &serde_json::from_str(&body).unwrap_or_default()));
-            (id, plan, rid, atoms)
+            let atoms = match a.and_then(|a| serde_json::from_str::<Vec<Atom>>(&a).ok()).filter(|items| !items.is_empty()) {
+                Some(items) => items,
+                None => {
+                    let items = crate::trakt::write::atoms_of_body(&path, &serde_json::from_str(&body)?);
+                    if items.is_empty() && path != crate::trakt::write::SYNC_WATCHLIST {
+                        bail!("無法還原 Trakt 傳送紀錄 {id} 的待對帳項目");
+                    }
+                    items
+                }
+            };
+            Ok((id, plan, rid, atoms))
         })
-        .collect())
+        .collect()
 }
 
 /// `outcome`: sent (2xx) | rejected (any other status) | unknown (no answer:
@@ -1086,9 +1055,7 @@ fn file_counts_by_work(db: &Db) -> Result<HashMap<i64, usize>> {
 /// connection removes a work and reuses its ID while the shelf is loading.
 pub fn shelf_items(db: &Db) -> Result<Vec<ShelfItem>> {
     let tx = db.conn.unchecked_transaction()?;
-    // Match plans(db, &["pending"], 100_000) without decoding the plan payloads.
-    let mut plans = db.conn.prepare("SELECT work_id FROM write_plans WHERE status = 'pending' ORDER BY id DESC LIMIT 100000")?;
-    let pending: BTreeSet<i64> = plans.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let pending: BTreeSet<i64> = tx.prepare("SELECT work_id FROM write_plans WHERE status = 'pending'")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     let counts = file_counts_by_work(db)?;
     let mut st = db.conn.prepare(
         "SELECT w.*, m.status AS mapping_status, EXISTS (SELECT 1 FROM events e WHERE e.work_id = w.id) AS has_events
@@ -1143,8 +1110,6 @@ pub fn folder_views(db: &Db) -> Result<Vec<FolderView>> {
     Ok(out)
 }
 
-// ------------------------------------------------------------ play sessions (review 2H10, 2H11)
-
 /// What mpv reports back is bound to what was started: a session row that
 /// goes away with the file, its folder or its work (foreign keys), plus the
 /// path and a fingerprint of the file taken at the start.
@@ -1155,22 +1120,31 @@ pub struct PlayStart {
     pub work_id: Option<i64>,
 }
 
-fn fingerprint(path: &str) -> Option<(i64, String)> {
-    let md = std::fs::metadata(path).ok()?;
+pub(crate) fn fingerprint(path: &str) -> Option<(i64, String)> {
+    metadata_fingerprint(&std::fs::metadata(path).ok()?)
+}
+
+pub(crate) fn metadata_fingerprint(md: &std::fs::Metadata) -> Option<(i64, String)> {
     let mtime = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos().to_string();
     Some((md.len() as i64, mtime))
 }
 
 pub fn begin_play(db: &Db, file_id: i64) -> Result<PlayStart> {
-    let file = file(db, file_id)?;
-    let work_id = work_of_file(db, file_id)?;
-    let (size, mtime) = fingerprint(&file.path).with_context(|| format!("讀不到檔案 {}", file.path))?;
+    let initial = file(db, file_id)?;
+    let (size, mtime) = fingerprint(&initial.path).with_context(|| format!("讀不到檔案 {}", initial.path))?;
     let token = crate::trakt::auth::random_token(12);
-    db.conn.execute(
-        "INSERT INTO play_sessions(token, file_id, work_id, path, size, mtime, started_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![token, file_id, work_id, file.path, size, mtime, now()],
-    )?;
-    Ok(PlayStart { token, file, work_id })
+    db.immediate(|| {
+        let file = file(db, file_id)?;
+        if file.path != initial.path || file.folder_id != initial.folder_id {
+            bail!("檔案已變更，請重新選擇");
+        }
+        let work_id = work_of_file(db, file_id)?;
+        db.conn.execute(
+            "INSERT INTO play_sessions(token, file_id, work_id, path, size, mtime, started_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![token, file_id, work_id, file.path, size, mtime, now()],
+        )?;
+        Ok(PlayStart { token, file, work_id })
+    })
 }
 
 /// The resume point while mpv plays, only while the play session stands and
@@ -1186,17 +1160,13 @@ pub fn save_play_progress(db: &Db, token: &str, position: f64, duration: Option<
     Ok(n == 1)
 }
 
-/// What mpv last reported for a play (phase 2A fix 2: kept in the play
-/// journal while it plays, [`crate::journal`], and given to SQLite once at
-/// the end).
+/// Last mpv sample, kept in [`crate::journal`] until the play ends and SQLite records it once.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Sample {
     pub position: Option<f64>,
     pub duration: Option<f64>,
     pub percent: Option<f64>,
-    /// phase 3a: seconds of the video actually played in this play (paused
-    /// time and seeks not counted, `crate::player::Progress::watched_sec`);
-    /// older journal entries have none (0)
+    /// Seconds played, excluding pauses and seeks. Older journal entries default to zero.
     #[serde(default)]
     pub watched_sec: f64,
 }
@@ -1205,12 +1175,11 @@ pub struct Sample {
 /// and the episode event in one transaction (once per session).
 pub fn end_play_with(db: &Db, token: &str, s: &Sample) -> Result<PlayEnd> {
     db.immediate(|| {
-        if let Some(pos) = s.position {
-            save_play_progress(db, token, pos, s.duration, s.percent)?;
-        }
-        // phase 3a: the seconds watched, while the session row still says what played
+        // Record watched time while the session still identifies the file.
         crate::watch::record_file_play(db, token, s)?;
-        end_play(db, token, s.percent)
+        let outcome = finish_file(db, token, s)?;
+        db.conn.execute("DELETE FROM play_sessions WHERE token = ?1", [token])?;
+        Ok(outcome)
     })
 }
 
@@ -1219,44 +1188,47 @@ pub fn end_play_with(db: &Db, token: &str, s: &Sample) -> Result<PlayEnd> {
 pub enum PlayEnd {
     /// a progress event for this work's episode
     Recorded { work_id: i64, episode: u32, watched: bool },
-    /// nothing to record: no work, no episode number (2H10), too little progress
+    /// No work, episode number or sufficient progress. A resume point may still be saved.
     NotRecorded { reason: String },
-    /// not the work / file that was started any more (2H11)
+    /// The original work or file changed during playback.
     Discarded { reason: String },
 }
 
-/// mpv closed. Only a file with an episode number counts as that episode
-/// (2H10), and only if the work, the folder binding and the file are the
-/// ones the session started with (2H11). One transaction.
+/// Record an episode only if its number is known and the original work,
+/// folder binding and file still match the session.
 pub fn end_play(db: &Db, token: &str, percent: Option<f64>) -> Result<PlayEnd> {
-    db.immediate(|| {
-        let row: Option<(i64, Option<i64>, String, i64, String)> = db
-            .conn
-            .query_row("SELECT file_id, work_id, path, size, mtime FROM play_sessions WHERE token = ?1", [token], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
-            .optional()?;
-        let discard = |why: &str| Ok(PlayEnd::Discarded { reason: format!("{why}，這次播放不記錄") });
-        let Some((file_id, work_id, path, size, mtime)) = row else {
-            return discard("播放途中作品、資料夾或檔案被移除了");
-        };
-        db.conn.execute("DELETE FROM play_sessions WHERE token = ?1", [token])?;
-        let Some(f) = file(db, file_id).ok().filter(|f| f.path == path) else { return discard("播放途中檔案換了") };
-        if work_of_file(db, file_id)? != work_id {
-            return discard("播放途中資料夾改成了別的作品");
-        }
-        if fingerprint(&path) != Some((size, mtime)) {
-            return discard("檔案在播放途中被換掉了");
-        }
-        let Some(work_id) = work_id else { return Ok(PlayEnd::NotRecorded { reason: "這個資料夾還沒有指定作品".into() }) };
-        let Some(ep) = f.episode else {
-            return Ok(PlayEnd::NotRecorded { reason: "檔名認不出集數，不當成看過正片（只記續播位置）".into() });
-        };
-        let Some(pct) = percent.filter(|p| *p >= crate::model::MIN_PROGRESS as f64) else {
-            return Ok(PlayEnd::NotRecorded { reason: "進度不明或太少".into() });
-        };
-        add_event(db, work_id, ep, EpisodeEvent::Progress(pct as f32), None)?;
-        update_shelf_after_progress(db, work_id)?;
-        Ok(PlayEnd::Recorded { work_id, episode: ep, watched: pct >= crate::model::WATCHED_THRESHOLD as f64 })
-    })
+    end_play_with(db, token, &Sample { percent, ..Default::default() })
+}
+
+fn finish_file(db: &Db, token: &str, s: &Sample) -> Result<PlayEnd> {
+    let row: Option<(i64, Option<i64>, String, i64, String)> = db
+        .conn
+        .query_row("SELECT file_id, work_id, path, size, mtime FROM play_sessions WHERE token = ?1", [token], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .optional()?;
+    let discard = |why: &str| Ok(PlayEnd::Discarded { reason: format!("{why}，這次播放不記錄") });
+    let Some((file_id, work_id, path, size, mtime)) = row else {
+        return discard("播放途中作品、資料夾或檔案被移除了");
+    };
+    let current = db.conn.query_row(&format!("{FILE_SELECT} WHERE f.id = ?1"), [file_id], file_row).optional()?;
+    let Some(f) = current.filter(|f| f.path == path) else { return discard("播放途中檔案換了") };
+    if work_of_file(db, file_id)? != work_id {
+        return discard("播放途中資料夾改成了別的作品");
+    }
+    if fingerprint(&path) != Some((size, mtime)) {
+        return discard("檔案在播放途中被換掉了");
+    }
+    if let Some(pos) = s.position {
+        save_play_progress(db, token, pos, s.duration, s.percent)?;
+    }
+    let Some(work_id) = work_id else { return Ok(PlayEnd::NotRecorded { reason: "這個資料夾還沒有指定作品".into() }) };
+    let Some(ep) = f.episode else {
+        return Ok(PlayEnd::NotRecorded { reason: "檔名認不出集數，不當成看過正片（只記續播位置）".into() });
+    };
+    let Some(pct) = s.percent.filter(|p| *p >= crate::model::MIN_PROGRESS as f64) else {
+        return Ok(PlayEnd::NotRecorded { reason: "進度不明或太少".into() });
+    };
+    let watched = crate::sync::record_progress(db, work_id, ep, pct)?;
+    Ok(PlayEnd::Recorded { work_id, episode: ep, watched })
 }
 
 #[cfg(test)]
@@ -1282,6 +1254,18 @@ mod tests {
     }
 
     #[test]
+    fn shelf_and_event_mutations_roll_back_together() -> Result<()> {
+        let (db, id) = db_with_work();
+        db.conn.execute_batch("CREATE TEMP TRIGGER no_event BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'blocked'); END;")?;
+        assert!(set_shelf(&db, id, Some(Shelf::Want)).is_err());
+        assert_eq!(work(&db, id)?.shelf, None);
+        db.conn.execute_batch("DROP TRIGGER no_event; CREATE TEMP TRIGGER no_touch BEFORE UPDATE ON works BEGIN SELECT RAISE(ABORT, 'blocked'); END;")?;
+        assert!(add_event(&db, id, 1, EpisodeEvent::AddWant, None).is_err());
+        assert!(events(&db, id)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn shelf_follows_progress() {
         let (db, id) = db_with_work();
         add_event(&db, id, 1, EpisodeEvent::Progress(50.0), None).unwrap();
@@ -1292,6 +1276,17 @@ mod tests {
         update_shelf_after_progress(&db, id).unwrap();
         assert_eq!(work(&db, id).unwrap().shelf, Some(Shelf::Watched));
         assert_eq!(watched_episodes(&db, id).unwrap(), BTreeSet::from([1, 2]));
+    }
+
+    #[test]
+    fn watched_episodes_survive_rewatches_but_ratings_alone_do_not_count() -> Result<()> {
+        let (db, id) = db_with_work();
+        add_event(&db, id, 1, EpisodeEvent::MarkWatched, None)?;
+        add_event(&db, id, 1, EpisodeEvent::Progress(10.0), None)?;
+        add_event(&db, id, 2, EpisodeEvent::Rate(9), None)?;
+        add_event(&db, id, 2, EpisodeEvent::Unrate, None)?;
+        assert_eq!(watched_episodes(&db, id)?, BTreeSet::from([1]));
+        Ok(())
     }
 
     fn map_show(db: &Db, id: i64, trakt_id: u64) -> i64 {
@@ -1321,18 +1316,53 @@ mod tests {
         mapping_version(db, id).unwrap().unwrap()
     }
 
+    fn watchlist_plan() -> (Target, Plan) {
+        let target = Target { kind: Kind::Show, trakt_id: 9, title: "x".into() };
+        let plan = Plan { ops: vec![WriteOp::AddWatchlist { season: 1 }], ..Default::default() };
+        (target, plan)
+    }
+
+    fn pending_watchlist() -> (Db, i64, i64, Target, Plan, i64) {
+        let (db, id) = db_with_work();
+        let (target, plan) = watchlist_plan();
+        let version = map_show(&db, id, target.trakt_id);
+        let pending = insert_plan(&db, id, &target, &plan, version, "uuid-me").unwrap();
+        (db, id, version, target, plan, pending)
+    }
+
     #[test]
     fn new_plan_supersedes_pending_one() {
-        let (db, id) = db_with_work();
-        let v = map_show(&db, id, 9);
-        let t = Target { kind: Kind::Show, trakt_id: 9, title: "x".into() };
-        let p = Plan { ops: vec![WriteOp::AddWatchlist { season: 1 }], ..Default::default() };
-        let a = insert_plan(&db, id, &t, &p, v, "uuid-me").unwrap();
+        let (db, id, v, t, p, a) = pending_watchlist();
         let b = insert_plan(&db, id, &t, &p, v, "uuid-me").unwrap();
         assert_eq!(get_plan(&db, a).unwrap().status, "superseded");
         assert_eq!(get_plan(&db, b).unwrap().status, "pending");
         assert!(transition_plan(&db, b, "pending", "sending", None).unwrap());
         assert!(!transition_plan(&db, b, "pending", "sending", None).unwrap(), "second confirm loses the race");
+    }
+
+    #[test]
+    fn recovery_retains_unreadable_requests_until_they_can_be_held() -> Result<()> {
+        let (db, id) = db_with_work();
+        let v = map_show(&db, id, 9);
+        let target = Target { kind: Kind::Show, trakt_id: 9, title: "x".into() };
+        let plan = insert_plan(&db, id, &target, &Plan::default(), v, "uuid-me")?;
+        db.conn.execute("UPDATE write_plans SET notes_json = 'broken' WHERE id = ?1", [plan])?;
+        assert!(shelf_items(&db)?[0].pending_plan);
+        assert!(claim_plan(&db, plan)?);
+        let body = serde_json::json!({"shows":[{"seasons":[{"number":1,"episodes":[{"number":2}]}]}]});
+        let log = journal_begin(&db, plan, crate::trakt::write::SYNC_HISTORY, &body, &[])?;
+        assert!(crate::gate::recover(&db).is_err());
+        assert_eq!(unanswered_requests(&db)?[0].0, log);
+        db.conn.execute("UPDATE write_plans SET notes_json = '[]' WHERE id = ?1", [plan])?;
+        db.conn.execute("UPDATE write_log SET atoms_json = 'broken', body_json = 'null' WHERE id = ?1", [log])?;
+        assert!(crate::gate::recover(&db).is_err());
+        assert_eq!(get_plan(&db, plan)?.status, "sending");
+        db.conn.execute("UPDATE write_log SET body_json = ?1 WHERE id = ?2", params![body.to_string(), log])?;
+        assert_eq!(crate::gate::recover(&db)?, 1);
+        let held = holds(&db)?;
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].item, "history:1:2");
+        Ok(())
     }
 
     #[test]
@@ -1348,11 +1378,7 @@ mod tests {
 
     #[test]
     fn logging_in_as_someone_else_voids_pending_diffs() {
-        let (db, id) = db_with_work();
-        let v = map_show(&db, id, 9);
-        let t = Target { kind: Kind::Show, trakt_id: 9, title: "x".into() };
-        let p = Plan { ops: vec![WriteOp::AddWatchlist { season: 1 }], ..Default::default() };
-        let a = insert_plan(&db, id, &t, &p, v, "uuid-me").unwrap();
+        let (db, id, v, t, p, a) = pending_watchlist();
         assert_eq!(set_account(&db, Some(("uuid-me", "me renamed"))).unwrap(), 0, "same account: the diff stays");
         assert_eq!(get_plan(&db, a).unwrap().status, "pending");
         assert_eq!(set_account(&db, Some(("uuid-b", "b"))).unwrap(), 1);
@@ -1366,11 +1392,7 @@ mod tests {
 
     #[test]
     fn mapping_versions_guard_season_facts_and_plans() {
-        let (db, id) = db_with_work();
-        let v = map_show(&db, id, 9);
-        let t = Target { kind: Kind::Show, trakt_id: 9, title: "x".into() };
-        let p = Plan { ops: vec![WriteOp::AddWatchlist { season: 1 }], ..Default::default() };
-        let plan = insert_plan(&db, id, &t, &p, v, "uuid-me").unwrap();
+        let (db, id, v, t, p, plan) = pending_watchlist();
         // the owner picks another show: version moves on, the pending plan is void
         let v2 = map_show(&db, id, 10);
         assert_eq!(v2, v + 1);
@@ -1387,11 +1409,7 @@ mod tests {
 
     #[test]
     fn pending_plans_are_found_behind_many_newer_ones() {
-        let (db, id) = db_with_work();
-        let v = map_show(&db, id, 9);
-        let t = Target { kind: Kind::Show, trakt_id: 9, title: "x".into() };
-        let p = Plan { ops: vec![WriteOp::AddWatchlist { season: 1 }], ..Default::default() };
-        let first = insert_plan(&db, id, &t, &p, v, "uuid-me").unwrap();
+        let (db, _, _, t, p, first) = pending_watchlist();
         let other = upsert_work(&db, &NewWork { bgm_id: Some(101), name: "b".into(), ..Default::default() }).unwrap();
         let vo = map_show(&db, other, 11);
         for _ in 0..30 {
@@ -1407,8 +1425,7 @@ mod tests {
     #[test]
     fn the_pending_list_has_no_cut_off() {
         let (db, _) = db_with_work();
-        let t = Target { kind: Kind::Show, trakt_id: 9, title: "x".into() };
-        let p = Plan { ops: vec![WriteOp::AddWatchlist { season: 1 }], ..Default::default() };
+        let (t, p) = watchlist_plan();
         let mut ids = vec![];
         for i in 0..201 {
             let w = upsert_work(&db, &NewWork { bgm_id: Some(1000 + i), name: format!("w{i}"), ..Default::default() }).unwrap();
@@ -1446,8 +1463,7 @@ mod tests {
         let (db, first) = db_with_work();
         let second = upsert_work(&db, &NewWork { name: "second".into(), ..Default::default() })?;
         let version = map_show(&db, first, 9);
-        let target = Target { kind: Kind::Show, trakt_id: 9, title: "x".into() };
-        let plan = Plan { ops: vec![WriteOp::AddWatchlist { season: 1 }], ..Default::default() };
+        let (target, plan) = watchlist_plan();
         insert_plan(&db, first, &target, &plan, version, "uuid-me")?;
         add_event(&db, first, 1, EpisodeEvent::MarkWatched, None)?;
         let a = add_folder(&db, "a", Some(first))?;
@@ -1621,6 +1637,28 @@ mod tests {
         }
         check(shelf_items, "works", "name")?;
         check(folder_views, "folders", "path")
+    }
+
+    #[test]
+    fn replaced_file_gets_no_resume_point_and_read_errors_can_retry() -> Result<()> {
+        let (db, _) = db_with_work();
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("movie.mkv");
+        std::fs::write(&path, b"a")?;
+        let folder = add_folder(&db, &dir.path().to_string_lossy(), None)?;
+        let file_id = upsert_file(&db, folder, &path.to_string_lossy(), 1, None, &serde_json::json!({}))?;
+        let play = begin_play(&db, file_id)?;
+        let sample = Sample { position: Some(10.0), ..Default::default() };
+        std::fs::write(&path, b"replacement")?;
+        assert!(matches!(end_play_with(&db, &play.token, &sample)?, PlayEnd::Discarded { .. }));
+        assert_eq!(file(&db, file_id)?.position_sec, None);
+        let next = begin_play(&db, file_id)?;
+        db.conn.execute("UPDATE files SET size = 'invalid' WHERE id = ?1", [file_id])?;
+        assert!(end_play_with(&db, &next.token, &sample).is_err());
+        db.conn.execute("UPDATE files SET size = 11 WHERE id = ?1", [file_id])?;
+        assert!(matches!(end_play_with(&db, &next.token, &sample)?, PlayEnd::NotRecorded { .. }));
+        assert_eq!(file(&db, file_id)?.position_sec, Some(10.0));
+        Ok(())
     }
 
     #[test]
