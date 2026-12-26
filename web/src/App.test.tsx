@@ -79,16 +79,24 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 import { App } from "@/App";
 import { MiniPlayer } from "@/components/mini-player";
-import { setInvoker } from "@/lib/api";
+import { api, setInvoker } from "@/lib/api";
 import type { NowPlaying, NowSnapshot } from "@/lib/media-types";
 import { isSending, setRemoteSending } from "@/lib/sending";
 import type { AppStatus, PlaybackEnded } from "@/lib/types";
+import { SettingsPage } from "@/pages/settings";
 
 // ---- the IPC stand-in: every now_playing answer is held until the test releases it
 type Held = { resolve: (s: NowSnapshot) => void };
 let nowRequests: Held[] = [];
 let calls: string[] = [];
 let status: AppStatus;
+
+function holdStatus() {
+  let resolve!: (value: AppStatus) => void;
+  const promise = new Promise<AppStatus>((done) => (resolve = done));
+  const reads = vi.spyOn(api, "appStatus").mockReturnValueOnce(promise);
+  return { resolve, reads };
+}
 
 const play = (id: number, title: string): NowPlaying => ({
   id,
@@ -113,14 +121,14 @@ const endedEvent = (play_id: number, version: number | null): PlaybackEnded => (
 const snap = (version: number, now: NowPlaying | null): NowSnapshot => ({ version, now });
 
 /** Render the App until no state is dirty, running the effects each render; the element tree. */
-function render(): ReactElement {
+function render(component: () => ReactElement = App): ReactElement {
   let tree!: ReactElement;
   let rounds = 0;
   do {
     if (++rounds > 50) throw new Error("the App never settles");
     dirty = false;
     cursor = 0;
-    tree = App();
+    tree = component();
     const run = effects;
     effects = [];
     for (const e of run) e();
@@ -174,11 +182,12 @@ function unmount() {
 afterEach(() => {
   unmount();
   vi.useRealTimers();
+  vi.restoreAllMocks();
   setRemoteSending(false);
   setInvoker(async () => Promise.reject(new Error("no invoker")));
 });
 
-it("refreshes only header status until a remote send ends", async () => {
+it("keeps the remote lock through a failed poll and stops polling when the send ends", async () => {
   vi.useFakeTimers();
   status = { live_write: true, pending_plans: 2, sending: true };
   render();
@@ -187,12 +196,74 @@ it("refreshes only header status until a remote send ends", async () => {
   expect(isSending()).toBe(true);
   expect(calls).toEqual(["app_status"]);
 
+  const reads = vi.spyOn(api, "appStatus").mockRejectedValueOnce(new Error("database busy"));
+  await vi.advanceTimersByTimeAsync(1500);
+  render();
+  expect(reads).toHaveBeenCalledTimes(1);
+  expect(isSending()).toBe(true);
+
   status = { ...status, sending: false };
   await vi.advanceTimersByTimeAsync(1500);
   render();
   expect(isSending()).toBe(false);
   await vi.advanceTimersByTimeAsync(1500);
+  expect(reads).toHaveBeenCalledTimes(2);
   expect(calls).toEqual(["app_status", "app_status"]);
+});
+
+it("a slow idle reply cannot undo the remote lock or the pending count after playback ends", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  status = { live_write: true, pending_plans: 1, sending: true };
+  render();
+  await vi.dynamicImportSettled();
+  render();
+  const { resolve, reads } = holdStatus();
+  await vi.advanceTimersByTimeAsync(1500);
+  // The poll is still in flight when several events request fresh status.
+  status = { ...status, pending_plans: 3 };
+  for (let i = 1; i <= 3; i++) {
+    fire("playback-ended", endedEvent(i, i));
+    render();
+  }
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(reads).toHaveBeenCalledTimes(1);
+  resolve({ live_write: false, pending_plans: 0, sending: false });
+  const tree = await settle();
+  expect(isSending()).toBe(true);
+  const labels = [...elements(tree)].filter((e) => e.type === "span").map((e) => (e.props as { children: ReactNode }).children);
+  expect(labels).toContain("Trakt 實寫：開");
+  expect(labels).toContain(3);
+  expect(reads).toHaveBeenCalledTimes(2);
+});
+
+it("Settings still reads full app details independently of header status", async () => {
+  setInvoker(async <T,>(cmd: string) => {
+    calls.push(cmd);
+    if (cmd === "settings_get") return { mpv_path: "" } as T;
+    if (cmd === "app_info") return { data_dir: "test-folder", version: "test-version" } as T;
+    throw new Error("unavailable");
+  });
+  const settings = () => SettingsPage({ onChange: () => undefined });
+  render(settings);
+  await vi.dynamicImportSettled();
+  const tree = render(settings);
+  expect(calls).toContain("app_info");
+  expect(calls).not.toContain("app_status");
+  const paragraphs = [...elements(tree)].filter((e) => e.type === "p").map((e) => (e.props as { children: ReactNode }).children);
+  expect(paragraphs).toContainEqual(expect.arrayContaining(["test-folder", "test-version"]));
+});
+
+it("a late status from an unmounted App cannot unlock its replacement", async () => {
+  const { resolve } = holdStatus();
+  render();
+  unmount();
+  status = { ...status, sending: true };
+  render();
+  await settle();
+  expect(isSending()).toBe(true);
+  resolve({ ...status, sending: false });
+  await settle();
+  expect(isSending()).toBe(true);
 });
 
 describe("App event subscriptions", () => {
