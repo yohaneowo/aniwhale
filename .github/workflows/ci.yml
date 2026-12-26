@@ -81,6 +81,7 @@ jobs:
         run: pnpm build
 
   rust-suite:
+    name: Windows (${{ matrix.suite }})
     strategy:
       fail-fast: false
       matrix:
@@ -94,8 +95,10 @@ jobs:
             args: --workspace --exclude anime-bt --exclude anime-desktop --no-fail-fast
           # Isolate the two slow modules. New modules fall into desktop.
           - suite: member
+            cache: desktop
             args: '-p anime-desktop --no-fail-fast -- member_tests::'
           - suite: theater
+            cache: desktop
             args: '-p anime-desktop --no-fail-fast -- theater_tests::'
           - suite: desktop
             args: '-p anime-desktop --no-fail-fast -- --skip member_tests:: --skip theater_tests::'
@@ -138,24 +141,14 @@ jobs:
               if [[ "$file" == third_party/librqbit-*/** ]]; then edition=2024; fi
               rustfmt --edition "$edition" --config skip_children=true --check -- "$file"
             done
-      # Keep the existing main cache. Only lint saves it, so a fast shard
-      # cannot win the race with a partial set of dependencies.
+      # Cargo unifies features per package selection. Keep separate caches
+      # for each dependency graph, with one writer across the desktop shards.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        id: cache
         with:
-          shared-key: rust
-          save-if: ${{ matrix.suite == 'lint' }}
+          shared-key: rust-${{ matrix.cache || matrix.suite }}
+          save-if: ${{ !matrix.cache }}
       - if: matrix.suite == 'lint'
         run: cargo clippy --locked --workspace --all-targets
-      # Package selection changes Cargo feature unification. Populate each
-      # test dependency graph once when the toolchain or manifests change.
-      - name: Warm test dependencies on cache miss
-        if: matrix.suite == 'lint' && steps.cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          cargo test --locked -p anime-bt --no-run
-          cargo test --locked --workspace --exclude anime-bt --exclude anime-desktop --no-run
-          cargo test --locked -p anime-desktop --no-run
 
       # Keep temp paths free of 8.3 aliases and let Windows PowerShell 5.1 find its own modules.
       - name: Run tests
