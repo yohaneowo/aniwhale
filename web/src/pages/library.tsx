@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { FolderPlusIcon, PlayIcon, RefreshCwIcon, Trash2Icon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -8,9 +8,41 @@ import { useSending } from "@/lib/sending";
 import type { PlayStarted } from "@/lib/media-types";
 import type { FolderView, ShelfItem } from "@/lib/types";
 
+type FolderWorkSelectProps = {
+  titles: ReadonlyMap<number, string>;
+  workId: number | null;
+  disabled: boolean;
+  onChange: (workId: number | null) => void;
+};
+
+function FolderWorkSelect({ titles, workId, disabled, onChange }: FolderWorkSelectProps) {
+  // Focus precedes the native popup. Expand this row in place so it keeps keyboard focus.
+  const [focused, setFocused] = useState(false);
+  const value = workId !== null && titles.has(workId) ? workId : "";
+
+  return (
+    <select
+      className="h-8 field-sizing-content rounded-lg border bg-background px-2"
+      disabled={disabled}
+      value={value}
+      onFocus={() => setFocused(true)}
+      onBlur={() => setFocused(false)}
+      onChange={(e) => onChange(e.target.value ? Number(e.target.value) : null)}
+    >
+      <option value="">（未指定）</option>
+      {focused
+        ? Array.from(titles, ([id, title]) => (
+            <option key={id} value={id}>{title}</option>
+          ))
+        : value !== "" && <option value={value}>{titles.get(value)}</option>}
+    </select>
+  );
+}
+
 export function LibraryPage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted) => void }) {
   const [folders, setFolders] = useState<FolderView[] | null>(null);
   const [works, setWorks] = useState<ShelfItem[]>([]);
+  const titles = useMemo(() => new Map(works.map(({ work }) => [work.id, workTitle(work)])), [works]);
   const [msg, setMsg] = useState<string | null>(null);
   // folders and playback cannot change while Trakt is being written to
   const sending = useSending();
@@ -66,19 +98,12 @@ export function LibraryPage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted)
             <div className="flex flex-wrap items-center gap-2">
               <label className="flex items-center gap-2">
                 屬於
-                <select
-                  className="h-8 rounded-lg border bg-background px-2"
+                <FolderWorkSelect
+                  titles={titles}
                   disabled={sending}
-                  value={fv.folder.work_id ?? ""}
-                  onChange={(e) => run(() => api.setFolderWork(fv.folder.id, e.target.value ? Number(e.target.value) : null))}
-                >
-                  <option value="">（未指定）</option>
-                  {works.map((w) => (
-                    <option key={w.work.id} value={w.work.id}>
-                      {workTitle(w.work)}
-                    </option>
-                  ))}
-                </select>
+                  workId={fv.folder.work_id}
+                  onChange={(workId) => run(() => api.setFolderWork(fv.folder.id, workId))}
+                />
               </label>
               <Button size="sm" variant="outline" disabled={sending} onClick={() => run(async () => setMsg(`重新掃描完成。${scanMessage(await api.rescanFolder(fv.folder.id))}`))}>
                 <RefreshCwIcon /> 重新掃描
