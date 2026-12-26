@@ -33,6 +33,39 @@ For `web/` use Node 24 and pnpm 10. Run `pnpm -C web install --frozen-lockfile` 
 Run `pnpm -C web typecheck` and `pnpm -C web test <test-file>` with the affected test path.
 Use `pnpm -C web build` for build changes. Leave full cross-platform checks and release packaging to cloud CI.
 
+## Waiting for local checks
+
+Run short commands in the foreground. For a long build or test, keep the tool's job handle,
+work on independent tasks, then use its completion notification or bounded wait and check
+the exit status. A log line can appear before a command fails, and a missing marker can
+leave a sleep loop running after the process has exited.
+
+For a local check in a persistent PowerShell session, start the process through .NET so
+the handle and exit code stay available even if it finishes before the first wait.
+
+```powershell
+$log = [System.IO.Path]::GetTempFileName()
+$start = [System.Diagnostics.ProcessStartInfo]::new('cmd.exe', '/d /c cargo test --locked -p anime-core > "%CHECK_LOG%" 2>&1')
+$start.EnvironmentVariables['CHECK_LOG'] = $log
+Write-Output "Check log: $log"
+$start.WorkingDirectory = $PWD.Path  # repository root
+$start.UseShellExecute = $false
+$start.CreateNoWindow = $true
+$process = [System.Diagnostics.Process]::Start($start)
+
+# After independent work, run just this block again if the wait times out.
+if ($process.WaitForExit(60000)) {
+    $code = $process.ExitCode
+    $process.Dispose()
+    if ($code -ne 0) { throw "Check failed with exit code $code. See $log" }
+} else {
+    Write-Warning "Still running (PID $($process.Id)). Keep the handle and $log for the next wait."
+}
+```
+
+A timeout leaves the process running. Resume waiting on that job before starting another
+build. For a service that stays running, use a readiness check with a deadline instead.
+
 ## Pull requests and local AI review (babysit-pr)
 
 Use `74855079+yohaneowo@users.noreply.github.com` for author and committer on every commit,
