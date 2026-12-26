@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{params, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1015,15 +1015,16 @@ fn file_row(r: &Row) -> rusqlite::Result<FileRow> {
 
 const FILE_SELECT: &str = "SELECT f.id, f.folder_id, f.path, f.size, f.episode, p.position_sec, p.duration_sec, p.percent
                            FROM files f LEFT JOIN playback p ON p.file_id = f.id";
+const FILE_ORDER: &str = "f.episode IS NULL, f.episode, f.path";
 
 pub fn files_of_work(db: &Db, work_id: i64) -> Result<Vec<FileRow>> {
-    let mut st = db.conn.prepare(&format!("{FILE_SELECT} JOIN folders d ON d.id = f.folder_id WHERE d.work_id = ?1 ORDER BY f.episode IS NULL, f.episode, f.path"))?;
+    let mut st = db.conn.prepare(&format!("{FILE_SELECT} JOIN folders d ON d.id = f.folder_id WHERE d.work_id = ?1 ORDER BY {FILE_ORDER}"))?;
     let rows = st.query_map([work_id], file_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
 
 pub fn files_of_folder(db: &Db, folder_id: i64) -> Result<Vec<FileRow>> {
-    let mut st = db.conn.prepare(&format!("{FILE_SELECT} WHERE f.folder_id = ?1 ORDER BY f.episode IS NULL, f.episode, f.path"))?;
+    let mut st = db.conn.prepare(&format!("{FILE_SELECT} WHERE f.folder_id = ?1 ORDER BY {FILE_ORDER}"))?;
     let rows = st.query_map([folder_id], file_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
@@ -1035,6 +1036,74 @@ pub fn file(db: &Db, id: i64) -> Result<FileRow> {
 /// The work a file belongs to (through its folder).
 pub fn work_of_file(db: &Db, file_id: i64) -> Result<Option<i64>> {
     Ok(db.conn.query_row("SELECT d.work_id FROM files f JOIN folders d ON d.id = f.folder_id WHERE f.id = ?1", [file_id], |r| r.get(0)).optional()?.flatten())
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct ShelfItem {
+    pub work: Work,
+    pub mapping_status: Option<String>,
+    pub files: usize,
+    pub watched: usize,
+    pub pending_plan: bool,
+}
+
+fn file_counts_by_work(db: &Db) -> Result<HashMap<i64, usize>> {
+    let mut st = db.conn.prepare(
+        "SELECT d.work_id, COUNT(*) FROM files f JOIN folders d ON d.id = f.folder_id
+         WHERE d.work_id IS NOT NULL GROUP BY d.work_id",
+    )?;
+    let counts = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    Ok(counts)
+}
+
+/// Keep work IDs and their file counts in one read snapshot, even if another
+/// connection removes a work and reuses its ID while the shelf is loading.
+pub fn shelf_items(db: &Db) -> Result<Vec<ShelfItem>> {
+    let tx = db.conn.unchecked_transaction()?;
+    let pending: BTreeSet<i64> = plans(db, &["pending"], 100_000)?.into_iter().map(|p| p.work_id).collect();
+    let counts = file_counts_by_work(db)?;
+    let mut out = vec![];
+    for work in works(db)? {
+        out.push(ShelfItem {
+            mapping_status: mapping(db, work.id)?.map(|m| m.status.as_str().to_string()),
+            files: counts.get(&work.id).copied().unwrap_or_default(),
+            watched: watched_episodes(db, work.id)?.len(),
+            pending_plan: pending.contains(&work.id),
+            work,
+        });
+    }
+    tx.commit()?;
+    Ok(out)
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct FolderView {
+    pub folder: Folder,
+    pub work_name: Option<String>,
+    pub files: Vec<FileRow>,
+}
+
+fn files_by_folder(db: &Db) -> Result<HashMap<i64, Vec<FileRow>>> {
+    let mut st = db.conn.prepare(&format!("{FILE_SELECT} ORDER BY f.folder_id, {FILE_ORDER}"))?;
+    let mut files = HashMap::new();
+    for row in st.query_map([], file_row)? {
+        let file = row?;
+        files.entry(file.folder_id).or_insert_with(Vec::new).push(file);
+    }
+    Ok(files)
+}
+
+/// Read files, folder links and display names from the same snapshot.
+pub fn folder_views(db: &Db) -> Result<Vec<FolderView>> {
+    let tx = db.conn.unchecked_transaction()?;
+    let mut files = files_by_folder(db)?;
+    let mut out = vec![];
+    for folder in folders(db)? {
+        let work_name = folder.work_id.and_then(|id| work(db, id).ok()).map(|w| if w.name_cn.is_empty() { w.name } else { w.name_cn });
+        out.push(FolderView { files: files.remove(&folder.id).unwrap_or_default(), work_name, folder });
+    }
+    tx.commit()?;
+    Ok(out)
 }
 
 // ------------------------------------------------------------ play sessions (review 2H10, 2H11)
@@ -1312,6 +1381,87 @@ mod tests {
         let all = plans(&db, &["pending"], usize::MAX).unwrap();
         assert_eq!(all.len(), 201);
         assert!(all.iter().any(|p| p.id == ids[0]), "the oldest one too");
+    }
+
+    #[test]
+    fn shelf_items_count_files_across_current_folder_links() -> Result<()> {
+        let (db, first) = db_with_work();
+        let second = upsert_work(&db, &NewWork { name: "second".into(), ..Default::default() })?;
+        let version = map_show(&db, first, 9);
+        let target = Target { kind: Kind::Show, trakt_id: 9, title: "x".into() };
+        let plan = Plan { ops: vec![WriteOp::AddWatchlist { season: 1 }], ..Default::default() };
+        insert_plan(&db, first, &target, &plan, version, "uuid-me")?;
+        add_event(&db, first, 1, EpisodeEvent::MarkWatched, None)?;
+        let a = add_folder(&db, "a", Some(first))?;
+        let b = add_folder(&db, "b", Some(first))?;
+        let loose = add_folder(&db, "loose", None)?;
+        for (folder, path, ep) in [(a, "a/1", Some(1)), (b, "b/1", Some(1)), (b, "b/extra", None), (loose, "loose/1", Some(1))] {
+            upsert_file(&db, folder, path, 1, ep, &serde_json::Value::Null)?;
+        }
+        let items = shelf_items(&db)?;
+        assert_eq!(items.iter().map(|i| i.work.clone()).collect::<Vec<_>>(), works(&db)?);
+        let item = items.iter().find(|i| i.work.id == first).unwrap();
+        assert_eq!((item.files, item.watched, item.mapping_status.as_deref(), item.pending_plan), (3, 1, Some("manual"), true));
+        let other = items.iter().find(|i| i.work.id == second).unwrap();
+        assert_eq!((other.files, other.watched, &other.mapping_status, other.pending_plan), (0, 0, &None, false));
+        set_folder_work(&db, b, Some(second))?;
+        for item in shelf_items(&db)? {
+            assert_eq!(item.files, files_of_work(&db, item.work.id)?.len());
+        }
+        delete_work(&db, first)?;
+        assert_eq!(file_counts_by_work(&db)?, HashMap::from([(second, 2)]));
+        Ok(())
+    }
+
+    #[test]
+    fn folder_views_preserve_order_names_and_playback() -> Result<()> {
+        let (db, first) = db_with_work();
+        let second = upsert_work(&db, &NewWork { name: "second".into(), name_cn: "localized".into(), ..Default::default() })?;
+        let a = add_folder(&db, "z", Some(first))?;
+        add_folder(&db, "empty", Some(second))?;
+        let b = add_folder(&db, "b", None)?;
+        for (folder, path, ep) in [(a, "z/extra", None), (a, "z/2", Some(2)), (b, "b/1", Some(1)), (a, "z/z", Some(1)), (a, "z/a", Some(1))] {
+            upsert_file(&db, folder, path, 42, ep, &serde_json::Value::Null)?;
+        }
+        db.conn.execute(
+            "INSERT INTO playback(file_id, position_sec, duration_sec, percent, updated_at)
+             SELECT id, 10, 40, 25, 'now' FROM files WHERE path = 'z/z'",
+            [],
+        )?;
+        let views = folder_views(&db)?;
+        assert_eq!(views.iter().map(|v| v.folder.clone()).collect::<Vec<_>>(), folders(&db)?);
+        assert_eq!(views.iter().map(|v| v.work_name.as_deref()).collect::<Vec<_>>(), [Some("テスト"), Some("localized"), None]);
+        assert_eq!(views[0].files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["z/a", "z/z", "z/2", "z/extra"]);
+        assert_eq!(views[0].files[1].percent, Some(25.0));
+        for view in views {
+            assert_eq!(view.files, files_of_folder(&db, view.folder.id)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn library_reads_keep_one_snapshot_during_a_rename() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("library.db");
+        let reader = Db::open(&path)?;
+        let writer = Db::open(&path)?;
+        let id = upsert_work(&reader, &NewWork { name: "start".into(), ..Default::default() })?;
+        add_folder(&reader, "folder", Some(id))?;
+        // Commit from a second connection as each command prepares its work
+        // lookup, after it has already read the files.
+        reader.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(ctx.action, AuthAction::Read { table_name: "works", column_name: "name" }) {
+                writer.conn.execute("UPDATE works SET name = name || '+'", []).unwrap();
+            }
+            Authorization::Allow
+        }));
+        assert_eq!(shelf_items(&reader)?[0].work.name, "start");
+        assert_eq!(folder_views(&reader)?[0].work_name.as_deref(), Some("start+"));
+        reader.conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(work(&reader, id)?.name, "start++");
+        Ok(())
     }
 
     #[test]
