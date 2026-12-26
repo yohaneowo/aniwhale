@@ -20,6 +20,7 @@ use anime_core::store::{self, Shelf};
 use anime_core::trakt::{Trakt, TOKEN_KEY};
 use chrono::{DateTime, Duration, FixedOffset, Utc};
 use serde_json::json;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -146,13 +147,30 @@ fn stand_in(hook: impl Fn(&str) + Send + std::marker::Sync + 'static) -> Arc<Rec
     }))
 }
 
-/// The app's login and logout: the account row, the generation and the
-/// credential store are written inside one IMMEDIATE transaction
-/// (`trakt_login` / `trakt_logout` in src-tauri/src/commands.rs). This holds
-/// that transaction open for `hold` after both are written — the window
-/// the review's triggers sit in — then commits. Returns once the window is
-/// open; the thread commits on its own.
-fn login_window(db_path: &Path, secrets: Arc<MemoryStore>, who: Option<(&'static str, &'static str, &'static str)>, hold: StdDuration) -> thread::JoinHandle<()> {
+// rusqlite takes a function pointer. Each test runs its synchronous refresh
+// and HTTP/store hooks on its own thread, with a separate writer connection.
+thread_local! {
+    static WRITER: Cell<Option<(mpsc::Sender<()>, thread::JoinHandle<()>)>> = const { Cell::new(None) };
+}
+
+fn open_reader(path: &Path) -> Db {
+    let db = Db::open(path).unwrap();
+    db.conn
+        .busy_handler(Some(|_| {
+            // Only the first collision is expected. Let the writer commit, then
+            // retry once. Unexpected contention must fail rather than spin.
+            let Some((release, writer)) = WRITER.take() else { return false };
+            release.send(()).is_ok() && writer.join().is_ok()
+        }))
+        .unwrap();
+    db
+}
+
+/// Hold the login/logout transaction after the credential change until
+/// refresh actually tries to take the write lock. A timeout fails the
+/// fixture if the reader never contends.
+fn login_window(db_path: &Path, secrets: Arc<MemoryStore>, who: Option<(&'static str, &'static str, &'static str)>) {
+    let (release, released) = mpsc::channel();
     let path: PathBuf = db_path.to_path_buf();
     let (open, opened) = mpsc::channel::<()>();
     let h = thread::spawn(move || {
@@ -169,16 +187,14 @@ fn login_window(db_path: &Path, secrets: Arc<MemoryStore>, who: Option<(&'static
                 }
             }
             open.send(()).unwrap();
-            thread::sleep(hold);
+            released.recv_timeout(StdDuration::from_secs(10)).expect("no competing write");
             Ok(())
         })
         .unwrap();
     });
     opened.recv_timeout(StdDuration::from_secs(10)).expect("the login never opened its window");
-    h
+    assert!(WRITER.replace(Some((release, h))).is_none());
 }
-
-const HOLD: StdDuration = StdDuration::from_millis(1200);
 
 /// Review 2's first trigger. A reads her history and season ratings; her
 /// token crosses its renewal threshold before the last GET (the movie
@@ -190,7 +206,7 @@ const HOLD: StdDuration = StdDuration::from_millis(1200);
 fn h1_a_token_switched_under_a_running_read_is_not_used_and_nothing_is_committed() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("t.sqlite3");
-    let db = Db::open(&path).unwrap();
+    let db = open_reader(&path);
     store::set_account(&db, Some(("u1", "a"))).unwrap();
     let secrets = Arc::new(MemoryStore::default());
     let (token_a, threshold) = expiring_in("A", 3);
@@ -203,7 +219,7 @@ fn h1_a_token_switched_under_a_running_read_is_not_used_and_nothing_is_committed
                 thread::sleep(StdDuration::from_millis(50));
             }
             // … and B's login has written B's token, its row still uncommitted, when the next GET is built
-            let _ = login_window(&login_path, login_secrets.clone(), Some(("u2", "b", "B")), HOLD);
+            login_window(&login_path, login_secrets.clone(), Some(("u2", "b", "B")));
         }
     });
     let t = Trakt::new(http.clone(), secrets.clone(), "cid", "").unpaced();
@@ -214,7 +230,7 @@ fn h1_a_token_switched_under_a_running_read_is_not_used_and_nothing_is_committed
     let tokens: Vec<Option<String>> = reqs.iter().map(bearer).collect();
     assert!(tokens.iter().all(|t| t.as_deref() == Some("A")), "every GET of A's session carries A's token, B's never: {tokens:?}");
     assert_eq!(r, Refresh::SessionChanged, "B's login landed before the snapshot was committed");
-    thread::sleep(HOLD); // B's login has committed for sure
+    assert!(WRITER.take().is_none(), "the reader never waited for the login transaction");
     assert!(load_snapshot(&db, "u1").unwrap().is_none(), "no snapshot under A after B logged in");
     assert!(load_snapshot(&db, "u2").unwrap().is_none(), "A's data was not kept under B");
     assert_eq!((store::account_id(&db).unwrap().as_deref(), store::login_generation(&db).unwrap()), (Some("u2"), 2));
@@ -234,20 +250,20 @@ fn h1_a_token_switched_under_a_running_read_is_not_used_and_nothing_is_committed
 fn h1_a_logout_landing_between_the_last_check_and_the_snapshot_keeps_no_snapshot() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("t.sqlite3");
-    let db = Db::open(&path).unwrap();
+    let db = open_reader(&path);
     store::set_account(&db, Some(("u1", "a"))).unwrap();
     let secrets = Arc::new(MemoryStore::default());
     secrets.set(TOKEN_KEY, &fresh("A")).unwrap();
     let (logout_secrets, logout_path, opened) = (secrets.clone(), path.clone(), AtomicBool::new(false));
     let http = stand_in(move |path| {
         if path.starts_with("/sync/ratings/movies") && !opened.swap(true, Ordering::SeqCst) {
-            let _ = login_window(&logout_path, logout_secrets.clone(), None, HOLD);
+            login_window(&logout_path, logout_secrets.clone(), None);
         }
     });
     let t = Trakt::new(http.clone(), secrets.clone(), "cid", "").unpaced();
     let r = refresh(&db, &t, at("2026-11-29T13:00:00Z"), true).unwrap();
     assert_eq!(r, Refresh::SessionChanged, "the logout landed before the snapshot was committed");
-    thread::sleep(HOLD);
+    assert!(WRITER.take().is_none(), "the reader never waited for the login transaction");
     assert!(store::account_id(&db).unwrap().is_none() && secrets.get(TOKEN_KEY).unwrap().is_none(), "A is logged out");
     assert!(load_snapshot(&db, "u1").unwrap().is_none(), "a snapshot was kept for an account that logged out");
     assert_eq!(http.count(Method::Post), 0);
@@ -264,7 +280,7 @@ fn h1_a_logout_landing_between_the_last_check_and_the_snapshot_keeps_no_snapshot
 fn h1_a_session_opening_while_a_login_is_half_written_waits_and_opens_as_the_new_login() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("t.sqlite3");
-    let db = Db::open(&path).unwrap();
+    let db = open_reader(&path);
     store::set_account(&db, Some(("u1", "a"))).unwrap();
     let secrets = Arc::new(MemoryStore::default());
     secrets.set(TOKEN_KEY, &fresh("A")).unwrap();
@@ -278,7 +294,7 @@ fn h1_a_session_opening_while_a_login_is_half_written_waits_and_opens_as_the_new
     impl SecretStore for HalfLogin {
         fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
             if key == TOKEN_KEY && !self.switched.swap(true, Ordering::SeqCst) {
-                let _ = login_window(&self.db_path, self.inner.clone(), Some(("u2", "b", "B")), HOLD);
+                login_window(&self.db_path, self.inner.clone(), Some(("u2", "b", "B")));
             }
             self.inner.get(key)
         }
@@ -295,7 +311,7 @@ fn h1_a_session_opening_while_a_login_is_half_written_waits_and_opens_as_the_new
     let http = stand_in(|_| ());
     let t = Trakt::new(http.clone(), Arc::new(HalfLogin { inner: secrets.clone(), db_path: path.clone(), switched: AtomicBool::new(false) }), "cid", "").unpaced();
     let r = refresh(&db, &t, at("2026-11-29T13:00:00Z"), true).unwrap();
-    thread::sleep(HOLD);
+    assert!(WRITER.take().is_none(), "the reader never waited for the login transaction");
     assert_eq!((store::account_id(&db).unwrap().as_deref(), store::login_generation(&db).unwrap()), (Some("u2"), 2), "B is logged in");
     assert!(load_snapshot(&db, "u1").unwrap().is_none(), "B's data under A");
     assert_eq!(
@@ -315,20 +331,20 @@ fn h1_a_session_opening_while_a_login_is_half_written_waits_and_opens_as_the_new
 fn h1_a_logout_landing_as_the_check_time_is_written_records_no_check() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("t.sqlite3");
-    let db = Db::open(&path).unwrap();
+    let db = open_reader(&path);
     store::set_account(&db, Some(("u1", "a"))).unwrap();
     let secrets = Arc::new(MemoryStore::default());
     secrets.set(TOKEN_KEY, &fresh("A")).unwrap();
     let (logout_secrets, logout_path, opened) = (secrets.clone(), path.clone(), AtomicBool::new(false));
     let http = stand_in(move |path| {
         if path.starts_with("/sync/last_activities") && !opened.swap(true, Ordering::SeqCst) {
-            let _ = login_window(&logout_path, logout_secrets.clone(), None, HOLD);
+            login_window(&logout_path, logout_secrets.clone(), None);
         }
     });
     let t = Trakt::new(http.clone(), secrets.clone(), "cid", "").unpaced();
     let now = at("2026-11-29T13:00:00Z");
     assert_eq!(refresh(&db, &t, now, true).unwrap(), Refresh::SessionChanged);
-    thread::sleep(HOLD);
+    assert!(WRITER.take().is_none(), "the reader never waited for the login transaction");
     assert!(load_snapshot(&db, "u1").unwrap().is_none());
     // A logs in again a second later (a new generation) and the page's background check is not forced
     db.immediate(|| {
