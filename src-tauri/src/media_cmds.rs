@@ -1682,34 +1682,30 @@ pub fn shelf_media(state: State<AppState>) -> R<BTreeMap<i64, ShelfMedia>> {
 
 /// [`shelf_media`].
 pub fn shelf_media_of(state: &AppState, db: &Db) -> anyhow::Result<BTreeMap<i64, ShelfMedia>> {
-    let mut out: BTreeMap<i64, ShelfMedia> = BTreeMap::new();
-    let mut seen: BTreeMap<(i64, u32), (bool, bool)> = BTreeMap::new();
+    #[derive(Default)]
+    struct Episode {
+        bt: bool,
+        cached: bool,
+        danmaku: bool,
+    }
+
+    let mut seen: BTreeMap<(i64, u32), Episode> = BTreeMap::new();
     for it in media::bt_items(db)? {
         let (Some(w), Some(ep)) = (it.work_id, it.episode) else { continue };
-        let matched = item_media_key(state, db, &it).ok().flatten().and_then(|k| media::danmaku(db, &k).ok().flatten()).is_some_and(|r| r.state == media::DanmakuState::Matched);
         let e = seen.entry((w, ep)).or_default();
-        e.0 |= finished_file(&state.cache_root, &it).is_some();
-        e.1 |= matched;
-        out.entry(w).or_default();
+        e.bt = true;
+        e.cached |= finished_file(&state.cache_root, &it).is_some();
+        e.danmaku |= item_media_key(state, db, &it).ok().flatten().and_then(|k| media::danmaku(db, &k).ok().flatten()).is_some_and(|r| r.state == media::DanmakuState::Matched);
     }
-    // local files whose danmaku were matched when they played
-    for w in store::works(db)? {
-        for f in store::files_of_work(db, w.id)? {
-            let Some(ep) = f.episode else { continue };
-            let matched =
-                media::cached_media_key(db, &f.path).ok().flatten().and_then(|k| media::danmaku(db, &k).ok().flatten()).is_some_and(|r| r.state == media::DanmakuState::Matched);
-            if matched {
-                seen.entry((w.id, ep)).or_default().1 = true;
-                out.entry(w.id).or_default();
-            }
-        }
+    for episode in media::local_danmaku_episodes(db)? {
+        seen.entry(episode).or_default().danmaku = true;
     }
-    for ((w, ep), (fin, dm)) in &seen {
-        let has_bt = media::bt_items_of_work(db, *w)?.iter().any(|i| i.episode == Some(*ep));
-        let s = out.entry(*w).or_default();
-        s.bt += has_bt as usize;
-        s.cached += *fin as usize;
-        s.danmaku += *dm as usize;
+    let mut out: BTreeMap<i64, ShelfMedia> = BTreeMap::new();
+    for ((w, _), e) in seen {
+        let s = out.entry(w).or_default();
+        s.bt += e.bt as usize;
+        s.cached += e.cached as usize;
+        s.danmaku += e.danmaku as usize;
     }
     Ok(out)
 }

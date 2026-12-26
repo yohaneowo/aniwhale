@@ -672,6 +672,33 @@ pub fn danmaku(db: &Db, key: &str) -> Result<Option<DanmakuRow>> {
     Ok(db.conn.query_row("SELECT * FROM danmaku WHERE media_key = ?1", [key], danmaku_row).optional()?)
 }
 
+/// One (work, episode) per local file whose matched danmaku still belongs to it.
+pub fn local_danmaku_episodes(db: &Db) -> Result<Vec<(i64, u32)>> {
+    // Finish the read before touching the filesystem. The scanner's files.size
+    // can predate the play, so compare against the key's own fingerprint.
+    let mut candidates = Vec::new();
+    {
+        let mut st = db.conn.prepare(
+            "SELECT w.id, f.episode, f.path, k.size, k.mtime, d.*
+             FROM media_keys k JOIN files f ON f.path = k.path
+             JOIN folders s ON s.id = f.folder_id JOIN works w ON w.id = s.work_id
+             JOIN danmaku d ON d.media_key = k.media_key
+             WHERE f.episode IS NOT NULL AND d.state = 'matched'",
+        )?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let episode = (r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u32);
+            let path: String = r.get(2)?;
+            // As on the shelf's BT path, an unreadable key or match is a miss.
+            let (Ok(size), Ok(mtime)) = (r.get::<_, i64>(3), r.get::<_, String>(4)) else { continue };
+            if danmaku_row(r).is_ok() {
+                candidates.push((episode, path, (size, mtime)));
+            }
+        }
+    }
+    Ok(candidates.into_iter().filter_map(|(episode, path, expected)| (fingerprint(&path) == Some(expected)).then_some(episode)).collect())
+}
+
 /// Store what the source said about a file. The owner's offset and on/off
 /// switch survive a new match of the same file.
 #[allow(clippy::too_many_arguments)]
