@@ -383,13 +383,14 @@ impl Trakt {
     fn visit_pages(&self, path: &str, auth: bool, guard: Guard<'_>, cap: u32, mut visit: impl FnMut(Vec<Value>)) -> Result<Option<PageLimit>> {
         let sep = if path.contains('?') { '&' } else { '?' };
         let mut page = 1;
+        // A missing header on a later response must not truncate an advertised list.
+        let mut pages = 1;
         loop {
             let (v, resp) = self.get_guarded(&format!("{path}{sep}page={page}&limit=100"), auth, guard)?;
             let Value::Array(rows) = v else { bail!("GET {} 第 {page} 頁不是清單，停止規劃", strip_query(path)) };
-            let pages: u32 = match resp.header("X-Pagination-Page-Count") {
-                None => 1,
-                Some(p) => p.trim().parse().with_context(|| format!("GET {} 的頁數看不懂：{p}", strip_query(path)))?,
-            };
+            if let Some(p) = resp.header("X-Pagination-Page-Count") {
+                pages = p.trim().parse().with_context(|| format!("GET {} 的頁數看不懂：{p}", strip_query(path)))?;
+            }
             if pages > cap {
                 let count = resp.header("X-Pagination-Item-Count").and_then(|c| c.trim().parse().ok());
                 return Ok(Some(PageLimit { pages, items: count }));
