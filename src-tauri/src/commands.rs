@@ -351,6 +351,51 @@ pub struct EpisodeRow {
     files: Vec<FileRow>,
 }
 
+fn group_episodes(declared: Option<u32>, files: Vec<FileRow>, watched: &BTreeSet<u32>) -> (Vec<EpisodeRow>, Vec<FileRow>) {
+    let max_file_ep = files.iter().filter_map(|f| f.episode).max().unwrap_or(0);
+    let n = declared.unwrap_or(0).max(max_file_ep).max(watched.last().copied().unwrap_or(0));
+    let mut episodes: Vec<_> = (1..=n).map(|ep| EpisodeRow { ep, watched: watched.contains(&ep), files: Vec::new() }).collect();
+    let mut other_files = Vec::new();
+    // Keep the path order from files_of_work within each episode.
+    for file in files {
+        match file.episode {
+            None => other_files.push(file),
+            Some(0) => continue, // Rows start at 1 and only unnumbered files belong in other_files.
+            Some(ep) => {
+                let group = &mut episodes[(ep - 1) as usize].files;
+                // Most episodes have one file. Avoid reserving spare FileRows for each one.
+                if group.is_empty() {
+                    *group = vec![file];
+                } else {
+                    group.push(file);
+                }
+            }
+        }
+    }
+    (episodes, other_files)
+}
+
+#[test]
+fn work_detail_keeps_file_order_and_skips_episode_zero() {
+    let file =
+        |path: &str, episode| FileRow { id: 1, folder_id: 1, path: path.into(), size: 1024, episode, position_sec: Some(30.0), duration_sec: Some(120.0), percent: Some(25.0) };
+    let files = vec![file("zero", Some(0)), file("a", Some(3)), file("b", Some(3)), file("y", None), file("z", None)];
+    let (rows, other) = group_episodes(Some(2), files, &BTreeSet::from([1]));
+    let summary: Vec<_> = rows.iter().map(|r| (r.ep, r.watched, r.files.len())).collect();
+    assert_eq!(summary, [(1, true, 0), (2, false, 0), (3, false, 2)]);
+    assert_eq!(rows[2].files, [file("a", Some(3)), file("b", Some(3))]);
+    assert_eq!(other, [file("y", None), file("z", None)]);
+}
+
+#[test]
+fn work_detail_includes_declared_and_watched_episodes_without_files() {
+    assert!(group_episodes(None, vec![], &BTreeSet::new()).0.is_empty());
+    assert_eq!(group_episodes(Some(12), vec![], &BTreeSet::from([1])).0.len(), 12);
+    let (rows, _) = group_episodes(Some(2), vec![], &BTreeSet::from([4]));
+    assert_eq!(rows.len(), 4);
+    assert!(rows[3].watched && rows[3].files.is_empty());
+}
+
 #[derive(Serialize)]
 pub struct WorkDetail {
     work: Work,
@@ -368,11 +413,7 @@ pub fn work_detail(state: State<AppState>, id: i64) -> R<WorkDetail> {
     let work = store::work(&db, id).map_err(err)?;
     let files = store::files_of_work(&db, id).map_err(err)?;
     let watched = store::watched_episodes(&db, id).map_err(err)?;
-    let max_file_ep = files.iter().filter_map(|f| f.episode).max().unwrap_or(0);
-    let max_watched = watched.iter().max().copied().unwrap_or(0);
-    let n = work.eps.unwrap_or(0).max(max_file_ep).max(max_watched);
-    let episodes = (1..=n).map(|ep| EpisodeRow { ep, watched: watched.contains(&ep), files: files.iter().filter(|f| f.episode == Some(ep)).cloned().collect() }).collect();
-    let other_files = files.iter().filter(|f| f.episode.is_none()).cloned().collect();
+    let (episodes, other_files) = group_episodes(work.eps, files, &watched);
     let folders = store::folders(&db).map_err(err)?.into_iter().filter(|f| f.work_id == Some(id)).collect();
     let plans = store::plans_of_work(&db, id, 10).map_err(err)?.into_iter().map(|p| plan_view(&work, p)).collect();
     Ok(WorkDetail { mapping: store::mapping(&db, id).map_err(err)?, rating: store::local_rating(&db, id).map_err(err)?, work, episodes, other_files, folders, plans })
