@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BarChart3Icon, BookMarkedIcon, CalendarDaysIcon, DownloadIcon, FolderOpenIcon, PlayIcon, SendIcon, SettingsIcon, UserRoundIcon, XIcon } from "lucide-react";
 import { cn } from "cn";
 import { ModeToggle } from "@/components/mode-toggle";
@@ -62,23 +62,46 @@ export function App() {
   const onNow = useCallback((request: Promise<NowSnapshot>) => sync.follow(request).then(() => undefined), [sync]);
 
   const sending = useSending();
-  const refreshInfo = useCallback(() => {
-    api
-      .appStatus()
-      .then((i) => {
-        setInfo(i);
-        setRemoteSending(i.sending);
-      })
-      .catch(() => undefined);
+  // IPC reads can run and return out of order. Allow one read at a time and
+  // follow changes during that read with one fresh snapshot. Timer ticks can wait.
+  const readStatus = useRef<((poll?: boolean) => void) | null>(null);
+  useEffect(() => {
+    let busy = false;
+    let again = false;
+    const read = async (poll = false) => {
+      if (busy) {
+        if (!poll) again = true;
+        return;
+      }
+      busy = true;
+      do {
+        again = false;
+        const status = await api.appStatus().catch(() => null);
+        if (readStatus.current !== read) return;
+        // A superseded or failed read must never release the remote lock.
+        if (status && (!again || status.sending)) {
+          setInfo(status);
+          setRemoteSending(status.sending);
+        }
+      } while (again);
+      busy = false;
+    };
+    readStatus.current = read;
+    return () => {
+      readStatus.current = null;
+    };
   }, []);
 
+  const refreshInfo = useCallback(() => {
+    readStatus.current?.();
+  }, []);
   useEffect(refreshInfo, [refreshInfo, route, tick]);
   // while a write session runs (here or in another window), follow it until it ends
   useEffect(() => {
     if (!sending) return;
-    const t = setInterval(refreshInfo, 1500);
+    const t = setInterval(() => readStatus.current?.(true), 1500);
     return () => clearInterval(t);
-  }, [sending, refreshInfo]);
+  }, [sending]);
 
   useEffect(() => {
     return listenWhileMounted((listen) => {
