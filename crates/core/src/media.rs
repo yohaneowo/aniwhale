@@ -10,6 +10,8 @@ use crate::store::{add_event, update_shelf_after_progress, PlayEnd};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 
 // ------------------------------------------------------------ switches
@@ -343,12 +345,98 @@ pub fn remove_cache_file(cache_root: &Path, dir: &Path, rel: &str) -> Result<()>
 /// path, its folder is inside the cache root, and the cache holds no link
 /// at any level (H04).
 pub fn cached_file(cache_root: &Path, item: &BtItem) -> Result<PathBuf> {
+    let p = cache_file_path(cache_root, item)?;
+    fs_safe::check_tree(cache_root)?;
+    Ok(p)
+}
+
+fn cache_file_path(cache_root: &Path, item: &BtItem) -> Result<PathBuf> {
     let name = item.file_name.as_deref().context("這一集還沒有檔案")?;
     let dir = Path::new(&item.dir);
     cache_dir(cache_root, dir)?;
-    let p = fs_safe::join_checked(dir, name)?;
-    fs_safe::check_tree(cache_root)?;
-    Ok(p)
+    fs_safe::join_checked(dir, name)
+}
+
+/// A single display request's observations. Never authorizes opening a file.
+pub struct BtDisplay {
+    pub item: BtItem,
+    file: Option<(PathBuf, Metadata)>,
+}
+
+impl BtDisplay {
+    pub fn finished(&self) -> bool {
+        self.file.is_some()
+    }
+
+    /// Older plays only wrote media_keys. Look up the exact stored path and
+    /// fingerprint without touching the file again after the tree check.
+    pub fn media_key(&self, db: &Db) -> Result<Option<String>> {
+        if let Some(key) = &self.item.media_key {
+            return Ok(Some(key.clone()));
+        }
+        let Some((path, md)) = &self.file else { return Ok(None) };
+        key_for_metadata(db, &path.to_string_lossy(), md)
+    }
+}
+
+fn display_path(root: &Path, item: &BtItem) -> Option<PathBuf> {
+    if !item.complete() {
+        return None;
+    }
+    let path = cache_file_path(root, item).ok()?;
+    // Reject Windows aliases such as trailing dots in a stored folder too.
+    for part in Path::new(&item.dir).strip_prefix(root).ok()?.iter() {
+        fs_safe::check_component(part.to_str()?).ok()?;
+    }
+    Some(path)
+}
+
+/// Collect only requested regular files, but validate every entry (H04).
+fn display_files<'a>(root: &Path, paths: impl Iterator<Item = &'a PathBuf>) -> HashMap<PathBuf, Metadata> {
+    let mut wanted: HashMap<_, _> = paths.map(|p| (p.clone(), None)).collect();
+    if wanted.is_empty() {
+        return HashMap::new();
+    }
+    #[cfg(windows)]
+    let folded = |p: &Path| PathBuf::from(p.to_string_lossy().to_uppercase());
+    #[cfg(windows)]
+    let mut possible: HashMap<_, _> = wanted.keys().map(|p| (folded(p), false)).collect();
+    let checked = fs_safe::check_tree_files(root, |p, md| {
+        if let Some(slot) = wanted.get_mut(p) {
+            *slot = Some(md);
+        }
+        #[cfg(windows)]
+        if let Some(seen) = possible.get_mut(&folded(p)) {
+            *seen = true;
+        }
+    });
+    if checked.is_err() {
+        return HashMap::new();
+    }
+    // A case variant can refer to a different file on a case-sensitive
+    // volume. Only the original spelling with a fresh full check may count.
+    #[cfg(windows)]
+    for (path, md) in &mut wanted {
+        if md.is_none() && possible[&folded(path)] {
+            if fs_safe::check_tree(root).is_err() {
+                return HashMap::new();
+            }
+            *md = std::fs::symlink_metadata(path).ok().filter(Metadata::is_file);
+        }
+    }
+    wanted.into_iter().filter_map(|(path, md)| Some((path, md?))).collect()
+}
+
+pub fn bt_display(root: &Path, items: impl IntoIterator<Item = BtItem>) -> impl Iterator<Item = BtDisplay> {
+    let rows: Vec<_> = items.into_iter().map(|item| (display_path(root, &item), item)).collect();
+    let files = display_files(root, rows.iter().filter_map(|(path, _)| path.as_ref()));
+    rows.into_iter().map(move |(path, item)| {
+        let file = path.and_then(|p| {
+            let md = files.get(&p)?;
+            (Some(md.len()) == item.file_len).then(|| (p, md.clone()))
+        });
+        BtDisplay { item, file }
+    })
 }
 
 // ------------------------------------------------------------ deleting from the cache (H07, H08)
@@ -572,7 +660,12 @@ pub fn bt_cancel_play(db: &Db, token: &str) -> Result<()> {
 /// The danmaku key of a file: dandanplay's hash (MD5 of the first 16 MiB)
 /// and the size. Cached per path while size and modification time agree.
 pub fn cached_media_key(db: &Db, path: &str) -> Result<Option<String>> {
-    let Some((size, mtime)) = fingerprint(path) else { return Ok(None) };
+    let Ok(md) = std::fs::metadata(path) else { return Ok(None) };
+    key_for_metadata(db, path, &md)
+}
+
+fn key_for_metadata(db: &Db, path: &str, md: &Metadata) -> Result<Option<String>> {
+    let Some((size, mtime)) = metadata_fingerprint(md) else { return Ok(None) };
     Ok(db.conn.query_row("SELECT media_key FROM media_keys WHERE path = ?1 AND size = ?2 AND mtime = ?3", params![path, size, mtime], |r| r.get(0)).optional()?)
 }
 
@@ -587,7 +680,10 @@ pub fn save_media_key(db: &Db, path: &str, key: &str) -> Result<()> {
 }
 
 fn fingerprint(path: &str) -> Option<(i64, String)> {
-    let md = std::fs::metadata(path).ok()?;
+    metadata_fingerprint(&std::fs::metadata(path).ok()?)
+}
+
+fn metadata_fingerprint(md: &Metadata) -> Option<(i64, String)> {
     let mtime = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos().to_string();
     Some((md.len() as i64, mtime))
 }
@@ -963,6 +1059,99 @@ mod tests {
     }
 
     const H: &str = "02767050e0be2fd4db9a2ad6c12416ac806ed6ed";
+
+    #[test]
+    fn bt_display_shares_only_the_file_observation_and_refreshes_next_request() -> Result<()> {
+        let (_tmp, db, w, root) = cache_world();
+        let mut item = cached(&db, &root, w, 1, "url", H, 0, "Show/video.mkv");
+        item.state = BtState::Complete;
+        item.have_bytes = 5;
+        let path = cached_file(&root, &item)?;
+        save_media_key(&db, path.to_str().unwrap(), "old")?;
+        std::fs::write(root.join("unrequested"), b"video")?;
+        assert_eq!(display_files(&root, [&path, &path].into_iter()).len(), 1);
+        let mut stopped = item.clone();
+        stopped.state = BtState::Stopped;
+        stopped.media_key = Some("direct".into());
+        let mut short = item.clone();
+        short.have_bytes = 4;
+        let mut wrong = item.clone();
+        wrong.file_len = Some(4);
+        let rows: Vec<_> = bt_display(&root, [item.clone(), stopped, short, wrong, item.clone()]).collect();
+        assert_eq!(rows.iter().map(BtDisplay::finished).collect::<Vec<_>>(), [true, false, false, false, true]);
+        assert_eq!(rows[1].media_key(&db)?.as_deref(), Some("direct"));
+        assert_eq!(rows[3].media_key(&db)?, None);
+
+        let refresh = || bt_display(&root, [item.clone()]).next().unwrap();
+        std::fs::File::options().write(true).open(&path)?.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(100))?;
+        assert_eq!(rows[0].media_key(&db)?.as_deref(), Some("old"));
+        assert!(refresh().finished());
+        assert_eq!(refresh().media_key(&db)?, None);
+        std::fs::write(&path, b"tiny")?;
+        assert!(!refresh().finished());
+        std::fs::remove_file(&path)?;
+        assert!(!refresh().finished());
+        std::fs::create_dir(&path)?;
+        assert!(!refresh().finished());
+        Ok(())
+    }
+
+    #[test]
+    fn bt_display_refuses_bad_paths_and_links_anywhere() -> Result<()> {
+        let (tmp, db, w, root) = cache_world();
+        let mut item = cached(&db, &root, w, 1, "url", H, 0, "video.mkv");
+        item.state = BtState::Complete;
+        item.have_bytes = 5;
+        let outside = tmp.path().join("video.mkv");
+        std::fs::write(&outside, b"video")?;
+        for bad in ["../video.mkv", r"C:video.mkv", "video.mkv:stream", "video.mkv.", "NUL", "a//b", outside.to_str().unwrap()] {
+            let mut other = item.clone();
+            other.file_name = Some(bad.into());
+            assert!(display_path(&root, &other).is_none(), "{bad}");
+        }
+        for dir in [root.clone(), tmp.path().to_owned(), root.join(".."), root.join("alias."), root.join("NUL")] {
+            let mut other = item.clone();
+            other.dir = dir.to_string_lossy().into_owned();
+            assert!(display_path(&root, &other).is_none(), "{dir:?}");
+        }
+        let refresh = || bt_display(&root, [item.clone()]).next().unwrap();
+        save_media_key(&db, cached_file(&root, &item)?.to_str().unwrap(), "old")?;
+        let link = root.join("unrelated");
+        std::fs::hard_link(&outside, &link)?;
+        assert!(!refresh().finished());
+        assert_eq!(refresh().media_key(&db)?, None);
+        std::fs::remove_file(&link)?;
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other)?;
+        assert!(fs_safe::tests::junction(&link, &other));
+        assert!(!refresh().finished());
+        #[cfg(windows)]
+        std::fs::remove_dir(&link)?;
+        #[cfg(not(windows))]
+        std::fs::remove_file(&link)?;
+        assert!(refresh().finished());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bt_display_windows_case_follows_the_filesystem_but_keys_are_exact() -> Result<()> {
+        let (_tmp, db, w, root) = cache_world();
+        let mut item = cached(&db, &root, w, 1, "url", H, 0, "Video.mkv");
+        item.state = BtState::Complete;
+        item.have_bytes = 5;
+        save_media_key(&db, cached_file(&root, &item)?.to_str().unwrap(), "original")?;
+        item.file_name = Some("VIDEO.MKV".into());
+        let path = cached_file(&root, &item)?;
+        let row = bt_display(&root, [item]).next().unwrap();
+        assert_eq!(row.finished(), path.is_file());
+        assert_eq!(row.media_key(&db)?, None);
+        if path.is_file() {
+            save_media_key(&db, path.to_str().unwrap(), "variant")?;
+            assert_eq!(row.media_key(&db)?.as_deref(), Some("variant"));
+        }
+        Ok(())
+    }
 
     /// H07: the same torrent from two links is one folder. Deleting one item
     /// keeps the files the other still shows; deleting the last one removes them.

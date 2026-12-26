@@ -212,8 +212,14 @@ pub fn make_dirs(p: &Path) -> Result<()> {
 /// names are checked, link entries refused), so a link here was put there by
 /// something else.
 pub fn check_tree(root: &Path) -> Result<()> {
+    check_tree_files(root, |_, _| {})
+}
+
+/// Observe file metadata during the same full check. Discard all observations
+/// on error, even if the requested files were visited before the bad entry.
+pub(crate) fn check_tree_files(root: &Path, mut file: impl FnMut(&Path, std::fs::Metadata)) -> Result<()> {
     check_ancestors(root)?;
-    fn walk(dir: &Path, depth: usize) -> Result<()> {
+    fn walk(dir: &Path, depth: usize, file: &mut impl FnMut(&Path, std::fs::Metadata)) -> Result<()> {
         if depth > MAX_DEPTH + 2 {
             bail!("快取資料夾太深：{}", dir.display());
         }
@@ -224,11 +230,14 @@ pub fn check_tree(root: &Path) -> Result<()> {
             }
             let md = std::fs::symlink_metadata(&p)?;
             if md.is_dir() {
-                walk(&p, depth + 1)?;
+                walk(&p, depth + 1, file)?;
             } else {
                 let n = link_count(&p).with_context(|| format!("讀不了 {}", p.display()))?;
                 if n > 1 {
                     bail!("快取裡的檔案有硬連結（同一個檔案還有 {} 個別的名字），整個快取都不使用：{}。請把它移走", n - 1, p.display());
+                }
+                if md.is_file() {
+                    file(&p, md);
                 }
             }
         }
@@ -240,7 +249,7 @@ pub fn check_tree(root: &Path) -> Result<()> {
     if is_reparse(root) {
         bail!("快取資料夾本身是連結（junction／symlink），不使用：{}", root.display());
     }
-    walk(root, 0)
+    walk(root, 0, &mut file)
 }
 
 #[cfg(test)]
