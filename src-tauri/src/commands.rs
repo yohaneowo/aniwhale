@@ -16,13 +16,12 @@ use anime_core::library::{self, ScanReport};
 use anime_core::mapping::Candidate;
 use anime_core::model::{EpisodeEvent, Kind};
 use anime_core::player;
-use anime_core::store::{self, FileRow, Folder, MappingRow, Shelf, StoredPlan, Work, WriteLogRow};
+use anime_core::store::{self, FileRow, Folder, FolderView, MappingRow, Shelf, ShelfItem, StoredPlan, Work, WriteLogRow};
 use anime_core::sync::{self, Prepared};
 use anime_core::trakt::auth::callback_addr;
 use anime_core::trakt::write::{bodies, Body};
 use anime_core::trakt::{client_id_or_builtin, redirect_or_default, saved_client_id};
 use serde::Serialize;
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use tauri::{AppHandle, State};
 
@@ -318,30 +317,9 @@ pub fn add_work(state: State<AppState>, bgm_id: u64, shelf: Option<String>) -> R
     store::work(&db, id).map_err(err)
 }
 
-#[derive(Serialize)]
-pub struct ShelfItem {
-    work: Work,
-    mapping_status: Option<String>,
-    files: usize,
-    watched: usize,
-    pending_plan: bool,
-}
-
 #[tauri::command(async)]
 pub fn shelf(state: State<AppState>) -> R<Vec<ShelfItem>> {
-    let db = db!(state);
-    let pending: BTreeSet<i64> = store::plans(&db, &["pending"], 100_000).map_err(err)?.into_iter().map(|p| p.work_id).collect();
-    let mut out = vec![];
-    for w in store::works(&db).map_err(err)? {
-        out.push(ShelfItem {
-            mapping_status: store::mapping(&db, w.id).map_err(err)?.map(|m| m.status.as_str().to_string()),
-            files: store::files_of_work(&db, w.id).map_err(err)?.len(),
-            watched: store::watched_episodes(&db, w.id).map_err(err)?.len(),
-            pending_plan: pending.contains(&w.id),
-            work: w,
-        });
-    }
-    Ok(out)
+    store::shelf_items(&db!(state)).map_err(err)
 }
 
 #[derive(Serialize)]
@@ -434,25 +412,9 @@ pub fn add_folder(state: State<AppState>, path: String, work_id: Option<i64>) ->
     library::scan(&db, id).map_err(err)
 }
 
-#[derive(Serialize)]
-pub struct FolderView {
-    folder: Folder,
-    work_name: Option<String>,
-    files: Vec<FileRow>,
-}
-
 #[tauri::command(async)]
 pub fn folders(state: State<AppState>) -> R<Vec<FolderView>> {
-    let db = db!(state);
-    let mut out = vec![];
-    for f in store::folders(&db).map_err(err)? {
-        let work_name = match f.work_id {
-            Some(w) => store::work(&db, w).ok().map(|w| if w.name_cn.is_empty() { w.name } else { w.name_cn }),
-            None => None,
-        };
-        out.push(FolderView { files: store::files_of_folder(&db, f.id).map_err(err)?, work_name, folder: f });
-    }
-    Ok(out)
+    store::folder_views(&db!(state)).map_err(err)
 }
 
 #[tauri::command(async)]
