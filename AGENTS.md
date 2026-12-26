@@ -40,14 +40,24 @@ work on independent tasks, then use its completion notification or bounded wait 
 the exit status. A log line can appear before a command fails, and a missing marker can
 leave a sleep loop running after the process has exited.
 
-For a local PowerShell process you started with `Start-Process -PassThru -WindowStyle Hidden`,
-keep the returned `$process` in that session. For example, when ready for the result:
+For a local check in a persistent PowerShell session, start the process through .NET so
+the handle and exit code stay available even if it finishes before the first wait.
 
 ```powershell
-if (-not $process.WaitForExit(60000)) {
-    throw "Still running (PID $($process.Id)). Keep the handle and logs for the next wait."
+$start = [System.Diagnostics.ProcessStartInfo]::new('cargo.exe', 'test --locked -p anime-core')
+$start.WorkingDirectory = $PWD.Path  # repository root
+$start.UseShellExecute = $false
+$start.CreateNoWindow = $true
+$process = [System.Diagnostics.Process]::Start($start)
+
+# After independent work, run just this block again if the wait times out.
+if ($process.WaitForExit(60000)) {
+    $code = $process.ExitCode
+    $process.Dispose()
+    if ($code -ne 0) { throw "Check failed with exit code $code" }
+} else {
+    Write-Warning "Still running (PID $($process.Id)). Keep the handle for the next wait."
 }
-if ($process.ExitCode -ne 0) { throw "Check failed with exit code $($process.ExitCode)" }
 ```
 
 A timeout leaves the process running. Resume waiting on that job before starting another
