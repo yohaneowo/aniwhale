@@ -24,7 +24,7 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock, Weak};
 use std::thread;
 use std::time::Duration as StdDuration;
 
@@ -111,14 +111,6 @@ fn token_json(access: &str, created_at: i64) -> String {
 /// A token good for 90 days.
 fn fresh(access: &str) -> String {
     token_json(access, Utc::now().timestamp())
-}
-
-/// A token that crosses its renewal threshold (a day before expiry) `secs`
-/// seconds from now: until then it is used as is, after that a client that
-/// asks the store again would renew it — or take whatever is stored by then.
-fn expiring_in(access: &str, secs: i64) -> (String, i64) {
-    let threshold = Utc::now().timestamp() + secs;
-    (token_json(access, threshold + 86_400 - 7_776_000), threshold)
 }
 
 fn bearer(r: &Request) -> Option<String> {
@@ -209,20 +201,30 @@ fn h1_a_token_switched_under_a_running_read_is_not_used_and_nothing_is_committed
     let db = open_reader(&path);
     store::set_account(&db, Some(("u1", "a"))).unwrap();
     let secrets = Arc::new(MemoryStore::default());
-    let (token_a, threshold) = expiring_in("A", 3);
-    secrets.set(TOKEN_KEY, &token_a).unwrap();
+    secrets.set(TOKEN_KEY, &fresh("A")).unwrap();
+    let reader = Arc::new(OnceLock::<Weak<Trakt>>::new());
+    let in_flight = reader.clone();
     let (login_secrets, login_path, opened) = (secrets.clone(), path.clone(), AtomicBool::new(false));
     let http = stand_in(move |path| {
         if path.starts_with("/sync/ratings/seasons") && !opened.swap(true, Ordering::SeqCst) {
-            // A's token crosses its renewal threshold now …
-            while Utc::now().timestamp() <= threshold {
-                thread::sleep(StdDuration::from_millis(50));
-            }
-            // … and B's login has written B's token, its row still uncommitted, when the next GET is built
+            // Age the already-pinned token and the client's ordinary cache together.
+            // An unpinned GET would now look in the store for a newer login.
+            let client = in_flight.get().unwrap().upgrade().unwrap();
+            let mut a = client.pinned_token().expect("the session pinned A at open");
+            assert_eq!(a.access_token, "A");
+            let now = Utc::now().timestamp();
+            assert!(!a.needs_refresh(now));
+            a.created_at = now - a.expires_in + 3600;
+            assert!(a.needs_refresh(now));
+            login_secrets.set(TOKEN_KEY, &serde_json::to_string(&a).unwrap()).unwrap();
+            assert_eq!(client.reload_token().unwrap().as_ref(), Some(&a));
+            client.pin_token(a);
+            // Keep B's login uncommitted while the next GET is built.
             login_window(&login_path, login_secrets.clone(), Some(("u2", "b", "B")));
         }
     });
-    let t = Trakt::new(http.clone(), secrets.clone(), "cid", "").unpaced();
+    let t = Arc::new(Trakt::new(http.clone(), secrets.clone(), "cid", "").unpaced());
+    reader.set(Arc::downgrade(&t)).unwrap();
     let r = refresh(&db, &t, at("2026-11-29T13:00:00Z"), true).unwrap();
     let reqs = http.requests();
     let paths: Vec<&str> = reqs.iter().map(|r| r.url.trim_start_matches("https://api.trakt.tv")).collect();

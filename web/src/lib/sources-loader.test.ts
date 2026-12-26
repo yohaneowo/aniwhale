@@ -34,7 +34,7 @@ describe("sourcesLoader (H11)", () => {
     expect(shownFor(shown, 1, 7)).toBeNull();
   });
 
-  it("an answer for the episode asked before is dropped even when it comes last", async () => {
+  it("drops an older episode’s response while the newer request is still pending", async () => {
     const { fetch, pending } = deferred();
     let shown: ShownSources | null = null;
     const loader = sourcesLoader(fetch, (s) => (shown = s), () => undefined);

@@ -368,7 +368,7 @@ impl Progress {
 /// every play) runs in a Windows job object of its own that ends every
 /// process in it when its last handle closes
 /// (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). The handle is the app's alone
-/// and is never closed while the app runs: when the app process ends —
+/// and stays open while the job may have live processes: when the app process ends —
 /// closed, killed or crashed — Windows ends the player and anything it
 /// started (a launcher's real mpv too).
 ///
@@ -570,9 +570,33 @@ mod job {
         PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
     };
 
-    /// A job object handle. Never closed while the app runs (closing it
-    /// would end the player): the OS closes it when the process ends.
+    /// A job object handle. If a player could still be running, leave the
+    /// handle to the OS at app exit so dropping a Player never kills it.
     pub struct Job(isize);
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            if self.active() == Some(0) {
+                // SAFETY: the last owner of a known-empty job.
+                unsafe { CloseHandle(self.handle()) };
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_job_releases_its_handle() {
+        use windows_sys::Win32::System::JobObjects::OpenJobObjectW;
+        let name = wide(OsStr::new(&format!("aniwhale-empty-job-{}", std::process::id())));
+        // SAFETY: a unique, NUL-terminated name and default security.
+        let h = unsafe { CreateJobObjectW(std::ptr::null(), name.as_ptr()) };
+        assert!(!h.is_null());
+        let job = Job(h as isize);
+        assert_eq!(job.active(), Some(0));
+        drop(job);
+        // SAFETY: the name still lives. No process holds the empty job open.
+        assert!(unsafe { OpenJobObjectW(0, 0, name.as_ptr()) }.is_null());
+        assert_eq!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::NotFound);
+    }
 
     // SAFETY: a kernel handle, usable from any thread
     unsafe impl Send for Job {}
@@ -981,26 +1005,40 @@ pub fn ipc_command(pipe: &str, command: Value, timeout: Duration) -> Result<Valu
     let conn = ipc::Conn::open(pipe, deadline).context("mpv 已經關了")?;
     let line = format!("{}\n", serde_json::json!({"command": command, "request_id": IPC_REQUEST_ID}));
     conn.write_all(line.as_bytes(), deadline)?;
+    read_answer(deadline, |chunk| conn.read(chunk, deadline))
+}
+
+fn read_answer(deadline: Instant, mut read: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<Value> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
+    let mut remaining = IPC_MAX_ANSWER;
     loop {
-        let n = conn.read(&mut chunk, deadline)?;
-        if n == 0 {
+        if Instant::now() >= deadline {
             bail!("mpv 沒有回應");
         }
-        buf.extend_from_slice(&chunk[..n]);
-        while let Some(end) = buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = buf.drain(..=end).collect();
-            let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
+        if remaining == 0 {
+            bail!("mpv 的回應太長");
+        }
+        let limit = remaining.min(chunk.len());
+        let n = read(&mut chunk[..limit])?;
+        if n == 0 || Instant::now() >= deadline {
+            bail!("mpv 沒有回應");
+        }
+        remaining -= n;
+        for part in chunk[..n].split_inclusive(|&b| b == b'\n') {
+            buf.extend_from_slice(part);
+            if !part.ends_with(b"\n") {
+                continue;
+            }
+            let line = serde_json::from_slice::<Value>(&buf);
+            buf.clear();
+            let Ok(v) = line else { continue };
             if v["request_id"].as_i64() == Some(IPC_REQUEST_ID) {
                 if v["error"].as_str() == Some("success") {
                     return Ok(v["data"].clone());
                 }
                 bail!("mpv：{}", v["error"].as_str().unwrap_or("?"));
             }
-        }
-        if buf.len() > IPC_MAX_ANSWER {
-            bail!("mpv 的回應太長");
         }
     }
 }
@@ -1226,9 +1264,15 @@ pub fn find_external_track(track_list: &Value, path: &str) -> Option<i64> {
 /// then make it the secondary subtitle. Returns the track id. (The app only
 /// loads danmaku while both switches are on, review M04.)
 pub fn danmaku_load(pipe: &str, ass: &std::path::Path, delay: f64, visible: bool) -> Result<i64> {
+    wait_loaded(pipe, Duration::from_secs(90))?;
+    danmaku_load_ready(pipe, ass, delay, visible)
+}
+
+/// Load after the caller has already waited for mpv, without retrying a
+/// lost connection while the app holds its media admission.
+pub fn danmaku_load_ready(pipe: &str, ass: &std::path::Path, delay: f64, visible: bool) -> Result<i64> {
     let t = Duration::from_secs(5);
     let path = ass.to_string_lossy().to_string();
-    wait_loaded(pipe, Duration::from_secs(90))?;
     ipc_command(pipe, serde_json::json!(["set_property", "secondary-sub-visibility", false]), t)?;
     if let Ok(tracks) = ipc_command(pipe, serde_json::json!(["get_property", "track-list"]), t) {
         for id in external_tracks(&tracks, &path) {
@@ -1369,6 +1413,33 @@ mod tests {
     use std::os::windows::ffi::OsStrExt;
 
     #[test]
+    fn ipc_events_count_towards_the_deadline_and_byte_limit() {
+        use std::io::Read;
+        let reply = format!("{{\"request_id\":{IPC_REQUEST_ID},\"error\":\"success\",\"data\":1}}\n");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for extra in [0, 1] {
+            let mut input = format!("{{}}\n{}{}", " ".repeat(IPC_MAX_ANSWER - reply.len() - 3 + extra), reply).into_bytes();
+            input.extend_from_slice(b"{}\n");
+            let mut bytes = input.as_slice();
+            let result = read_answer(deadline, |buf| Ok(bytes.read(buf)?));
+            if extra == 0 {
+                assert_eq!(result.unwrap(), 1);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("太長"));
+            }
+        }
+        assert!(read_answer(Instant::now(), |_| panic!("the deadline already passed")).is_err());
+    }
+
+    #[test]
+    fn ready_loader_does_not_wait_for_a_closed_player() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing");
+        let e = danmaku_load_ready(missing.to_str().unwrap(), &missing, 0.0, true).unwrap_err();
+        assert!(e.to_string().contains("mpv 已經關了"));
+    }
+
+    #[test]
     fn stream_urls_and_danmaku_commands() {
         assert!(is_local_stream("http://127.0.0.1:50123/tok/1/0/ep.mkv"));
         assert!(!is_local_stream("http://127.0.0.1/x"), "no port: not ours");
@@ -1387,8 +1458,9 @@ mod tests {
             config_dir: None,
         };
         assert_eq!(args(&req, "p").last().unwrap(), "http://127.0.0.1:5/t/1/0/a.mkv");
-        let bad = PlayRequest { url: Some("http://evil.example:80/x".into()), ..req.clone() };
-        assert!(spawn(&bad).is_err());
+        let inert = tempfile::NamedTempFile::new().unwrap();
+        let bad = PlayRequest { mpv: inert.path().to_owned(), url: Some("http://evil.example:80/x".into()), ..req.clone() };
+        assert_eq!(spawn(&bad).err().unwrap().to_string(), "只播放本機的串流");
         assert_eq!(danmaku_delay(-1.5, 2.0), 0.5);
         let c = danmaku_setup_commands(3, 0.5, false);
         assert_eq!(c[0], serde_json::json!(["set_property", "secondary-sub-ass-override", "no"]));
@@ -1986,7 +2058,7 @@ mod tests {
         cmd.args(["/C", "ping", "-n", "60", "127.0.0.1"]);
         let p = Player::spawn_contained(&mut cmd).unwrap_or_else(|e| panic!("a player at a {len}-unit extended path did not start: {e:#}"));
         assert!(p.contained() && !p.gone() && !p.exited() && p.id() != 0);
-        assert_eq!(p.0.job.as_ref().unwrap().active(), Some(1), "created in its job (H4 kept)");
+        assert!(p.0.job.as_ref().unwrap().active().is_some_and(|n| n >= 1), "created in its job (H4 kept)");
         println!("{{\"path_utf16_units\":{len},\"pid\":{},\"in_job\":true}}", p.id());
         assert!(p.close(Duration::ZERO), "closed whole (its job)");
         assert!(p.gone() && p.exited());

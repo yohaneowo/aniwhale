@@ -420,11 +420,6 @@ fn same_member(a: &Identity, b: &Identity) -> bool {
 }
 
 /// [`Notify`] for the site saved now and the identity kept for it; None when not logged in.
-fn notify_state(st: &AppState, db: &Db) -> anyhow::Result<Option<(Notify, Option<Identity>)>> {
-    let _g = st.credentials();
-    notify_state_locked(st, db)
-}
-
 fn notify_state_locked(st: &AppState, db: &Db) -> anyhow::Result<Option<(Notify, Option<Identity>)>> {
     let (_, origin) = site_of(db)?;
     let Ok(client) = client_of_locked(st, db) else { return Ok(None) };
@@ -644,6 +639,7 @@ pub struct MemberStatus {
 }
 
 pub fn status_of(st: &AppState, db: &Db, check: bool) -> anyhow::Result<MemberStatus> {
+    let mut credentials = st.credentials();
     if db.setting(member::S_ADMIN_BASE)?.is_some() {
         // phase 3c's one admin for whatever site: never read since fix 1
         db.delete_setting(member::S_ADMIN_BASE)?;
@@ -652,7 +648,7 @@ pub fn status_of(st: &AppState, db: &Db, check: bool) -> anyhow::Result<MemberSt
     let custom = custom_admin(db, &origin)?;
     let pairing = member::pairing_for(&base, custom.as_deref());
     // the snapshot (fix 2): the client's token is the one shown; a site without a known admin has no client, its token is read for display only
-    let client = client_of(st, db).ok();
+    let client = client_of_locked(st, db).ok();
     let token_hint = match &client {
         Some(c) => c.token_hint(),
         None => st.secrets.get(&site::token_key(&base))?.filter(|t| site::fits(&base, t)).as_deref().map(site::token_hint),
@@ -686,9 +682,11 @@ pub fn status_of(st: &AppState, db: &Db, check: bool) -> anyhow::Result<MemberSt
     };
     if check && s.logged_in && !s.admin_rebind {
         if let Some(c) = client.as_ref() {
+            drop(credentials);
             // who the token belongs to first (fix 1, H3); an admin without /me is not an error of the token
+            let mut confirmed = None;
             match confirm_identity(st, db, c, &origin) {
-                Ok(_) => {}
+                Ok(id) => confirmed = Some(id),
                 Err(e) if error_of(&e) == Some(MemberError::NotFound) => {}
                 Err(e) => {
                     s.error_code = error_of(&e).map(|m| m.code().to_string());
@@ -704,15 +702,28 @@ pub fn status_of(st: &AppState, db: &Db, check: bool) -> anyhow::Result<MemberSt
                     }
                 }
             }
+            credentials = st.credentials();
+            // Never attach an old account or error to another site's or login's queue.
+            let changed = site_of(db)?.0 != base || custom_admin(db, &origin)? != custom || !still_current_locked(st, db, c, &origin)?;
+            let current = identity_of(db, &origin)?;
+            if changed || confirmed.is_some_and(|id| !current.is_some_and(|now| same_member(&id, &now))) {
+                if s.error_code.as_deref() == Some(MemberError::Unauthorized.code()) {
+                    anyhow::bail!("{}；登入資料已變更，未移除目前的 token", s.error.unwrap_or_default());
+                }
+                drop(credentials);
+                return status_of(st, db, false);
+            }
+            s.local_trakt = store::account_name(db)?;
         }
     }
-    if let Some((n, id)) = notify_state(st, db)? {
+    if let Some((n, id)) = notify_state_locked(st, db)? {
         s.display_name = id.as_ref().map(|i| i.display_name.clone());
         s.member_trakt = id.as_ref().and_then(|i| i.member_trakt.clone());
         s.notify_note = Some(notify_note(&n, id.as_ref(), s.local_trakt.as_deref()));
         s.notify = Some(n);
     }
-    s.queue = st.member.queue().status(current_owner(st, db)?.as_ref());
+    s.queue = st.member.queue().status(current_owner_locked(st, db)?.as_ref());
+    drop(credentials);
     Ok(s)
 }
 
@@ -787,8 +798,19 @@ fn confirm_login(st: &AppState, db: &Db, saved: &SavedLogin, label: &str) -> R<M
     if s.error_code.as_deref() == Some(MemberError::Unauthorized.code()) {
         // review M3: only the token this login saved, if it is still the one saved now
         // (a later login or another site meanwhile is left alone, its plays too)
-        let _ = forget_site_token_if(st, db, saved);
-        return Err(format!("{}；這把 token 沒有保存", s.error.unwrap_or_default()));
+        let detail = match forget_site_token_if(st, db, saved) {
+            Ok(true) => "這把 token 沒有保存",
+            Ok(false) => "登入資料已變更，未移除目前的 token",
+            Err(_) => {
+                let _g = st.credentials();
+                match st.secrets.get(&site::token_key(&saved.base)) {
+                    Ok(Some(_)) => "移除失敗，這個網站仍有保存的 token，請再試一次登出",
+                    Ok(None) => "token 已移除，但未能清除全部登入資料，請再試一次登出",
+                    Err(_) => "移除失敗，無法確認 token 是否仍有保存，請再試一次登出",
+                }
+            }
+        };
+        return Err(format!("{}；{detail}", s.error.unwrap_or_default()));
     }
     Ok(s)
 }
@@ -842,28 +864,34 @@ pub fn login_in_browser(st: &AppState, db: &Db, base: &str, label: &str, open: i
     let typed = base.trim().trim_end_matches('/');
     let to = if typed.is_empty() { site::DEFAULT_BASE } else { typed };
     let device = Some(label.trim().to_string()).filter(|l| !l.is_empty()).or_else(|| std::env::var("COMPUTERNAME").ok()).unwrap_or_default();
-    let seen = logins_seen(db, to).map_err(err)?;
+    let seen = {
+        let _g = st.credentials();
+        logins_seen(db, to).map_err(err)?
+    };
     // ends a login still waiting; 「取消登入」 ends this one
     let attempt = st.member_login.begin().map_err(err)?;
-    // Err: the token is not kept. Kept, the page may still have an error to show.
+    // A refusal must reach the browser even when removing the token failed.
     let keep = |token: &str| {
         let kept = (|| {
             idle!(db);
             let saved = save_browser_login(st, db, base, to, token, &seen)?;
             // takes the token out again when admin refuses it
-            let said = confirm_login(st, db, &saved, label);
-            if login_still_saved(st, db, &saved) {
-                Ok(said)
-            } else {
-                Err(said.err().unwrap_or_else(|| LOGIN_CHANGED.to_string()))
+            let status = confirm_login(st, db, &saved, label)?;
+            if !login_still_saved(st, db, &saved) {
+                return Err(LOGIN_CHANGED.to_string());
             }
+            Ok(status)
         })();
         kept.map_err(|e: String| {
-            revoke_later(st, to.to_string(), token.to_string());
+            // A later login may even have saved the same token under a new set id.
+            let _g = st.credentials();
+            if matches!(st.secrets.get(&site::token_key(to)), Ok(current) if current.as_deref() != Some(token)) {
+                revoke_later(st, to.to_string(), token.to_string());
+            }
             anyhow::anyhow!(e)
         })
     };
-    let mut s = member::login::sign_in(st.http.as_ref(), to, &device, &attempt, open, keep).map_err(err)??;
+    let mut s = member::login::sign_in(st.http.as_ref(), to, &device, &attempt, open, keep).map_err(err)?;
     if site_of(db).map_err(err)?.0 != s.site_base {
         // another site was chosen while admin was asked: the page shows that one
         s = status_of(st, db, true).map_err(err)?;

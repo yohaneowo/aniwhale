@@ -300,7 +300,7 @@ impl Trakt {
             }
             let resp = self.http.send(&req)?;
             if resp.status != 429 {
-                if get {
+                if get && resp.ok() {
                     self.pacer.on_get_ok();
                 }
                 return Ok(resp);
@@ -383,17 +383,23 @@ impl Trakt {
     fn visit_pages(&self, path: &str, auth: bool, guard: Guard<'_>, cap: u32, mut visit: impl FnMut(Vec<Value>)) -> Result<Option<PageLimit>> {
         let sep = if path.contains('?') { '&' } else { '?' };
         let mut page = 1;
+        let mut expected = None;
         loop {
             let (v, resp) = self.get_guarded(&format!("{path}{sep}page={page}&limit=100"), auth, guard)?;
             let Value::Array(rows) = v else { bail!("GET {} 第 {page} 頁不是清單，停止規劃", strip_query(path)) };
             let pages: u32 = match resp.header("X-Pagination-Page-Count") {
-                None => 1,
+                None if page == 1 => 1,
+                None => bail!("GET {} 第 {page} 頁缺少總頁數，停止規劃", strip_query(path)),
                 Some(p) => p.trim().parse().with_context(|| format!("GET {} 的頁數看不懂：{p}", strip_query(path)))?,
             };
             if pages > cap {
                 let count = resp.header("X-Pagination-Item-Count").and_then(|c| c.trim().parse().ok());
                 return Ok(Some(PageLimit { pages, items: count }));
             }
+            if expected.is_some_and(|n| n != pages) {
+                bail!("GET {} 第 {page} 頁的總頁數已變更，請重新讀取", strip_query(path));
+            }
+            expected = Some(pages);
             visit(rows);
             if page >= pages {
                 return Ok(None);
@@ -482,6 +488,18 @@ mod pacing_tests {
         t.get("/shows/1?extended=full", false).unwrap();
         let w = waits.lock().unwrap().clone();
         assert!(w.iter().any(|d| *d > Duration::from_millis(1000)), "slower than the 350 ms base: {w:?}");
+    }
+
+    #[test]
+    fn failed_gets_do_not_relax_rate_limits() {
+        let (pacer, _) = recorded_pacer(350);
+        pacer.on_get_429(Duration::ZERO);
+        let slow = pacer.get_gap();
+        let t = client(Arc::new(Recorder::new(|_| json_response(503, json!({})))), pacer.clone());
+        for _ in 0..CALM_STEP {
+            assert!(t.get("/x", false).is_err());
+        }
+        assert_eq!(pacer.get_gap(), slow);
     }
 
     #[test]

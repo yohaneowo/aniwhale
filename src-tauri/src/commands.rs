@@ -250,7 +250,7 @@ pub fn trakt_login(app: AppHandle, state: State<AppState>) -> R<TraktStatus> {
     };
     let saved = db.immediate(|| {
         gate::ensure_idle(&db)?;
-        attempt.check()?; // cancelled while Trakt was asked whose token it is
+        attempt.settle()?;
         store::set_account(&db, Some((&who.id, &who.name)))?;
         t.keep_token(&tok)
     });
@@ -332,13 +332,25 @@ pub fn bangumi_subject(state: State<AppState>, bgm_id: u64) -> R<store::NewWork>
 
 // ------------------------------------------------------------ shelf
 
+fn parse_shelf(value: Option<&str>) -> R<Option<Shelf>> {
+    value.map(|s| Shelf::parse(s).ok_or_else(|| "無法辨識的書架分類".to_owned())).transpose()
+}
+
+#[test]
+fn invalid_shelf_is_not_a_removal() {
+    assert!(parse_shelf(Some("other")).is_err());
+    assert!(parse_shelf(None).unwrap().is_none());
+    assert!(parse_shelf(Some("want")).unwrap().is_some());
+}
+
 #[tauri::command(async)]
 pub fn add_work(state: State<AppState>, bgm_id: u64, shelf: Option<String>) -> R<Work> {
     let db = db!(state);
     idle!(db);
+    let shelf = parse_shelf(shelf.as_deref())?;
     let w = bangumi::subject(state.http.as_ref(), bgm_id).map_err(err)?;
     let id = store::upsert_work(&db, &w).map_err(err)?;
-    if let Some(s) = shelf.as_deref().and_then(Shelf::parse) {
+    if let Some(s) = shelf {
         store::set_shelf(&db, id, Some(s)).map_err(err)?;
     }
     store::work(&db, id).map_err(err)
@@ -428,7 +440,8 @@ pub fn work_detail(state: State<AppState>, id: i64) -> R<WorkDetail> {
 pub fn set_shelf(state: State<AppState>, id: i64, shelf: Option<String>) -> R<()> {
     let db = db!(state);
     idle!(db);
-    store::set_shelf(&db, id, shelf.as_deref().and_then(Shelf::parse)).map_err(err)
+    let shelf = parse_shelf(shelf.as_deref())?;
+    store::set_shelf(&db, id, shelf).map_err(err)
 }
 
 #[tauri::command(async)]

@@ -213,19 +213,25 @@ impl Mapping {
         let mut cut = UnitCut::default();
         // a movie is one unit; an airing season is written episode by episode as Trakt lists them (E1): no cut by counts
         let air = self.air();
-        if self.kind == Kind::Movie || air == Air::Airing {
+        if self.kind == Kind::Movie {
+            return cut;
+        }
+        let unit = self.target_eps.or(self.unit_eps).unwrap_or(0);
+        let Some(last) = self.episode_start.checked_add(unit.saturating_sub(1)).filter(|_| self.episode_start != 0) else {
+            cut.refused = Some("Trakt 集數範圍無效，不寫入".into());
+            return cut;
+        };
+        if air == Air::Airing {
             return cut;
         }
         if air == Air::Unknown && self.target_eps.or(self.unit_eps).is_none() {
             cut.refused = Some("播出狀態不明、Bangumi 也沒有集數：無法核對放不放得進 Trakt 這一季，不寫入".into());
             return cut;
         }
-        let unit = self.target_eps.or(self.unit_eps).unwrap_or(0);
         let Some(ts) = self.trakt_season_eps else {
             cut.refused = Some("讀不到 Trakt 這一季的集數，無法確認放得進去，不寫入（ADR §2 第 4 列）".into());
             return cut;
         };
-        let last = self.episode_start + unit.max(1) - 1;
         if unit > 0 && last > ts {
             let extra = last - ts;
             if extra <= MAX_EXTRA_EPS && ts >= self.episode_start {
@@ -742,7 +748,10 @@ pub fn plan(m: &Mapping, t: &TraktState, b: Option<&BgmState>, local: &[LocalEve
         let mut watched_at = BTreeMap::new();
         let mut not_listed = vec![];
         for k in &watched_bgm {
-            let e = m.episode_start + k - 1;
+            let Some(e) = m.episode_start.checked_add(k - 1) else {
+                p.notes.push(format!("本機第 {k} 集超出 Trakt 集數範圍，不寫入"));
+                continue;
+            };
             if t.watched.contains(&e) {
                 continue;
             }
@@ -904,6 +913,34 @@ mod tests {
     use super::*;
     use EpisodeEvent as E;
     use EpisodeState as S;
+
+    #[test]
+    fn overflowing_episode_numbers_never_wrap_to_an_aired_episode() {
+        let mut m = Mapping {
+            status: MapStatus::Manual,
+            kind: Kind::Show,
+            trakt_id: 1,
+            season: 1,
+            episode_start: u32::MAX,
+            unit_eps: Some(12),
+            trakt_season_eps: Some(12),
+            target_eps: None,
+            trakt_aired: Some([1].into()),
+            airing: false,
+            air_unknown: false,
+        };
+        let event = LocalEvent { ep: 3, event: E::MarkWatched, at: None };
+        assert!(m.unit_cut().refused.is_some());
+        for count in [Some(12), None] {
+            m.unit_eps = count;
+            let p = plan(&m, &TraktState::default(), None, std::slice::from_ref(&event), &Options::default());
+            assert!(p.ops.is_empty());
+            assert!(!p.notes.is_empty());
+        }
+        m.unit_eps = Some(1);
+        m.trakt_season_eps = Some(u32::MAX);
+        assert!(m.unit_cut().refused.is_none());
+    }
 
     #[test]
     fn happy_path() {

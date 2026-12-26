@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { PlanCard } from "@/components/plan-card";
 import { Button } from "@/components/ui/button";
 import { api, errorText } from "@/lib/api";
@@ -19,16 +19,31 @@ export function PlansPage({ onChange }: { onChange: () => void }) {
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
 
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const loadId = useRef(0);
   const load = () => {
+    const id = ++loadId.current;
+    setErrors({});
     setLive(null);
-    api.plans(["pending"]).then(setPending).catch((e) => setMsg(errorText(e)));
-    api.plans(["sending", "interrupted"]).then(setOpen).catch(() => undefined);
-    api.holds().then(setHolds).catch(() => undefined);
-    api.recentPlans().then(setHistory).catch(() => undefined);
-    api
-      .settings()
-      .then((s) => setLive(s.live_write))
-      .catch((e) => setMsg(`讀不到「實寫」設定，確認按鈕先停用：${errorText(e)}`));
+    setPending(null);
+    setOpen([]);
+    setHolds([]);
+    setHistory([]);
+    function read<T>(label: string, request: Promise<T>, apply: (value: T) => void) {
+      request.then(
+        (value) => {
+          if (id === loadId.current) apply(value);
+        },
+        (e) => {
+          if (id === loadId.current) setErrors((prev) => ({ ...prev, [label]: errorText(e) }));
+        },
+      );
+    }
+    read("待確認差異", api.plans(["pending"]), setPending);
+    read("未結案的寫入", api.plans(["sending", "interrupted"]), setOpen);
+    read("待對帳", api.holds(), setHolds);
+    read("最近處理過的", api.recentPlans(), setHistory);
+    read("「實寫」設定", api.settings(), (s) => setLive(s.live_write));
   };
   useEffect(load, []);
 
@@ -96,11 +111,17 @@ export function PlansPage({ onChange }: { onChange: () => void }) {
       <p className="text-sm text-muted-foreground">
         看完一集或評分後，app 會先讀回 Trakt 現況、算出要寫的差異放在這裡，不會自己送出。
         {live === null
-          ? "正在讀「實寫」設定…"
+          ? "「實寫」設定" in errors ? "確認按鈕先停用。" : "正在讀「實寫」設定…"
           : live
             ? "實寫已開啟：按確認就會寫入 Trakt。"
             : "實寫關閉中（設定頁可開）：按確認只做試跑，記下會送出的內容。"}
       </p>
+      {Object.keys(errors).length > 0 && (
+        <div role="alert" className="text-sm text-destructive">
+          {Object.entries(errors).map(([label, error]) => <p key={label}>讀不到{label}：{error}</p>)}
+          <Button variant="outline" size="sm" disabled={busy} onClick={load}>再試一次</Button>
+        </div>
+      )}
       {msg && (
         <p role="status" className="rounded-lg border px-3 py-2 text-sm">
           {msg}
@@ -145,7 +166,7 @@ export function PlansPage({ onChange }: { onChange: () => void }) {
           </ul>
         </section>
       )}
-      {pending === null && <p className="text-sm text-muted-foreground">讀取中…</p>}
+      {pending === null && !("待確認差異" in errors) && <p className="text-sm text-muted-foreground">讀取中…</p>}
       {pending?.length === 0 && <p className="text-sm text-muted-foreground">沒有待確認的差異。</p>}
       {pending?.map((v) => (
         <PlanCard key={v.plan.id} view={v} liveWrite={live} busy={busy} onConfirm={confirm} onDiscard={discard} />

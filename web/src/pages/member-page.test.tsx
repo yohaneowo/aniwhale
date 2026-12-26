@@ -235,6 +235,42 @@ async function openAsA(remaining = 5): Promise<ReactElement> {
 }
 
 describe("MemberPage (3c-M8): one quota on one screen", () => {
+  it("finishing a calendar request cannot unlock a draw still in flight", async () => {
+    let tree = await openAsA();
+    picksProps(tree)!.onDraw({});
+    const draw = take("member_draw");
+    click(tree, "追番日曆");
+    tree = await settle();
+    take("member_calendar").resolve(calendar("2026-12-12", "A 的番"));
+    tree = await settle();
+    click(tree, "推薦");
+    tree = await settle();
+    expect(picksProps(tree)!.busy).toBe(true);
+    draw.resolve(card("first", 4));
+    await settle();
+    take("member_picks").resolve(picks(4));
+    expect(picksProps(await settle())!.busy).toBe(false);
+  });
+
+  it("a failed week change leaves the next button anchored to the visible week", async () => {
+    let tree = await openAsA();
+    click(tree, "追番日曆");
+    await settle();
+    take("member_calendar").resolve(calendar("2026-12-12", "A 的番"));
+    tree = await settle();
+    calendarProps(tree)!.onShift(7);
+    await settle();
+    const next = take("member_calendar");
+    expect(next.args?.start).toBe("2026-12-19");
+    next.reject(new Error("offline"));
+    tree = await settle();
+    expect(calendarProps(tree)!.error).toBe("offline");
+    expect(calendarProps(tree)!.cal?.start).toBe("2026-12-12");
+    calendarProps(tree)!.onShift(7);
+    await settle();
+    expect(take("member_calendar").args?.start).toBe("2026-12-19");
+  });
+
   it("the acceptance run's order: draw, 重新確認, 換一張 — header, 額度 line and card say the same after every step", async () => {
     let tree = await openAsA(5);
     expect(shown(tree)).toEqual({ header: 5, line: 5, card: null });

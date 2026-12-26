@@ -24,7 +24,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Where the page shows the video, in CSS pixels of the web view (what the
 /// page measured with `getBoundingClientRect`).
@@ -61,16 +61,36 @@ pub fn to_device(r: ViewRect, scale: f64) -> Option<DeviceRect> {
     (w > 0 && h > 0).then_some(DeviceRect { x: left, y: top, w, h })
 }
 
+/// Shared by queued UI callbacks so a late dispatch always sees the latest request.
+#[derive(Clone, Default)]
+pub struct View(Arc<Mutex<(u64, Option<ViewRect>)>>);
+
+impl View {
+    fn current(&self) -> Option<ViewRect> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).1
+    }
+
+    fn set(&self, seq: u64, rect: Option<ViewRect>) -> bool {
+        let mut view = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if seq < view.0 {
+            return false;
+        }
+        *view = (seq, rect);
+        true
+    }
+
+    fn device(&self, scale: f64) -> Option<DeviceRect> {
+        self.current().and_then(|r| to_device(r, scale))
+    }
+}
+
 /// What the host can do (the real one is a Win32 child window of the main
 /// window, [`WinHost`]; tests record the calls).
 pub trait Host: Send + Sync {
     /// the handle mpv draws into (`--wid`)
     fn wid(&self) -> isize;
-    /// the main window's scale factor (device pixels per CSS pixel)
-    fn scale(&self) -> f64;
-    /// show the host at `r` (device pixels, client coordinates), above the web view
-    fn place(&self, r: DeviceRect);
-    fn hide(&self);
+    /// Resolve the view and scale together on the window thread, then place or hide.
+    fn update_view(&self, view: View);
     /// the app's window full-screen or back
     fn set_fullscreen(&self, on: bool);
     /// bring the app's window to the front (播放 pressed again for what plays)
@@ -84,13 +104,13 @@ pub struct Embed {
     /// the video area the page asked for last (`None`: hidden), and the
     /// number of that request: the page's requests run as separate
     /// commands and may arrive out of order, an older one never wins
-    view: Mutex<(u64, Option<ViewRect>)>,
+    view: View,
     fullscreen: AtomicBool,
 }
 
 impl Default for Embed {
     fn default() -> Self {
-        Embed { host: OnceLock::new(), view: Mutex::new((0, None)), fullscreen: AtomicBool::new(false) }
+        Embed { host: OnceLock::new(), view: View::default(), fullscreen: AtomicBool::new(false) }
     }
 }
 
@@ -115,30 +135,18 @@ impl Embed {
     /// change can place it again ([`Embed::replace`]). Returns whether it
     /// was taken.
     pub fn set_view(&self, r: Option<ViewRect>, seq: u64) -> bool {
-        {
-            let mut g = self.view.lock().unwrap_or_else(|p| p.into_inner());
-            if seq < g.0 {
-                return false;
-            }
-            *g = (seq, r);
+        if !self.view.set(seq, r) {
+            return false;
         }
         self.replace();
         true
-    }
-
-    /// The view the page asked for last.
-    pub fn view(&self) -> Option<ViewRect> {
-        self.view.lock().unwrap_or_else(|p| p.into_inner()).1
     }
 
     /// Place the host where the page last asked, at the window's scale now
     /// (called again when the scale factor changes).
     pub fn replace(&self) {
         let Some(h) = self.host.get() else { return };
-        match self.view().and_then(|r| to_device(r, h.scale())) {
-            Some(d) => h.place(d),
-            None => h.hide(),
-        }
+        h.update_view(self.view.clone());
     }
 
     /// The app's window full-screen for the video (`true`) or back. Returns
@@ -168,7 +176,7 @@ impl Embed {
 /// The real host: a black child window of the main window (Win32).
 #[cfg(windows)]
 pub mod win {
-    use super::{DeviceRect, Host};
+    use super::{Host, View};
     use tauri::{AppHandle, Manager};
     use windows_sys::core::PCWSTR;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -268,26 +276,18 @@ pub mod win {
             self.hwnd
         }
 
-        fn scale(&self) -> f64 {
-            self.window().and_then(|w| w.scale_factor().ok()).filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0)
-        }
-
-        fn place(&self, r: DeviceRect) {
+        fn update_view(&self, view: View) {
             let h = self.hwnd;
+            let app = self.app.clone();
             let _ = self.app.run_on_main_thread(move || {
+                let scale = app.get_webview_window("main").and_then(|w| w.scale_factor().ok()).filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0);
                 // SAFETY: our own window, on its thread
                 unsafe {
-                    SetWindowPos(h as HWND, HWND_TOP, r.x, r.y, r.w, r.h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
-                }
-            });
-        }
-
-        fn hide(&self) {
-            let h = self.hwnd;
-            let _ = self.app.run_on_main_thread(move || {
-                // SAFETY: our own window, on its thread
-                unsafe {
-                    ShowWindow(h as HWND, SW_HIDE);
+                    if let Some(r) = view.device(scale) {
+                        SetWindowPos(h as HWND, HWND_TOP, r.x, r.y, r.w, r.h, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+                    } else {
+                        ShowWindow(h as HWND, SW_HIDE);
+                    }
                 }
             });
         }
@@ -310,7 +310,6 @@ pub mod win {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use std::sync::Arc;
 
     /// A host that records what it was asked (tests).
     #[derive(Default)]
@@ -332,14 +331,11 @@ pub mod tests {
         fn wid(&self) -> isize {
             0x5151
         }
-        fn scale(&self) -> f64 {
-            *self.scale.lock().unwrap()
-        }
-        fn place(&self, r: DeviceRect) {
-            self.placed.lock().unwrap().push(r);
-        }
-        fn hide(&self) {
-            *self.hidden.lock().unwrap() += 1;
+        fn update_view(&self, view: View) {
+            match view.device(*self.scale.lock().unwrap()) {
+                Some(r) => self.placed.lock().unwrap().push(r),
+                None => *self.hidden.lock().unwrap() += 1,
+            }
         }
         fn set_fullscreen(&self, on: bool) {
             self.fullscreen.lock().unwrap().push(on);
@@ -389,10 +385,29 @@ pub mod tests {
         assert_eq!(rec.placed.lock().unwrap().last().copied(), Some(DeviceRect { x: 32, y: 200, w: 1600, h: 900 }), "the same view at the new scale");
         assert!(e.set_view(None, 4));
         assert_eq!(*rec.hidden.lock().unwrap(), 1);
-        assert_eq!(e.view(), None);
+        assert_eq!(e.view.current(), None);
         e.replace();
         assert_eq!(*rec.hidden.lock().unwrap(), 2, "still hidden");
         assert_eq!(rec.placed.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn delayed_placement_and_dpi_callbacks_resolve_the_latest_view() {
+        let e = Embed::default();
+        let rec = Recorder::at(1.0);
+        e.attach(Box::new(rec.clone()));
+        let rect = ViewRect { x: 1.0, y: 2.0, w: 318.0, h: 179.0 };
+        assert!(e.set_view(Some(rect), 1));
+        // Hold the same view handle a queued WinHost callback receives.
+        let delayed_placement = e.view.clone();
+        assert!(e.set_view(None, 2));
+        let delayed_hide = e.view.clone();
+        rec.update_view(delayed_placement);
+        assert_eq!(rec.placed.lock().unwrap().len(), 1, "a late placement cannot undo the hide");
+        assert!(e.set_view(Some(rect), 3));
+        *rec.scale.lock().unwrap() = 2.0;
+        rec.update_view(delayed_hide);
+        assert_eq!(rec.placed.lock().unwrap().last().copied(), to_device(rect, 2.0));
     }
 
     /// Full screen is set once per change, and nothing is asked when it does not change.

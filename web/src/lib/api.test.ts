@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { api, setInvoker } from "@/lib/api";
+import { memberApi } from "@/lib/member";
+import { theaterApi } from "@/lib/theater";
 
 type Call = { cmd: string; args?: Record<string, unknown> };
 
@@ -33,63 +35,17 @@ describe("api", () => {
     ]);
   });
 
-  it("only confirm_plan_live can lead to a Trakt write", async () => {
-    // Every command the web view can call, and why none but confirm_plan writes to Trakt.
+  it("no adapter outside confirmPlanLive dispatches a live Trakt write command", async () => {
     const calls = record([]);
-    const readOnlyOrLocal = [
-      () => api.appStatus(),
-      () => api.appInfo(),
-      () => api.settings(),
-      () => api.traktStatus(true),
-      () => api.calendar(true),
-      () => api.shelf(),
-      () => api.workDetail(1),
-      () => api.setShelf(1, "want"),
-      () => api.rateWork(1, 8),
-      () => api.markWatched(1, 2),
-      () => api.folders(),
-      () => api.playFile(1),
-      () => api.computeMapping(1, false),
-      () => api.traktSearch("x"),
-      () => api.preparePlan(1),
-      () => api.plans(["pending"]),
-      () => api.recentPlans(),
-      () => api.discardPlan(1),
-      () => api.writeLog(null),
-      () => api.confirmPlanDryRun(1, "h"),
-      () => api.holds(),
-      () => api.releaseHold(1),
-      () => api.abortSend(),
-      () => api.traktLoginCancel(),
-      () => api.traktLoginReopen(),
-      () => api.setShowRatingWrite(false),
-      () => api.confirmMapping(1, 1),
-      // phase 3b: 統計 reads the snapshot and the database; the refresh only reads Trakt
-      () => api.statsDashboard("season", "shelf"),
-      () => api.statsRefresh(false),
-      () => api.statsOpenMoviehub(),
-      // phase 2A: BT, 選源, cache, danmaku
-      () => api.mediaSettings(),
-      () => api.setMediaFlag("bt_enabled", false),
-      () => api.setScoring(""),
-      () => api.findSources(1, 2),
-      () => api.cacheList(),
-      () => api.cacheDelete(1),
-      () => api.nowPlaying(),
-      () => api.danmakuSetOffset(1, null, 1),
-      () => api.danmakuSetEnabled(1, null, false),
-      () => api.danmakuPick("k", "1"),
-      () => api.danmakuRecheck("k", 1, 2),
-      () => api.saveDanmakuSite("", ""),
-      () => api.removeDeviceToken(),
-      () => api.workMedia(1),
-      () => api.shelfMedia(),
-      // phase 3a: the player inside the app's window
-      () => api.playerView({ x: 0, y: 0, w: 1, h: 1 }, 1),
-      () => api.playerStop(),
-      () => api.playerFullscreen(true),
-    ];
-    for (const f of readOnlyOrLocal) await f();
+    // The adapters only forward arguments to the recording invoker. Include new keys automatically.
+    for (const group of [api, memberApi, theaterApi]) {
+      for (const [name, invoke] of Object.entries(group)) {
+        if (group === api && name === "confirmPlanLive") continue;
+        const before = calls.length;
+        await Reflect.apply(invoke, undefined, []);
+        expect(calls.length, name).toBe(before + 1);
+      }
+    }
     expect(calls.map((c) => c.cmd)).not.toContain("confirm_plan_live");
     const sent = new Set(calls.map((c) => c.cmd));
     for (const cmd of sent) expect(cmd).not.toMatch(/post|scrobble|sync_write|write_trakt/);

@@ -389,6 +389,57 @@ fn a_browser_logins_token_that_is_not_kept_is_revoked() {
     assert_eq!(db.setting(site::S_SITE_BASE).unwrap().as_deref(), Some("https://other.example"), "what was set stays");
 }
 
+#[test]
+fn a_refused_browser_login_reports_a_token_that_could_not_be_removed() {
+    use anime_core::secrets::{MemoryStore, SecretStore};
+    struct CannotDelete(MemoryStore);
+    impl SecretStore for CannotDelete {
+        fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
+            self.0.get(key)
+        }
+        fn set(&self, key: &str, value: &str) -> anyhow::Result<()> {
+            self.0.set(key, value)
+        }
+        fn delete(&self, _: &str) -> anyhow::Result<()> {
+            anyhow::bail!("deletion failed")
+        }
+        fn keys(&self) -> anyhow::Result<Vec<String>> {
+            self.0.keys()
+        }
+    }
+
+    let w = world();
+    let tmp = tempfile::tempdir().unwrap();
+    let st = AppState::with_http(tmp.path().to_path_buf(), testkit::offline, Arc::new(CannotDelete(MemoryStore::default())), w.http.clone()).unwrap();
+    let db = st.db().unwrap();
+    w.fake.admin_next.lock().unwrap().push(refused(401, "invalidDesktopToken"));
+    let (tx, told) = mpsc::channel();
+    let e = member_cmds::login_in_browser(&st, &db, DEV, "", |url| press_allow_and_tell(url, tx)).unwrap_err();
+    assert!(e.contains("member-unauthorized") && e.contains("仍有保存") && !e.contains(TOKEN), "{e}");
+    assert!(told.recv_timeout(Duration::from_secs(5)).unwrap().contains("done=failed"));
+    assert_eq!(st.secrets.get(&site::token_key(DEV)).unwrap().as_deref(), Some(TOKEN));
+    assert_eq!(site_login_requests(&w, 1).len(), 1, "do not revoke a token still in use");
+}
+
+#[test]
+fn a_status_check_discards_old_picks_when_another_member_logs_in() {
+    let w = world();
+    let db = w.st.db().unwrap();
+    login(&w, &db);
+    let gate = Arc::new(Barrier::new(2));
+    *w.fake.hold.lock().unwrap() = Some(("/picks?kind=anime".into(), gate.clone()));
+    let st = w.st.clone();
+    let check = std::thread::spawn(move || member_cmds::status_of(&st, &st.db().unwrap(), true));
+    gate.wait();
+    *w.fake.me.lock().unwrap() = Some(me_b());
+    let b = member_cmds::login(&w.st, &db, DEV, TOKEN_B, "B").unwrap();
+    gate.wait();
+    let status = check.join().unwrap().unwrap();
+    assert_eq!(status.token_set, b.token_set);
+    assert_eq!(status.display_name.as_deref(), Some("B"));
+    assert!(status.account.is_none(), "the first member's picks were discarded");
+}
+
 /// Another token saved for the same site while the browser was open is the
 /// newer one: it stays, and the browser login's own is revoked.
 #[test]

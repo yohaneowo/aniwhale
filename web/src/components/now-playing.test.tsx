@@ -58,7 +58,13 @@ describe("NowPlayingBar", () => {
   });
 
   it("controls are locked while Trakt is being written to", () => {
-    const html = render(now(), true);
-    expect(html.match(/disabled=""/g)?.length).toBeGreaterThanOrEqual(3);
+    for (const locked of [true, false]) {
+      const controls = render(now(), locked).match(/<button\b[^>]*>.*?<\/button>|<input\b[^>]*>/g) ?? [];
+      for (const label of ["重新比對", "彈幕提早 0.5 秒", "彈幕時間偏移（秒）", "彈幕延後 0.5 秒", "關閉彈幕"]) {
+        const control = controls.find((s) => s.includes(label));
+        expect(control, label).toBeDefined();
+        expect(control?.includes('disabled=""'), label).toBe(locked);
+      }
+    }
   });
 });

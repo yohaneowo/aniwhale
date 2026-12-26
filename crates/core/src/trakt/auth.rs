@@ -124,7 +124,7 @@ impl LoginAttempt<'_> {
 
     /// From here on the login can't be cancelled (it still counts as pending
     /// until the attempt is dropped); Err([`CANCELLED`]) when it was before.
-    pub(crate) fn settle(&self) -> Result<()> {
+    pub fn settle(&self) -> Result<()> {
         let current = self.ctl.current.lock().unwrap();
         if !current.as_ref().is_some_and(|(id, _)| *id == self.id) {
             bail!(CANCELLED);
@@ -312,12 +312,32 @@ fn wait_for_answer(listener: &TcpListener, path: &str, state: &str, timeout: Dur
         match listener.accept() {
             Ok((mut s, _)) => {
                 s.set_nonblocking(false)?;
-                s.set_read_timeout(Some(Duration::from_secs(5)))?;
+                // A browser may preconnect or split its request across packets.
+                // Bound this connection without delaying cancellation until the full deadline.
+                s.set_read_timeout(Some(Duration::from_millis(100)))?;
+                let until = deadline.min(Instant::now() + Duration::from_secs(5));
                 let mut buf = [0u8; 8192];
-                let n = s.read(&mut buf).unwrap_or(0);
-                let text = String::from_utf8_lossy(&buf[..n]);
-                let line = text.lines().next().unwrap_or("");
-                match parse_callback(line, path, state) {
+                let mut n = 0;
+                let answer = loop {
+                    if cancelled() {
+                        bail!(CANCELLED);
+                    }
+                    if n == buf.len() || Instant::now() >= until {
+                        break None;
+                    }
+                    match s.read(&mut buf[n..]) {
+                        Ok(0) => break None,
+                        Ok(count) => {
+                            if let Some(end) = buf[n..n + count].iter().position(|&b| b == b'\n') {
+                                break parse_callback(String::from_utf8_lossy(&buf[..n + end]).trim_end(), path, state);
+                            }
+                            n += count;
+                        }
+                        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => continue,
+                        Err(_) => break None,
+                    }
+                };
+                match answer {
                     None => reply(s, ""),
                     Some(answer) => return Ok((s, answer)),
                 }
@@ -627,7 +647,9 @@ mod tests {
             let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
             s.write_all(b"GET /favicon.ico HTTP/1.1\r\n\r\n").unwrap();
             let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            s.write_all(b"GET /callback?code=abc&state=st HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            s.write_all(b"GET /callback?code=abc&sta").unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+            s.write_all(b"te=st HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
             let mut out = String::new();
             let _ = s.read_to_string(&mut out);
             out
@@ -677,6 +699,17 @@ mod tests {
     }
 
     #[test]
+    fn saving_and_cancelling_a_login_are_mutually_exclusive() {
+        let ctl = LoginControl::default();
+        let old = ctl.begin().unwrap();
+        assert!(ctl.cancel());
+        let current = ctl.begin().unwrap();
+        assert!(old.settle().is_err());
+        current.settle().unwrap();
+        assert!(!ctl.cancel());
+    }
+
+    #[test]
     fn cancel_closes_the_port_at_once_and_voids_the_login() {
         let (port, redirect) = free_redirect();
         let http = token_server();
@@ -687,8 +720,11 @@ mod tests {
             let (url, h) = start(s, &t, &ctl);
             assert!(ctl.pending());
             assert_eq!(ctl.authorize_url().as_deref(), Some(url.as_str()), "the page can be opened again");
+            let pending = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            std::thread::sleep(Duration::from_millis(150));
             let asked = Instant::now();
             assert!(ctl.cancel());
+            drop(pending);
             assert!(asked.elapsed() < Duration::from_secs(1), "cancel does not wait out the timeout");
             // the port is free the moment cancel returns
             drop(TcpListener::bind(("127.0.0.1", port)).expect("port released"));

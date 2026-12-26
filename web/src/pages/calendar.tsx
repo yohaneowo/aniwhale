@@ -12,6 +12,7 @@ export function CalendarPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [added, setAdded] = useState<Record<number, string>>({});
+  const [failures, setFailures] = useState<Record<number, string>>({});
   // the shelf cannot change while Trakt is being written to
   const sending = useSending();
 
@@ -27,11 +28,12 @@ export function CalendarPage() {
   useEffect(() => load(false), []);
 
   const add = async (it: CalendarItem, shelf: "want" | "watching") => {
+    setFailures((a) => ({ ...a, [it.id]: "" }));
     try {
       await api.addWork(it.id, shelf);
       setAdded((a) => ({ ...a, [it.id]: shelf === "want" ? "已加入想看" : "已加入在看" }));
     } catch (e) {
-      setAdded((a) => ({ ...a, [it.id]: errorText(e) }));
+      setFailures((a) => ({ ...a, [it.id]: errorText(e) }));
     }
   };
 
@@ -67,6 +69,7 @@ export function CalendarPage() {
                   {it.air_date ?? ""}
                   {it.score ? ` · ${it.score.toFixed(1)}` : ""}
                 </span>
+                {failures[it.id] && <span role="alert" className="text-xs text-destructive">{failures[it.id]}</span>}
                 {added[it.id] ? (
                   <span className="text-xs text-muted-foreground">{added[it.id]}</span>
                 ) : (

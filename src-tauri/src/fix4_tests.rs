@@ -94,14 +94,14 @@ fn recorded(db: &Db, w: i64, ep: u32, pct: f32) -> bool {
 
 /// A Trakt write session as a real one holds it: its row and its OS lock
 /// (a row without the lock is a session a crash left, ended at once).
-fn trakt_send(st: &AppState) -> (Db, std::fs::File) {
+pub(crate) fn trakt_send(st: &AppState) -> (Db, std::fs::File) {
     let s = plays::tests::write_session(st);
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(s.lock_path()).unwrap();
     lock.lock().unwrap();
     (s, lock)
 }
 
-fn end_send(send: (Db, std::fs::File)) {
+pub(crate) fn end_send(send: (Db, std::fs::File)) {
     plays::tests::end_session(&send.0);
     drop(send);
 }
@@ -125,7 +125,8 @@ fn snapshot(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>, SystemTime)> {
     let mut out = vec![];
     let mut todo = vec![dir.to_path_buf()];
     while let Some(d) = todo.pop() {
-        for e in std::fs::read_dir(&d).unwrap().flatten() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let e = e.unwrap();
             let md = std::fs::symlink_metadata(e.path()).unwrap();
             if md.is_dir() {
                 todo.push(e.path());
@@ -424,7 +425,7 @@ fn fix4_r3_07_ipc_ending_early_never_frees_the_lease_of_a_running_player() {
     wait("the player starts its own program", 5.0, || !children_of(pid).is_empty());
     let tree: Vec<u32> = std::iter::once(pid).chain(children_of(pid)).collect();
     percent(&mpv, 50.0);
-    std::thread::sleep(Duration::from_millis(200));
+    wait("progress before IPC closes", 5.0, || st.now.lock().unwrap().as_ref().and_then(|n| n.position) == Some(50.0 * 14.0));
     let watch = Watch::start(&st, &mpv);
     mpv.hang_up();
     wait("the play has ended", 15.0, || st.plays.all().is_empty());
@@ -483,15 +484,16 @@ fn fix4_r3_07_in_the_close_race_the_lease_goes_after_the_whole_player() {
     let pid = mpv.player.id();
     wait("the player starts its own program", 5.0, || !children_of(pid).is_empty());
     percent(&mpv, 60.0);
-    std::thread::sleep(Duration::from_millis(200));
+    wait("progress before app exit", 5.0, || st.now.lock().unwrap().as_ref().and_then(|n| n.position) == Some(60.0 * 14.0));
     let watch = Watch::start(&st, &mpv);
     plays::end_all_at_exit(&st);
+    let gone_at_exit = mpv.player.gone();
     let seen = watch.stop();
     println!("{{\"lease_gone_while_the_player_ran\":{seen},\"leases\":{}}}", leases(&db));
     let _ = mpv.player.close(Duration::ZERO);
     assert!(!seen, "the lease went while a process of the player still ran");
     assert_eq!(leases(&db), 0);
-    assert!(mpv.player.gone());
+    assert!(gone_at_exit, "the player job was still running when app exit returned");
 }
 
 /// Watches, every millisecond, whether the lease is gone while a process
@@ -505,18 +507,20 @@ impl Watch {
     fn start(st: &AppState, mpv: &testkit::FakeMpv) -> Watch {
         let stop = Arc::new(AtomicBool::new(false));
         let (s, player, st) = (stop.clone(), mpv.player.clone(), st.clone());
+        let (ready, started) = std::sync::mpsc::sync_channel(0);
         let thread = std::thread::spawn(move || {
             let db = st.db().unwrap();
-            let mut seen = false;
+            // Check the lease first. Once the job is empty it stays empty.
+            let released_early = || leases(&db) == 0 && !player.gone();
+            let mut seen = released_early();
+            ready.send(()).unwrap();
             while !s.load(Ordering::SeqCst) {
-                // the lease first: once the job is empty it stays empty
-                if leases(&db) == 0 && !player.gone() {
-                    seen = true;
-                }
                 std::thread::sleep(Duration::from_millis(1));
+                seen |= released_early();
             }
-            seen
+            released_early() || seen
         });
+        started.recv_timeout(Duration::from_secs(10)).expect("first lease sample");
         Watch { stop, thread }
     }
 

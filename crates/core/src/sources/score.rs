@@ -73,6 +73,25 @@ impl ScoringTable {
                 bail!("評分表的 tiers 有「{k}」，但 weights.tier 沒有它的分數");
             }
         }
+        // One weight at most from each group can contribute to a score.
+        // Bound both signs independently so partial sums also fit in i32.
+        let w = &t.weights;
+        let mut min = 0i64;
+        let mut max = 0i64;
+        let mut include = |weights: &[i32]| {
+            min += i64::from(weights.iter().copied().min().unwrap_or(0).min(0));
+            max += i64::from(weights.iter().copied().max().unwrap_or(0).max(0));
+        };
+        include(&[w.lang_match, w.lang_other_chinese, w.lang_unknown]);
+        include(&[w.soft_sub, w.hard_sub]);
+        include(&[w.bilingual_jpn]);
+        include(&[w.no_subtitle]);
+        include(&[w.batch]);
+        include(&w.resolution.values().copied().collect::<Vec<_>>());
+        include(&w.tier.values().copied().collect::<Vec<_>>());
+        if min < i64::from(i32::MIN) || max > i64::from(i32::MAX) {
+            bail!("評分表的權重加總可能超出整數範圍");
+        }
         Ok(t)
     }
 
@@ -119,7 +138,9 @@ impl ScoringTable {
             parts.push(("合集".into(), w.batch));
         }
         parts.retain(|(_, v)| *v != 0);
-        (parts.iter().map(|(_, v)| v).sum(), parts)
+        // Public fields can also be edited directly without from_json.
+        let total = parts.iter().map(|(_, v)| i64::from(*v)).sum::<i64>();
+        (total.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32, parts)
     }
 }
 
@@ -149,6 +170,20 @@ mod tests {
         assert_eq!(s("[ANi] 葬送的芙莉蓮 - 05 [1080P][Baha][WEB-DL][AAC AVC][CHT][MP4]"), 45);
         // a batch loses 100
         assert!(s("[LoliHouse] Sousou no Frieren [01-12][1080p][简繁内封]") < 0);
+    }
+
+    #[test]
+    fn scores_outside_the_integer_range_are_refused_on_save_and_load() {
+        let mut t = ScoringTable::default();
+        t.weights.lang_match = i32::MAX;
+        let parsed = parse("[Group] Show - 01 [1080p][CHS]");
+        assert_eq!(t.score(&parsed).0, i32::MAX);
+        for extreme in [i32::MAX, i32::MIN] {
+            t.weights.lang_match = extreme;
+            let json = serde_json::to_string(&t).unwrap();
+            assert!(ScoringTable::from_json(&json).is_err());
+            assert_eq!(ScoringTable::load(Some(&json)), ScoringTable::default());
+        }
     }
 
     #[test]

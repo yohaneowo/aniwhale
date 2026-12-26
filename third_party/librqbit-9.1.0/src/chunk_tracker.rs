@@ -330,6 +330,15 @@ impl ChunkTracker {
         file_infos: &FileInfos,
         new_only_files: &HashSet<usize>,
     ) -> anyhow::Result<HaveNeededSelected> {
+        self.update_only_files_with_reservations(file_infos, new_only_files, |_| false)
+    }
+
+    pub(crate) fn update_only_files_with_reservations(
+        &mut self,
+        file_infos: &FileInfos,
+        new_only_files: &HashSet<usize>,
+        is_reserved: impl Fn(ValidPieceIndex) -> bool,
+    ) -> anyhow::Result<HaveNeededSelected> {
         let selected = compute_selected_pieces(
             &self.lengths,
             |idx| new_only_files.contains(&idx),
@@ -352,7 +361,9 @@ impl ChunkTracker {
 
             for idx in b.iter_ones() {
                 #[allow(clippy::cast_possible_truncation)]
-                if let Some(idx) = self.lengths.validate_piece_index(idx as u32) {
+                if let Some(idx) = self.lengths.validate_piece_index(idx as u32)
+                    && !is_reserved(idx)
+                {
                     self.mark_piece_broken_if_not_have(idx);
                 }
             }

@@ -248,6 +248,9 @@ fn refusal(resp: &Response) -> TheaterError {
     if (300..400).contains(&resp.status) {
         return Blocked;
     }
+    if matches!(resp.status, 502 | 504) {
+        return Upstream;
+    }
     let body = resp.json().ok().filter(Value::is_object);
     let name = body.as_ref().and_then(|v| v["error"].as_str().map(String::from));
     let Some(name) = name else {
@@ -255,7 +258,6 @@ fn refusal(resp: &Response) -> TheaterError {
             401 => Unauthorized,
             404 | 405 => NotDeployed,
             429 => RateLimited,
-            502 | 504 => Upstream,
             503 => Unavailable,
             _ => Http,
         };
@@ -288,7 +290,6 @@ fn refusal(resp: &Response) -> TheaterError {
         (409, "openWebsite") => OpenWebsite,
         (413, "tooLarge") => TooLarge,
         (429, _) => RateLimited,
-        (502, "upstream") => Upstream,
         (503, "busy") => Busy,
         (503, "notConfigured") => NotConfigured,
         (503, "disabled") => Disabled,
@@ -1266,6 +1267,9 @@ mod tests {
             (413, json!({"error": "tooLarge"}), TheaterError::TooLarge),
             (429, json!({"error": "tooManyRequests"}), TheaterError::RateLimited),
             (502, json!({"error": "upstream"}), TheaterError::Upstream),
+            (502, json!({"error": "badGateway"}), TheaterError::Upstream),
+            (504, json!({"error": "gatewayTimeout"}), TheaterError::Upstream),
+            (504, Value::Null, TheaterError::Upstream),
             (503, json!({"error": "unavailable"}), TheaterError::Unavailable),
             (503, json!({"error": "busy"}), TheaterError::Busy),
             (503, json!({"error": "notConfigured"}), TheaterError::NotConfigured),
@@ -1321,6 +1325,7 @@ mod tests {
         assert_eq!(theater_error_of(&e), Some(TheaterError::Network));
         assert!(!format!("{e:#}").contains("10.0.0.5"));
         assert!(TheaterError::Network.is_transient() && TheaterError::Unavailable.is_transient() && !TheaterError::PlanChanged.is_transient());
+        assert!(TheaterError::Upstream.is_transient());
     }
 
     #[test]

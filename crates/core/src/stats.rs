@@ -103,22 +103,23 @@ impl Range {
     }
 
     /// `[since, until)` in UTC for `now` in the owner's zone; `None` for 全部.
-    pub fn bounds(self, now: DateTime<FixedOffset>) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    pub fn bounds<Tz: TimeZone>(self, now: DateTime<Tz>) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
         let (a, b) = self.days(now.date_naive())?;
-        Some((at_midnight(a, now.offset()), at_midnight(b, now.offset())))
+        let zone = now.timezone();
+        Some((at_midnight(a, &zone)?, at_midnight(b, &zone)?))
     }
 
     /// The period of the same shape right before this one; `None` for 全部.
-    pub fn previous(self, now: DateTime<FixedOffset>) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
-        let (a, b) = self.days(now.date_naive())?;
+    pub fn previous<Tz: TimeZone>(self, now: DateTime<Tz>) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+        let (a, _) = self.days(now.date_naive())?;
         let start = match self {
             Range::Week => a - Duration::days(7),
             Range::Season => add_months(a, -3),
             Range::Year => NaiveDate::from_ymd_opt(a.year() - 1, 1, 1)?,
             Range::All => return None,
         };
-        let _ = b;
-        Some((at_midnight(start, now.offset()), at_midnight(a, now.offset())))
+        let zone = now.timezone();
+        Some((at_midnight(start, &zone)?, at_midnight(a, &zone)?))
     }
 
     /// "上週" / "上季" / "去年" (nothing for 全部).
@@ -143,10 +144,14 @@ fn add_months(d: NaiveDate, n: i32) -> NaiveDate {
 }
 
 /// Midnight of `d` in the owner's zone, as UTC.
-fn at_midnight(d: NaiveDate, off: &FixedOffset) -> DateTime<Utc> {
+fn at_midnight(d: NaiveDate, zone: &impl TimeZone) -> Option<DateTime<Utc>> {
     let local = d.and_hms_opt(0, 0, 0).unwrap();
-    // a fixed offset has no gaps or folds
-    off.from_local_datetime(&local).single().unwrap().to_utc()
+    // A clock change can repeat midnight or skip it entirely. Use the
+    // first occurrence, advancing through a gap (even a skipped date).
+    (0..=24 * 60).find_map(|minute| {
+        let time = local.checked_add_signed(Duration::minutes(minute))?;
+        zone.from_local_datetime(&time).earliest().map(|t| t.to_utc())
+    })
 }
 
 fn within(t: DateTime<Utc>, bounds: Option<(DateTime<Utc>, DateTime<Utc>)>) -> bool {
@@ -538,7 +543,7 @@ impl Mapped {
     }
 
     fn bangumi_episode(&self, trakt_number: u32, eps: Option<u32>) -> Option<u32> {
-        let ep = (trakt_number + 1).checked_sub(self.episode_start.max(1))?;
+        let ep = trakt_number.checked_sub(self.episode_start.max(1) - 1)?;
         if ep == 0 || eps.is_some_and(|n| ep > n) {
             return None;
         }
@@ -558,7 +563,17 @@ impl Mapped {
 
     /// H5: whether local Bangumi episode `e` can ever be written to Trakt.
     pub fn can_ever_write(&self, e: u32, eps: Option<u32>) -> bool {
-        self.writable && e >= 1 && eps.is_none_or(|n| e <= n) && self.keep.is_none_or(|k| e <= k)
+        self.writable_number(e, eps).is_some()
+    }
+
+    fn writable_number(&self, e: u32, eps: Option<u32>) -> Option<u32> {
+        if !self.writable || e == 0 || eps.is_some_and(|n| e > n) || self.keep.is_some_and(|k| e > k) {
+            return None;
+        }
+        if self.kind == Kind::Movie {
+            return Some(1);
+        }
+        self.episode_start.max(1).checked_add(e - 1)
     }
 
     /// H5: whether the planner would write Bangumi episode `e` today (the
@@ -566,13 +581,10 @@ impl Mapped {
     /// list was never read and the unit is finished). False for an episode
     /// Trakt has not listed yet: it waits for Trakt, not for 待確認寫入.
     pub fn can_write_now(&self, e: u32, eps: Option<u32>) -> bool {
-        if !self.can_ever_write(e, eps) {
-            return false;
-        }
+        let Some(trakt_number) = self.writable_number(e, eps) else { return false };
         if self.kind == Kind::Movie {
             return true;
         }
-        let trakt_number = self.episode_start.max(1) + e - 1;
         match &self.aired {
             Some(aired) => aired.contains(&trakt_number),
             None => self.finished_air,
@@ -842,11 +854,11 @@ pub struct Dashboard {
 }
 
 /// Everything the dashboard is computed from.
-pub struct Inputs<'a> {
+pub struct Inputs<'a, Tz: TimeZone = FixedOffset> {
     pub snapshot: Option<&'a Snapshot>,
     pub works: &'a [ShelfWork],
     pub resume: Vec<ResumeRow>,
-    pub now: DateTime<FixedOffset>,
+    pub now: DateTime<Tz>,
     pub logged_in: bool,
 }
 
@@ -863,10 +875,10 @@ fn hits(works: &[ShelfWork], key: &ItemKey) -> Vec<Hit> {
     works.iter().enumerate().filter_map(|(i, w)| w.mapping.as_ref()?.episode_of(key, w.eps).map(|episode| Hit { work: i, episode })).collect()
 }
 
-pub fn dashboard(range: Range, scope: Scope, inp: Inputs) -> Dashboard {
+pub fn dashboard<Tz: TimeZone>(range: Range, scope: Scope, inp: Inputs<'_, Tz>) -> Dashboard {
     let now_utc = inp.now.to_utc();
-    let bounds = range.bounds(inp.now);
-    let previous = range.previous(inp.now);
+    let bounds = range.bounds(inp.now.clone());
+    let previous = range.previous(inp.now.clone());
     let empty = vec![];
     let history = inp.snapshot.map(|s| s.history.as_slice()).unwrap_or(&empty);
 
@@ -1055,9 +1067,9 @@ fn empty_ratings() -> Vec<RatingItem> {
 /// Bucket boundaries of a range, in the owner's zone: days of the week,
 /// weeks of the season, months of the year, years of everything (from the
 /// first play to now). Every bucket is listed, empty ones too.
-pub fn bars(range: Range, now: DateTime<FixedOffset>, plays: &[(DateTime<Utc>, String)]) -> Vec<Bar> {
+pub fn bars<Tz: TimeZone>(range: Range, now: DateTime<Tz>, plays: &[(DateTime<Utc>, String)]) -> Vec<Bar> {
     let today = now.date_naive();
-    let off = now.offset();
+    let zone = now.timezone();
     let (starts, label): (Vec<NaiveDate>, fn(NaiveDate) -> String) = match range {
         Range::Week => {
             let (a, _) = range.days(today).unwrap();
@@ -1075,7 +1087,7 @@ pub fn bars(range: Range, now: DateTime<FixedOffset>, plays: &[(DateTime<Utc>, S
         }
         Range::Year => ((0..12).map(|m| NaiveDate::from_ymd_opt(today.year(), m + 1, 1).unwrap()).collect(), |d| format!("{} 月", d.month())),
         Range::All => {
-            let first = plays.iter().map(|(t, _)| t.with_timezone(off).year()).min().unwrap_or(today.year());
+            let first = plays.iter().map(|(t, _)| t.with_timezone(&zone).year()).min().unwrap_or(today.year());
             ((first..=today.year()).map(|y| NaiveDate::from_ymd_opt(y, 1, 1).unwrap()).collect(), |d| format!("{}", d.year()))
         }
     };
@@ -1083,7 +1095,7 @@ pub fn bars(range: Range, now: DateTime<FixedOffset>, plays: &[(DateTime<Utc>, S
     let mut sorted: Vec<&(DateTime<Utc>, String)> = plays.iter().collect();
     sorted.sort_by_key(|(t, _)| *t);
     for (t, name) in sorted {
-        let local = t.with_timezone(off).date_naive();
+        let local = t.with_timezone(&zone).date_naive();
         // the last bucket starting on or before the play's day
         let Some(i) = starts.iter().rposition(|s| *s <= local) else { continue };
         out[i].count += 1;
@@ -1152,6 +1164,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn episode_offsets_are_checked_in_both_directions() {
+        let m = mapped(42, 1, u32::MAX, Some(vec![1, u32::MAX]));
+        assert_eq!(m.bangumi_episode(u32::MAX, None), Some(1));
+        assert_eq!(m.bangumi_episode(1, None), None);
+        assert!(m.can_write_now(1, None));
+        assert!(!m.can_ever_write(3, None));
+        assert!(!m.can_write_now(3, None));
+    }
+
     fn mapped_movie(trakt_id: u64) -> Mapped {
         Mapped { kind: Kind::Movie, trakt_id, season: 1, episode_start: 1, aired: None, keep: None, writable: true, finished_air: true, aired_as_of: None }
     }
@@ -1165,6 +1187,42 @@ mod tests {
     }
 
     // ---- the range
+
+    #[test]
+    fn winter_boundaries_and_plays_use_winter_time_even_in_summer() {
+        use chrono::{LocalResult, NaiveDateTime};
+
+        // A deterministic seasonal offset, independent of the host zone.
+        #[derive(Clone)]
+        struct Seasonal;
+        impl TimeZone for Seasonal {
+            type Offset = FixedOffset;
+            fn from_offset(_: &FixedOffset) -> Self {
+                Self
+            }
+            fn offset_from_local_date(&self, d: &NaiveDate) -> LocalResult<FixedOffset> {
+                LocalResult::Single(self.offset_from_utc_date(d))
+            }
+            fn offset_from_local_datetime(&self, t: &NaiveDateTime) -> LocalResult<FixedOffset> {
+                self.offset_from_local_date(&t.date())
+            }
+            fn offset_from_utc_date(&self, d: &NaiveDate) -> FixedOffset {
+                FixedOffset::west_opt(if (4..=10).contains(&d.month()) { 4 * 3600 } else { 5 * 3600 }).unwrap()
+            }
+            fn offset_from_utc_datetime(&self, t: &NaiveDateTime) -> FixedOffset {
+                self.offset_from_utc_date(&t.date())
+            }
+        }
+        let summer = at("2026-07-15T12:00:00Z").with_timezone(&Seasonal);
+        let boundary = at("2026-01-01T05:00:00Z");
+        assert_eq!(Range::Year.bounds(summer).unwrap().0, boundary);
+        assert_eq!(Range::Year.previous(summer).unwrap().1, boundary);
+        let plays = [(at("2026-01-01T04:30:00Z"), "A".into()), (boundary, "B".into())];
+        let years = bars(Range::All, summer, &plays);
+        assert_eq!(years[0].start, "2025-01-01");
+        assert_eq!(years[0].count, 1);
+        assert_eq!(years[1].count, 1);
+    }
 
     /// 本季 is the anime quarter in the owner's zone: October 1 00:00 Taipei
     /// is 2026-09-30T16:00Z; a play one second before is last season's.

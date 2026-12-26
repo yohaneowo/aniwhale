@@ -131,7 +131,8 @@ impl Trakt {
 
     pub fn movie_watched(&self, movie_id: u64) -> Result<bool> {
         let v = self.get(&format!("/sync/history/movies/{movie_id}?limit=1"), true)?;
-        Ok(v.as_array().is_some_and(|a| !a.is_empty()))
+        let Value::Array(history) = v else { bail!("Trakt 電影觀看紀錄不是清單，停止規劃") };
+        Ok(!history.is_empty())
     }
 
     /// A list endpoint, every page (the watchlist is paginated, review M1).
@@ -292,6 +293,28 @@ mod tests {
         let tok = json!({"access_token": "AT", "refresh_token": "RT", "created_at": chrono::Utc::now().timestamp(), "expires_in": 7776000});
         store.set(super::super::TOKEN_KEY, &tok.to_string()).unwrap();
         Trakt::new(http, store, "cid", "").unpaced()
+    }
+
+    #[test]
+    fn movie_history_requires_an_array() {
+        for (body, expected) in [(json!([]), Some(false)), (json!([{}]), Some(true)), (json!({}), None), (Value::Null, None)] {
+            let t = logged_in(Arc::new(Recorder::new(move |_| json_response(200, body.clone()))));
+            assert_eq!(t.movie_watched(42).ok(), expected);
+        }
+    }
+
+    #[test]
+    fn a_partial_list_cannot_become_complete_when_page_counts_disappear_or_shrink() {
+        for later in [None, Some("2")] {
+            let t = logged_in(Arc::new(Recorder::new(move |req| {
+                let mut resp = json_response(200, json!([]));
+                if let Some(n) = if req.url.contains("page=1&") { Some("3") } else { later } {
+                    resp.headers.push(("X-Pagination-Page-Count".into(), n.into()));
+                }
+                resp
+            })));
+            assert!(t.get_all("/list", false).is_err());
+        }
     }
 
     #[test]
@@ -468,10 +491,8 @@ mod tests {
         for last in [json!([]), json!({})] {
             let bad_page = !last.is_array();
             let http = Arc::new(Recorder::new(move |r| {
-                if r.url.contains("page=2") {
-                    return json_response(200, last.clone());
-                }
-                let mut resp = json_response(200, json!([{"episode":{"season":2}}]));
+                let body = if r.url.contains("page=2") { last.clone() } else { json!([{"episode":{"season":2}}]) };
+                let mut resp = json_response(200, body);
                 resp.headers.push(("X-Pagination-Page-Count".into(), "2".into()));
                 resp
             }));

@@ -6,9 +6,11 @@ import { useSending } from "@/lib/sending";
 // Shown while a write session runs. "中止送出" is the only thing that reaches it: what has not been
 // handed to the network yet is not sent; a request already going out cannot be called back.
 export function SendingBanner() {
-  const sending = useSending();
+  return useSending() ? <ActiveSend /> : null;
+}
+
+function ActiveSend() {
   const [msg, setMsg] = useState<string | null>(null);
-  if (!sending) return null;
   const abort = () =>
     api
       .abortSend()

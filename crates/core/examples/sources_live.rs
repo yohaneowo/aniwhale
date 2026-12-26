@@ -5,15 +5,21 @@ use anime_core::http::UreqHttp;
 use anime_core::sources::{self, feeds, score::ScoringTable};
 use anime_core::store::Work;
 
-fn main() {
-    let a: Vec<String> = std::env::args().collect();
+fn parse_args(args: &[String]) -> anyhow::Result<(Work, u32, feeds::Feeds)> {
+    let [name, name_cn, air_date, episode, url] = args else {
+        anyhow::bail!("usage: sources_live <name> <name_cn> <air_date> <episode> <RSS URL>");
+    };
     let w: Work = serde_json::from_value(serde_json::json!({
-        "id": 1, "bgm_id": null, "name": a[1], "name_cn": a[2], "air_date": a[3], "platform": "TV",
+        "id": 1, "bgm_id": null, "name": name, "name_cn": name_cn, "air_date": air_date, "platform": "TV",
         "eps": null, "image_url": "", "shelf": null
-    }))
-    .unwrap();
-    let ep: u32 = a[4].parse().unwrap();
-    let feeds = feeds::Feeds::new(vec![(feeds::Feed::new("feed", feeds::Kind::Rss, &a[5]).unwrap(), None)]);
+    }))?;
+    let ep = episode.parse()?;
+    let feed = feeds::Feed::new("feed", feeds::Kind::Rss, url)?;
+    Ok((w, ep, feeds::Feeds::new(vec![(feed, None)])))
+}
+
+fn main() -> anyhow::Result<()> {
+    let (w, ep, feeds) = parse_args(&std::env::args().skip(1).collect::<Vec<_>>())?;
     let t = std::time::Instant::now();
     let (rel, notes) = sources::search_all(&UreqHttp::default(), &feeds, &w);
     let secs = t.elapsed().as_secs_f64();
@@ -32,4 +38,17 @@ fn main() {
             })
         );
     }
+    Ok(())
+}
+
+#[test]
+fn invalid_inputs_fail_before_search() {
+    let mut args = ["name", "name_cn", "2026-01-01", "2", "https://example.com/?q={query}"].map(String::from);
+    assert!(parse_args(&args[..4]).is_err());
+    assert!(parse_args(&args).is_ok());
+    args[3] = "two".into();
+    assert!(parse_args(&args).is_err());
+    args[3] = "2".into();
+    args[4] = "invalid".into();
+    assert!(parse_args(&args).is_err());
 }

@@ -10,7 +10,9 @@ use crate::model::Kind;
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub const BANGUMI_DATA_URL: &str = "https://cdn.jsdelivr.net/npm/bangumi-data@0.3/dist/data.json";
 pub const FRIBB_URL: &str = "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json";
@@ -122,10 +124,12 @@ fn download(http: &dyn Http, url: &str, dest: &Path) -> Result<()> {
     if !resp.ok() {
         bail!("下載 {url} 失敗：HTTP {}", resp.status);
     }
-    serde_json::from_str::<Value>(&resp.body).with_context(|| format!("{url} 不是 JSON"))?;
-    let tmp = dest.with_extension("part");
-    std::fs::write(&tmp, &resp.body)?;
-    std::fs::rename(&tmp, dest)?;
+    let data = serde_json::from_str::<Value>(&resp.body).with_context(|| format!("{url} 不是 JSON"))?;
+    let rows = if url == BANGUMI_DATA_URL { &data["items"] } else { &data };
+    if !rows.is_array() {
+        bail!("{url} 缺少對照資料陣列");
+    }
+    fs::write(dest, &resp.body)?;
     Ok(())
 }
 
@@ -133,17 +137,53 @@ pub fn cache_paths(dir: &Path) -> (PathBuf, PathBuf) {
     (dir.join("bangumi-data.json"), dir.join("anime-list-full.json"))
 }
 
-/// Download both tables into `dir` (overwriting older copies).
+// Readers must not see a mix of generations between the two renames.
+static CACHE: Mutex<()> = Mutex::new(());
+
+/// Download and validate both files before replacing either cached table.
 pub fn refresh(http: &dyn Http, dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir)?;
+    fs::create_dir_all(dir)?;
+    let stage = dir.join(format!("refresh-{:016x}", rand::random::<u64>()));
+    fs::create_dir(&stage)?;
+    let (new_bd, new_fr) = cache_paths(&stage);
     let (bd, fr) = cache_paths(dir);
-    download(http, BANGUMI_DATA_URL, &bd)?;
-    download(http, FRIBB_URL, &fr)?;
-    Ok(())
+    let backup = stage.join("previous.json");
+    let result = (|| -> Result<()> {
+        download(http, BANGUMI_DATA_URL, &new_bd)?;
+        download(http, FRIBB_URL, &new_fr)?;
+        let _guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let had_bd = bd.try_exists()?;
+        if had_bd {
+            if let Err(err) = fs::copy(&bd, &backup) {
+                let _ = fs::remove_file(&backup);
+                return Err(err.into());
+            }
+        }
+        if let Err(err) = fs::rename(&new_bd, &bd) {
+            let _ = fs::remove_file(&backup);
+            return Err(err.into());
+        }
+        if let Err(err) = fs::rename(&new_fr, &fr) {
+            if had_bd {
+                fs::rename(&backup, &bd).with_context(|| format!("無法還原對照表，備份在 {}", backup.display()))?;
+            } else {
+                fs::remove_file(&bd)?;
+            }
+            return Err(err.into());
+        }
+        let _ = fs::remove_file(&backup);
+        Ok(())
+    })();
+    // Never discard a backup if rollback itself failed.
+    let _ = fs::remove_file(new_bd);
+    let _ = fs::remove_file(new_fr);
+    let _ = fs::remove_dir(stage);
+    result
 }
 
 /// Load the cached tables; empty if they were never downloaded.
 pub fn load(dir: &Path) -> Result<Tables> {
+    let _guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let (bd, fr) = cache_paths(dir);
     if !bd.exists() || !fr.exists() {
         return Ok(Tables::default());
@@ -161,7 +201,39 @@ pub fn load(dir: &Path) -> Result<Tables> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::{json_response, Recorder};
     use serde_json::json;
+
+    #[test]
+    fn refresh_keeps_both_tables_on_bad_data_or_a_failed_second_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bd, fr) = cache_paths(dir.path());
+        fs::write(&bd, r#"{"items":[{}]}"#).unwrap();
+        fs::write(&fr, "[{}]").unwrap();
+        for (first, second, status) in [(json!({"error":true}), json!([]), 200), (json!({"items":[]}), json!({"error":true}), 200), (json!({"items":[]}), json!([]), 503)] {
+            let http = Recorder::new(move |r| if r.url == BANGUMI_DATA_URL { json_response(200, first.clone()) } else { json_response(status, second.clone()) });
+            assert!(refresh(&http, dir.path()).is_err());
+            assert_eq!(fs::read_to_string(&bd).unwrap(), r#"{"items":[{}]}"#);
+            assert_eq!(fs::read_to_string(&fr).unwrap(), "[{}]");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        }
+    }
+
+    #[test]
+    fn a_failed_second_rename_rolls_back_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bd, fr) = cache_paths(dir.path());
+        fs::write(&bd, r#"{"items":[{}]}"#).unwrap();
+        fs::create_dir(&fr).unwrap();
+        let http = Recorder::new(|r| json_response(200, if r.url == BANGUMI_DATA_URL { json!({"items":[]}) } else { json!([]) }));
+        assert!(refresh(&http, dir.path()).is_err());
+        assert_eq!(fs::read_to_string(&bd).unwrap(), r#"{"items":[{}]}"#);
+        fs::remove_dir(&fr).unwrap();
+        refresh(&http, dir.path()).unwrap();
+        assert_eq!(fs::read_to_string(&bd).unwrap(), r#"{"items":[]}"#);
+        assert_eq!(fs::read_to_string(&fr).unwrap(), "[]");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
 
     #[test]
     fn hints_bridge_through_anidb() {

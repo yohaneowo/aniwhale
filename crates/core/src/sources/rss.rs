@@ -212,7 +212,7 @@ fn accepted_link(feed: &Feed, raw: &str) -> Option<String> {
 pub fn info_hash_of(link: &str) -> Option<String> {
     if let Some(q) = link.strip_prefix("magnet:?") {
         for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
-            if k == "xt" {
+            if k == "xt" && !v.starts_with("urn:btmh:") {
                 let h = v.strip_prefix("urn:btih:")?;
                 return normalize_hash(h);
             }
@@ -359,6 +359,17 @@ mod tests {
         assert_eq!(parse_feed(&torznab(), None, &xml(item("A").repeat(MAX_ITEMS + 50))).unwrap().releases.len(), MAX_ITEMS);
         assert!(parse_feed(&torznab(), None, &xml(item(&"長".repeat(MAX_TITLE + 1)))).unwrap().releases.is_empty());
         assert!(parse_feed(&torznab(), None, &xml("<x/>".repeat(MAX_NODES as usize + 1))).is_err());
+    }
+
+    #[test]
+    fn hybrid_magnets_use_the_v1_hash_in_either_order() {
+        let v1 = format!("xt=urn:btih:{HASH}");
+        let v2 = format!("xt=urn:btmh:1220{}", "ab".repeat(32));
+        for link in [format!("magnet:?{v1}&{v2}"), format!("magnet:?{v2}&{v1}")] {
+            assert!(is_magnet(&link));
+            assert_eq!(info_hash_of(&link).as_deref(), Some(HASH));
+        }
+        assert!(!is_magnet(&format!("magnet:?{v2}")));
     }
 
     #[test]

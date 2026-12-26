@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeftIcon, CheckIcon, FolderPlusIcon, PlayIcon, SearchIcon } from "lucide-react";
 import { PlanCard } from "@/components/plan-card";
 import { Badge } from "@/components/ui/badge";
@@ -105,8 +105,10 @@ export function WorkPage({
       const r = await f();
       if (typeof r === "string") setMsg(r);
       else if (ok) setMsg(ok);
+      return true;
     } catch (e) {
       setMsg(errorText(e));
+      return false;
     } finally {
       setBusy(false);
       load();
@@ -171,7 +173,10 @@ export function WorkPage({
               variant="ghost"
               disabled={locked}
               onClick={() => {
-                if (window.confirm("從書架移除這部作品？（本機紀錄會一起刪掉，Trakt 不受影響）")) run(() => api.removeWork(w.id)).then(() => go({ page: "shelf" }));
+                if (!window.confirm("從書架移除這部作品？（本機紀錄會一起刪掉，Trakt 不受影響）")) return;
+                run(() => api.removeWork(w.id)).then((removed) => {
+                  if (removed) go({ page: "shelf" });
+                });
               }}
             >
               從書架移除
@@ -196,7 +201,7 @@ export function WorkPage({
         />
       ))}
 
-      <MappingCard detail={d} busy={locked} run={run} />
+      <MappingCard key={w.id} detail={d} busy={locked} run={run} />
 
       <Card>
         <CardHeader>
@@ -373,6 +378,19 @@ function MappingCard({ detail, busy, run }: { detail: WorkDetail; busy: boolean;
   const m = detail.mapping;
   const [query, setQuery] = useState(w.name);
   const [results, setResults] = useState<Candidate[] | null>(null);
+  const searchId = useRef(0);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const search = async () => {
+    const id = ++searchId.current;
+    setSearchError(null);
+    setResults([]);
+    try {
+      const matches = await api.traktSearch(query);
+      if (id === searchId.current) setResults(matches);
+    } catch (e) {
+      if (id === searchId.current) setSearchError(errorText(e));
+    }
+  };
   const [season, setSeason] = useState(m?.season ?? 1);
   const [start, setStart] = useState(m?.episode_start ?? 1);
   const status = m ? MAP_STATUS[m.status] : null;
@@ -419,11 +437,17 @@ function MappingCard({ detail, busy, run }: { detail: WorkDetail; busy: boolean;
           <summary className="cursor-pointer text-muted-foreground">手動指定 Trakt 條目</summary>
           <div className="mt-2 flex flex-col gap-2">
             <div className="flex gap-2">
-              <Input value={query} onChange={(e) => setQuery(e.target.value)} />
-              <Button size="sm" variant="outline" disabled={busy || !query} onClick={() => api.traktSearch(query).then(setResults).catch((e) => run(() => Promise.reject(e)))}>
+              <Input value={query} onChange={(e) => {
+                searchId.current++;
+                setQuery(e.target.value);
+                setResults([]);
+                setSearchError(null);
+              }} />
+              <Button size="sm" variant="outline" disabled={busy || !query} onClick={search}>
                 <SearchIcon /> 搜尋 Trakt
               </Button>
             </div>
+            {searchError && <p role="alert" className="text-destructive">{searchError}</p>}
             <div className="flex items-center gap-2">
               季
               <Input className="w-20" type="number" min={0} value={season} onChange={(e) => setSeason(Number(e.target.value))} />

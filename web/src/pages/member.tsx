@@ -47,11 +47,12 @@ export function MemberPage() {
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<Tab>("calendar");
   const [msg, setMsg] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [operations, setOperations] = useState(0);
+  const busy = operations > 0;
   const [loggingIn, setLoggingIn] = useState(false);
   const [cal, setCal] = useState<MemberCalendar | null>(null);
   const [calError, setCalError] = useState<string | null>(null);
-  const [start, setStart] = useState(() => localDate(new Date()));
+  const start = useRef(localDate(new Date()));
   const [view, setView] = useState<PicksView | null>(null);
   const [quota, setQuota] = useState<Quota | null>(null);
   const [card, setCard] = useState<PickCard | null>(null);
@@ -165,17 +166,19 @@ export function MemberPage() {
     const n = ++calSeq.current;
     const g = gen.current;
     const current = () => n === calSeq.current && g === gen.current;
-    setBusy(true);
+    setOperations((n) => n + 1);
     setCalError(null);
     memberApi
       .calendar(from, 7, refresh)
       .then((c) => {
-        if (current()) setCal(c);
+        if (!current()) return;
+        start.current = c.start;
+        setCal(c);
       })
       .catch((e) => {
         if (current()) setCalError(errorText(e));
       })
-      .finally(() => setBusy(false));
+      .finally(() => setOperations((n) => n - 1));
   }, []);
   /** The picks view, asked now: its answer is dropped if another identity is shown by then. */
   const askPicks = useCallback(() => {
@@ -192,11 +195,11 @@ export function MemberPage() {
     );
   }, [takeView]);
   const loadPicks = useCallback(() => {
-    setBusy(true);
+    setOperations((n) => n + 1);
     setPicksError(null);
     askPicks()
       .catch((e) => setPicksError(errorText(e)))
-      .finally(() => setBusy(false));
+      .finally(() => setOperations((n) => n - 1));
   }, [askPicks]);
   const loadQueue = useCallback(() => {
     const g = gen.current;
@@ -212,8 +215,8 @@ export function MemberPage() {
   const loggedIn = status?.logged_in === true && status.admin_base !== null;
   const who = status ? identityKey(status) : null;
   useEffect(() => {
-    if (loggedIn && tab === "calendar") loadCalendar(start, false);
-  }, [loggedIn, tab, start, who, loadCalendar]);
+    if (loggedIn && tab === "calendar") loadCalendar(start.current, false);
+  }, [loggedIn, tab, who, loadCalendar]);
   useEffect(() => {
     if (loggedIn && tab === "picks" && !view) loadPicks();
   }, [loggedIn, tab, view, who, loadPicks]);
@@ -228,7 +231,7 @@ export function MemberPage() {
   }, [loggedIn, tab, loadQueue]);
 
   const run = async (f: () => Promise<unknown>, ok?: string) => {
-    setBusy(true);
+    setOperations((n) => n + 1);
     setMsg(null);
     try {
       const r = await f();
@@ -237,7 +240,7 @@ export function MemberPage() {
     } catch (e) {
       setMsg(errorText(e));
     } finally {
-      setBusy(false);
+      setOperations((n) => n - 1);
     }
   };
 
@@ -245,7 +248,7 @@ export function MemberPage() {
   const draw = (filters: DrawFilters) => {
     const g = gen.current;
     const ticket = ++tickets.current;
-    setBusy(true);
+    setOperations((n) => n + 1);
     setPicksError(null);
     memberApi
       .draw(filters)
@@ -258,7 +261,7 @@ export function MemberPage() {
       .catch((e) => {
         if (g === gen.current) setPicksError(errorText(e));
       })
-      .finally(() => setBusy(false));
+      .finally(() => setOperations((n) => n - 1));
   };
 
   if (!status) return <p className="text-sm text-muted-foreground">{loading ? "讀取中…" : msg ?? "讀不到會員狀態"}</p>;
@@ -353,13 +356,11 @@ export function MemberPage() {
                   cal={cal}
                   error={calError}
                   busy={busy}
-                  onLoad={(from, refresh) => loadCalendar(from, refresh)}
-                  onShift={(days) => {
-                    setStart((s) => shiftDate(s, days));
-                  }}
+                  onLoad={loadCalendar}
+                  onShift={(days) => loadCalendar(shiftDate(start.current, days), false)}
                 />
               )}
-              {tab === "picks" && <MemberPicks view={view} quota={quota} card={card} error={picksError} busy={busy} onDraw={draw} onRefresh={loadPicks} />}
+              {tab === "picks" && <MemberPicks view={view} quota={quota} card={card} error={picksError} busy={busy} sending={sending} onDraw={draw} onRefresh={loadPicks} />}
               {tab === "watches" && (
                 <MemberWatches
                   queue={status.queue}

@@ -41,15 +41,20 @@ function FolderWorkSelect({ titles, workId, disabled, onChange }: FolderWorkSele
 
 export function LibraryPage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted) => void }) {
   const [folders, setFolders] = useState<FolderView[] | null>(null);
-  const [works, setWorks] = useState<ShelfItem[]>([]);
-  const titles = useMemo(() => new Map(works.map(({ work }) => [work.id, workTitle(work)])), [works]);
+  const [works, setWorks] = useState<ShelfItem[] | null>(null);
+  const [shelfError, setShelfError] = useState<string | null>(null);
+  const titles = useMemo(() => new Map(works?.map(({ work }) => [work.id, workTitle(work)])), [works]);
   const [msg, setMsg] = useState<string | null>(null);
   // folders and playback cannot change while Trakt is being written to
   const sending = useSending();
 
   const load = () => {
     api.folders().then(setFolders).catch((e) => setMsg(errorText(e)));
-    api.shelf().then(setWorks).catch(() => undefined);
+    setShelfError(null);
+    api.shelf().then(setWorks).catch((e) => {
+      setWorks(null);
+      setShelfError(errorText(e));
+    });
   };
   useEffect(load, []);
 
@@ -86,6 +91,12 @@ export function LibraryPage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted)
       </div>
       <p className="text-xs text-muted-foreground">一個資料夾對應書架上的一部作品；檔名用原型的解析器認集數。播放在上方的「正在播放」分頁裡（mpv 嵌在 app 視窗內），停止時記住看到哪裡。</p>
       {msg && <p className="text-sm">{msg}</p>}
+      {shelfError !== null && (
+        <div role="alert" className="flex items-center gap-3 text-sm">
+          讀不到書架：{shelfError}
+          <Button variant="outline" size="sm" onClick={load}>再試一次</Button>
+        </div>
+      )}
       {folders?.length === 0 && <p className="text-sm text-muted-foreground">還沒有資料夾。</p>}
       {folders?.map((fv) => (
         <Card key={fv.folder.id}>
@@ -98,12 +109,14 @@ export function LibraryPage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted)
             <div className="flex flex-wrap items-center gap-2">
               <label className="flex items-center gap-2">
                 屬於
-                <FolderWorkSelect
-                  titles={titles}
-                  disabled={sending}
-                  workId={fv.folder.work_id}
-                  onChange={(workId) => run(() => api.setFolderWork(fv.folder.id, workId))}
-                />
+                {works ? (
+                  <FolderWorkSelect
+                    titles={titles}
+                    disabled={sending}
+                    workId={fv.folder.work_id}
+                    onChange={(workId) => run(() => api.setFolderWork(fv.folder.id, workId))}
+                  />
+                ) : shelfError === null ? "書架讀取中…" : "書架暫時無法使用"}
               </label>
               <Button size="sm" variant="outline" disabled={sending} onClick={() => run(async () => setMsg(`重新掃描完成。${scanMessage(await api.rescanFolder(fv.folder.id))}`))}>
                 <RefreshCwIcon /> 重新掃描

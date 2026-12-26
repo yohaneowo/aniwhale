@@ -291,6 +291,17 @@ pub fn set_bt_progress(db: &Db, id: i64, have: u64, uploaded: u64) -> Result<()>
     Ok(())
 }
 
+/// A delayed poll may arrive after the journal has finalized the download,
+/// or even after another play has acquired the same item.
+pub fn set_play_progress(db: &Db, token: &str, have: u64, uploaded: u64) -> Result<()> {
+    db.conn.execute(
+        "UPDATE bt_items SET have_bytes = ?2, uploaded_bytes = MAX(uploaded_bytes, ?3)
+         WHERE id = (SELECT item_id FROM bt_plays WHERE token = ?1) AND state = 'running'",
+        params![token, have as i64, uploaded as i64],
+    )?;
+    Ok(())
+}
+
 pub fn set_bt_media_key(db: &Db, id: i64, key: &str) -> Result<()> {
     db.conn.execute("UPDATE bt_items SET media_key = ?2 WHERE id = ?1", params![id, key])?;
     Ok(())
@@ -317,12 +328,16 @@ pub fn remove_cache_dir(cache_root: &Path, dir: &Path) -> Result<()> {
     cache_dir(cache_root, dir)?;
     fs_safe::check_tree(cache_root)?;
     if let Some(t) = dir.file_name().and_then(|n| saved_torrent_path(cache_root, &n.to_string_lossy())) {
-        let _ = std::fs::remove_file(t);
+        removal_result(&t, std::fs::remove_file(&t))?;
     }
-    if std::fs::symlink_metadata(dir).is_err() {
-        return Ok(());
+    removal_result(dir, std::fs::remove_dir_all(dir))
+}
+
+fn removal_result(path: &Path, result: std::io::Result<()>) -> Result<()> {
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result.with_context(|| format!("刪不掉 {}", path.display())),
     }
-    std::fs::remove_dir_all(dir).with_context(|| format!("刪不掉 {}", dir.display()))
 }
 
 /// Delete one file of a cache folder (`rel` as stored, checked).
@@ -331,9 +346,10 @@ pub fn remove_cache_file(cache_root: &Path, dir: &Path, rel: &str) -> Result<()>
     let p = fs_safe::join_checked(dir, rel)?;
     fs_safe::check_tree(cache_root)?;
     match std::fs::symlink_metadata(&p) {
-        Err(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
         Ok(m) if !m.is_file() => bail!("{} 不是檔案，不刪", p.display()),
-        Ok(_) => std::fs::remove_file(&p).with_context(|| format!("刪不掉 {}", p.display())),
+        Ok(_) => removal_result(&p, std::fs::remove_file(&p)),
     }
 }
 
@@ -419,9 +435,13 @@ pub fn empty_trash(db: &Db, cache_root: &Path) -> Result<(usize, usize)> {
             None => db.conn.query_row("SELECT 1 FROM bt_items WHERE dir = ?1 LIMIT 1", [&dir], |_| Ok(())).optional()?.is_some(),
             Some(fi) => db.conn.query_row("SELECT 1 FROM bt_items WHERE dir = ?1 AND file_index = ?2 LIMIT 1", params![dir, fi], |_| Ok(())).optional()?.is_some(),
         };
-        if used || leased(db, &dir)? {
+        if used {
             // someone's files again: nothing to remove
             db.conn.execute("DELETE FROM cache_trash WHERE id = ?1", [tid])?;
+            continue;
+        }
+        if leased(db, &dir)? {
+            pending += 1;
             continue;
         }
         let r = match &file {
@@ -693,6 +713,7 @@ pub fn save_danmaku_match(
         "INSERT INTO danmaku(media_key, file_name, source, state, episode_id, anime_title, episode_title, candidates_json, shift_sec, error, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT(media_key) DO UPDATE SET file_name = excluded.file_name, source = excluded.source, state = excluded.state,
+           comment_count = CASE WHEN source = excluded.source AND episode_id IS excluded.episode_id THEN comment_count END,
            episode_id = excluded.episode_id, anime_title = excluded.anime_title, episode_title = excluded.episode_title,
            candidates_json = excluded.candidates_json, shift_sec = excluded.shift_sec, error = excluded.error, updated_at = excluded.updated_at",
         params![key, file_name, source, state.as_str(), episode_id, anime, ep_title, candidates.to_string(), shift, error, now()],
@@ -705,13 +726,19 @@ pub fn set_danmaku_count(db: &Db, key: &str, n: u32) -> Result<()> {
     Ok(())
 }
 
+/// A match can change while its comments are being fetched.
+pub(crate) fn set_matched_count(db: &Db, key: &str, source: &str, episode: &str, n: u32) -> Result<()> {
+    db.conn.execute("UPDATE danmaku SET comment_count = ?4 WHERE media_key = ?1 AND source = ?2 AND episode_id = ?3", params![key, source, episode, n])?;
+    Ok(())
+}
+
 /// The owner's time offset for one video (seconds, ±600 at most).
 pub fn set_danmaku_offset(db: &Db, key: &str, offset: f64) -> Result<f64> {
     if !offset.is_finite() {
         bail!("偏移要是數字");
     }
     let o = (offset.clamp(-600.0, 600.0) * 10.0).round() / 10.0;
-    let n = db.conn.execute("UPDATE danmaku SET offset_sec = ?2, updated_at = ?3 WHERE media_key = ?1", params![key, o, now()])?;
+    let n = db.conn.execute("UPDATE danmaku SET offset_sec = ?2 WHERE media_key = ?1", params![key, o])?;
     if n != 1 {
         bail!("這個影片還沒有彈幕資料");
     }
@@ -719,7 +746,7 @@ pub fn set_danmaku_offset(db: &Db, key: &str, offset: f64) -> Result<f64> {
 }
 
 pub fn set_danmaku_enabled(db: &Db, key: &str, on: bool) -> Result<()> {
-    let n = db.conn.execute("UPDATE danmaku SET enabled = ?2, updated_at = ?3 WHERE media_key = ?1", params![key, on as i64, now()])?;
+    let n = db.conn.execute("UPDATE danmaku SET enabled = ?2 WHERE media_key = ?1", params![key, on as i64])?;
     if n != 1 {
         bail!("這個影片還沒有彈幕資料");
     }
@@ -887,6 +914,51 @@ mod tests {
 
     const H: &str = "02767050e0be2fd4db9a2ad6c12416ac806ed6ed";
 
+    #[test]
+    fn a_late_poll_cannot_overwrite_the_next_play() {
+        let (_tmp, db, w, root) = cache_world();
+        let item = cached(&db, &root, w, 1, "a", H, 0, "a.mkv");
+        let old = bt_begin_play(&db, &item, PlaySource::Bt).unwrap();
+        set_bt_state(&db, item.id, BtState::Running, None).unwrap();
+        set_play_progress(&db, &old, 3, 4).unwrap();
+        assert_eq!(bt_item(&db, item.id).unwrap().have_bytes, 3);
+        bt_cancel_play(&db, &old).unwrap();
+        let next = bt_begin_play(&db, &item, PlaySource::Bt).unwrap();
+        set_play_progress(&db, &next, 5, 6).unwrap();
+        set_play_progress(&db, &old, 2, 9).unwrap();
+        let row = bt_item(&db, item.id).unwrap();
+        assert_eq!((row.have_bytes, row.uploaded_bytes), (5, 6));
+    }
+
+    #[test]
+    fn a_sibling_lease_only_defers_file_removal() {
+        let (_tmp, db, w, root) = cache_world();
+        let item = cached(&db, &root, w, 2, "b", H, 1, "b.mkv");
+        let file = Path::new(&item.dir).join("a.mkv");
+        std::fs::write(&file, b"a").unwrap();
+        db.conn.execute("INSERT INTO cache_trash(dir, file, file_index, added_at) VALUES (?1, 'a.mkv', 0, 'n')", [&item.dir]).unwrap();
+        let token = bt_begin_play(&db, &item, PlaySource::Cache).unwrap();
+        assert_eq!(empty_trash(&db, &root).unwrap(), (0, 1));
+        assert!(file.exists());
+        bt_cancel_play(&db, &token).unwrap();
+        assert_eq!(empty_trash(&db, &root).unwrap(), (1, 0));
+        assert!(!file.exists());
+        assert!(item.file_path().unwrap().exists());
+    }
+
+    #[test]
+    fn a_failed_torrent_unlink_keeps_the_retry() {
+        let (_tmp, db, w, root) = cache_world();
+        let item = cached(&db, &root, w, 1, "a", H, 0, "a.mkv");
+        let torrent = saved_torrent_path(&root, H).unwrap();
+        std::fs::create_dir(&torrent).unwrap();
+        assert_eq!(delete_cache_item(&db, &root, item.id).unwrap().pending, 1);
+        std::fs::remove_dir(&torrent).unwrap();
+        std::fs::write(&torrent, b"torrent").unwrap();
+        assert_eq!(empty_trash(&db, &root).unwrap(), (1, 0));
+        assert!(!torrent.exists() && !Path::new(&item.dir).exists());
+    }
+
     /// H07: the same torrent from two links is one folder. Deleting one item
     /// keeps the files the other still shows; deleting the last one removes them.
     #[test]
@@ -1012,8 +1084,15 @@ mod tests {
         assert_eq!(set_danmaku_offset(&db, &k, 9999.0).unwrap(), 600.0, "clamped");
         set_danmaku_offset(&db, &k, -0.5).unwrap();
         set_danmaku_enabled(&db, &k, false).unwrap();
+        set_danmaku_count(&db, &k, 42).unwrap();
         save_danmaku_match(&db, &k, "f", "site:x", DanmakuState::Matched, Some(("ep-2", "A", "第2话", 0.0)), &serde_json::json!([]), None).unwrap();
         let r = danmaku(&db, &k).unwrap().unwrap();
+        assert_eq!(r.comment_count, None);
+        set_danmaku_count(&db, &k, 7).unwrap();
+        for (source, expected) in [("site:x", Some(7)), ("site:y", None)] {
+            save_danmaku_match(&db, &k, "f", source, DanmakuState::Matched, Some(("ep-2", "A", "第2话", 0.0)), &serde_json::json!([]), None).unwrap();
+            assert_eq!(danmaku(&db, &k).unwrap().unwrap().comment_count, expected);
+        }
         assert_eq!((r.episode_id.as_deref(), r.offset_sec, r.enabled), (Some("ep-2"), -0.5, false));
     }
 

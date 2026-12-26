@@ -324,14 +324,16 @@ fn check_one<C: Catalog + ?Sized>(catalog: &C, c: &Candidate, sdate: Option<Naiv
         return Ok(Some((p, Sure::Several, format!("{} 都有在 {d} ±{EP_TOLERANCE_DAYS} 天內播出的集，同一部作品裡有不只一季符合，要你選", list.join("、")))));
     }
     // the 45-day fallbacks keep every season that fits, too (3H4)
-    let several = |fits: &[(u32, i64)]| -> String {
+    let several = |mut placement: Placement, fits: &[(u32, i64)]| {
+        placement.season = fits.iter().min_by_key(|(_, off)| *off).map(|(n, _)| *n);
         let list: Vec<String> = fits.iter().map(|(n, off)| format!("S{n}（相差 {off} 天）")).collect();
-        format!("{} 都在 {d} 前後 {SEASON_TOLERANCE_DAYS} 天內開播且集數相近，同一部作品裡有不只一季符合，要你選", list.join("、"))
+        let reason = format!("{} 都在 {d} 前後 {SEASON_TOLERANCE_DAYS} 天內開播且集數相近，同一部作品裡有不只一季符合，要你選", list.join("、"));
+        (placement, Sure::Several, reason)
     };
     if let (Some((0, e)), true) = (hit, tv) {
         let fits = seasons_fitting(&seasons, d, eps, 1);
         if fits.len() > 1 {
-            return Ok(Some((p, Sure::Several, several(&fits))));
+            return Ok(Some(several(p, &fits)));
         }
         if let Some((s, off)) = locate_season(&seasons, d, eps, 1) {
             p.season = Some(s);
@@ -345,7 +347,7 @@ fn check_one<C: Catalog + ?Sized>(catalog: &C, c: &Candidate, sdate: Option<Naiv
     }
     let fits = seasons_fitting(&seasons, d, eps, 0);
     if fits.len() > 1 {
-        return Ok(Some((p, Sure::Several, several(&fits))));
+        return Ok(Some(several(p, &fits)));
     }
     if let Some((s, off)) = locate_season(&seasons, d, eps, 0) {
         p.season = Some(s);
@@ -842,6 +844,20 @@ mod tests {
         let (p, ok, _) = check(&fake, &c, Some(d), Some(12), false).unwrap().unwrap();
         assert!(ok);
         assert_eq!((p.season, p.episode_start), (Some(0), Some(1)));
+    }
+
+    #[test]
+    fn ambiguous_premieres_suggest_a_fitting_season_even_with_a_special() {
+        for special in [false, true] {
+            let mut seasons = vec![weekly(3, "2026-04-21", 12), weekly(2, "2026-04-11", 12)];
+            if special {
+                seasons.push(weekly(0, "2026-04-01", 1));
+            }
+            let fake = Fake { search: HashMap::new(), seasons: HashMap::from([(7, seasons)]) };
+            let (p, sure, _) = check_one(&fake, &show(7, "X", 2026), parse_date("2026-04-01"), Some(12), true).unwrap().unwrap();
+            assert_eq!(sure, Sure::Several);
+            assert_eq!((p.season, p.episode_start), (Some(2), Some(1)));
+        }
     }
 
     #[test]

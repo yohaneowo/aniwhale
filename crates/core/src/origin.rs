@@ -118,13 +118,12 @@ pub fn answer_of_2xx(response: &Value, atom: &Atom) -> Option<Answer> {
     };
     let counts = response.get(key)?.as_object()?;
     let mut shows = None;
-    let mut others = 0u64;
     for (k, v) in counts {
         let n = v.as_u64()?;
         if k == "shows" {
             shows = Some(n);
-        } else {
-            others += n;
+        } else if n != 0 {
+            return None;
         }
     }
     let not_found = response.get("not_found")?.as_object()?;
@@ -132,12 +131,21 @@ pub fn answer_of_2xx(response: &Value, atom: &Atom) -> Option<Answer> {
     for v in not_found.values() {
         missing += v.as_array()?.len();
     }
-    let missing_shows = not_found.get("shows")?.as_array()?.len();
-    match (shows?, others, missing) {
-        (1, 0, 0) => Some(Answer::Applied),
-        (0, 0, m) if m > 0 && missing_shows == m => Some(Answer::NotApplied),
+    let missing_shows = not_found.get("shows")?.as_array()?;
+    match (shows?, missing, missing_shows.as_slice()) {
+        (1, 0, []) => Some(Answer::Applied),
+        (0, 1, [show]) if show["ids"]["trakt"].as_u64().is_some_and(|id| id != 0) => Some(Answer::NotApplied),
         _ => None,
     }
+}
+
+/// Only settle a rejection when the one missing show is the submitted show.
+pub(crate) fn answer_of_2xx_for_show(response: &Value, atom: &Atom, show_id: u64) -> Option<Answer> {
+    let answer = answer_of_2xx(response, atom)?;
+    if answer == Answer::NotApplied && response["not_found"]["shows"][0]["ids"]["trakt"].as_u64() != Some(show_id) {
+        return None;
+    }
+    Some(answer)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -385,6 +393,18 @@ mod tests {
             assert_eq!(answer_of_2xx(&unreadable, atom), None, "{unreadable}");
         }
         assert_eq!(answer_of_2xx(&json!({"added": counts(json!(1)), "not_found": nf(json!([]))}), &Atom::SeasonRating { season: 1, value: 8 }), None);
+    }
+
+    #[test]
+    fn rejection_must_identify_only_the_submitted_show() {
+        let set = Atom::ShowRating { value: 8 };
+        let missing = |shows: Value| json!({"added":{"shows":0}, "not_found":{"shows":shows}});
+        let one = missing(json!([{"ids":{"trakt":5}}]));
+        assert_eq!(answer_of_2xx_for_show(&one, &set, 5), Some(Answer::NotApplied));
+        assert_eq!(answer_of_2xx_for_show(&one, &set, 6), None);
+        for shows in [json!([null]), json!([{}]), json!([{"ids":{"trakt":5}}, {"ids":{"trakt":6}}])] {
+            assert_eq!(answer_of_2xx_for_show(&missing(shows), &set, 5), None);
+        }
     }
 
     /// Every arrow of the diagram above, each by its own request.

@@ -38,17 +38,16 @@ struct FakeSocket {
 
 impl AsyncWrite for FakeSocket {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
-        let now = self.t0.elapsed().as_secs_f64();
         if let Some((a, b)) = self.stall {
+            let now = self.t0.elapsed().as_secs_f64();
             if now >= a && now < b {
                 let wake = self.t0 + Duration::from_secs_f64(b);
                 let t = self.timer.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(wake.into())));
-                let _ = t.as_mut().poll(cx);
-                return Poll::Pending;
+                std::task::ready!(t.as_mut().poll(cx));
             }
         }
         let n = buf.len().min(4096);
-        self.took.lock().unwrap().push((now, n as u64));
+        self.took.lock().unwrap().push((self.t0.elapsed().as_secs_f64(), n as u64));
         Poll::Ready(Ok(n))
     }
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -57,6 +56,15 @@ impl AsyncWrite for FakeSocket {
     fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Poll::Ready(Ok(()))
     }
+}
+
+#[tokio::test]
+async fn a_stall_timer_already_ready_on_poll_allows_the_write() {
+    // Model a deadline that passed between sampling the stall and polling the timer.
+    let timer = tokio::time::sleep_until(tokio::time::Instant::now() - Duration::from_secs(1));
+    let mut socket = FakeSocket { t0: Instant::now(), stall: Some((0.0, 60.0)), took: Arc::default(), timer: Some(Box::pin(timer)) };
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    assert!(matches!(Pin::new(&mut socket).poll_write(&mut cx, &[1]), Poll::Ready(Ok(1))));
 }
 
 /// Three peers (two of one torrent, one of another) share the session's
@@ -336,6 +344,7 @@ fn r3_03_writers_held_up_after_their_tokens_never_land_in_one_second() {
     let (at, worst) = worst_window(&took, 1.0);
     let after: u64 = took.iter().filter(|(t, _)| *t >= 2.0 && *t < 3.0).map(|(_, b)| b).sum();
     println!("{{\"writers\":12,\"worst_second\":{worst},\"at_s\":{at:.2},\"second_after_the_release\":{after},\"cap\":{CAP}}}");
+    assert!(took.iter().any(|&(t, bytes)| t >= release.duration_since(t0).as_secs_f64() && bytes > 0), "writers sent data after release");
     assert!(worst <= CAP, "the second from {at:.2} s: {worst} B > {CAP} B");
 }
 

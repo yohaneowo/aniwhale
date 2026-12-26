@@ -295,6 +295,6 @@ vec4 hook() {
     float c0 = conv2d_last_tf_tex((vec2(0.5) - f0) * conv2d_last_tf_pt + conv2d_last_tf_pos)[i0.y * 2 + i0.x];
     float c1 = c0;
     float c2 = c1;
-    float c3 = c2;
-    return vec4(c0, c1, c2, c3) + MAIN_tex(MAIN_pos);
+    // AniWhale: the residual corrects RGB only.
+    return vec4(c0, c1, c2, 0.0) + MAIN_tex(MAIN_pos);
 }

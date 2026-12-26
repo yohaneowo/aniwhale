@@ -332,9 +332,10 @@ fn new_high_3_an_older_read_back_cannot_end_the_work_a_newer_one_added() {
 fn model_a_preview_of_a_unit_the_planner_does_not_rate_keeps_the_debt() {
     let w = world();
     let fake = &w.fake;
-    fake.add_show(991, vec![(1, weekly("2026-11-01", 12)), (2, weekly("2020-01-06", 12))]);
+    let premiere = (chrono::Utc::now().date_naive() - chrono::Duration::weeks(4)).to_string();
+    fake.add_show(991, vec![(1, weekly(&premiere, 12)), (2, weekly("2020-01-06", 12))]);
     fake.st.lock().unwrap().show_ratings.insert(991, 5);
-    let s1 = w.work(9911, 12, "2026-11-01");
+    let s1 = w.work(9911, 12, &premiere);
     w.map(s1, 991, 1, 1);
     let s2 = w.work(9912, 12, "2020-01-06");
     w.map(s2, 991, 2, 1);

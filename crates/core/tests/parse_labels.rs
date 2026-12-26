@@ -84,13 +84,18 @@ fn blind_set() {
     assert_eq!(score("blind-sample.json", "blind-labels.tsv", |_| true), (60, 60, 60, 60));
 }
 
-fn pairs(name: &str) -> (usize, usize, usize, usize) {
+fn pairs(name: &str) -> ((usize, usize, usize, usize), Vec<String>) {
     let v: Value = serde_json::from_str(&fixture(name)).unwrap();
     let (mut neg, mut fm, mut pos, mut miss) = (0, 0, 0, 0);
+    let mut errors = vec![];
     for c in v["pairs"].as_array().unwrap() {
         let subj: Subject = serde_json::from_value(c["subject"].clone()).unwrap();
         let got = matches_subject(&parse(c["candidate"].as_str().unwrap()), &subj);
-        if c["should_match"].as_bool().unwrap() {
+        let expected = c["should_match"].as_bool().unwrap();
+        if got != expected {
+            errors.push(c["id"].as_str().unwrap().to_owned());
+        }
+        if expected {
             pos += 1;
             miss += (!got) as usize;
         } else {
@@ -98,15 +103,18 @@ fn pairs(name: &str) -> (usize, usize, usize, usize) {
             fm += got as usize;
         }
     }
-    (neg, fm, pos, miss)
+    errors.sort_unstable();
+    ((neg, fm, pos, miss), errors)
 }
 
 #[test]
 fn near_duplicate_pairs() {
     // same numbers as proto/parse/out/pairs*-summary.json
-    assert_eq!(pairs("pairs.json"), (30, 1, 15, 2), "without Bangumi year");
-    let (neg, fm, _, _) = pairs("pairs-with-year.json");
-    assert_eq!((neg, fm), (30, 0), "with Bangumi year");
-    let (neg, fm, _, _) = pairs("pairs-fresh.json");
-    assert_eq!((neg, fm), (14, 2), "known: 銀魂° and 頭文字D 第五部 still merge (prototype report §4)");
+    assert_eq!(pairs("pairs.json").0, (30, 1, 15, 2), "without Bangumi year");
+    let (counts, misses) = pairs("pairs-with-year.json");
+    assert_eq!(counts, (30, 0, 15, 2), "with Bangumi year");
+    assert_eq!(misses, ["P03", "P10"]);
+    let (counts, false_merges) = pairs("pairs-fresh.json");
+    assert_eq!(counts, (14, 2, 6, 0), "fresh pairs");
+    assert_eq!(false_merges, ["FN06", "FN14"], "known: 銀魂° and 頭文字D 第五部 still merge (prototype report §4)");
 }

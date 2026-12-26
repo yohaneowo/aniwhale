@@ -86,5 +86,5 @@ vec4 hook() {
 	
 	//This trick is only possible if the inverse Y->RGB matrix has 1 for every row... (which is the case for BT.709)
 	//Otherwise we would need to convert RGB to YUV, modify Y then convert back to RGB.
-    return HOOKED_tex(HOOKED_pos) - (current_luma - new_luma); 
+    return HOOKED_tex(HOOKED_pos) - vec4(vec3(current_luma - new_luma), 0.0);
 }

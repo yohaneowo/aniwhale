@@ -50,8 +50,17 @@ describe("viewRect", () => {
     expect(sameRect(a, { ...a, w: 5 })).toBe(false);
     expect(sameRect(null, null)).toBe(true);
     expect(sameRect(a, null)).toBe(false);
-    const next = viewSequence();
+    const next = viewSequence(() => 0);
     expect([next(), next(), next()]).toEqual([1, 2, 3]);
+  });
+
+  it("starts a reloaded document after the last layout and hide from the old one", () => {
+    const before = viewSequence(() => 1_800_000_000_000);
+    before();
+    const hide = before();
+    const after = viewSequence(() => 1_800_000_000_001);
+    expect(after()).toBeGreaterThan(hide);
+    expect(Number.isSafeInteger(after())).toBe(true);
   });
 });
 

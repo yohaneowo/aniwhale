@@ -11,86 +11,21 @@
 //! 3. 「重新比對」 on the work page and in the bar while playing: asks at
 //!    once, refused while Trakt is written to, once per video in 10 s.
 
+use crate::danmaku_fix_tests::{start_proxy, LocalPlayer, Proxy};
 use crate::media_cmds;
 use crate::plays;
 use crate::state::AppState;
 use crate::testkit::{self, wait};
-use anime_core::danmaku::{self, site};
+use anime_core::danmaku;
 use anime_core::db::Db;
 use anime_core::gate;
 use anime_core::media::{self, DanmakuState};
 use anime_core::store::{self, NewWork};
-use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const TEST_TOKEN: &str = "ydtest_0123456789abcdef";
-
-/// The match requests the stand-in got (JSON bodies), and what it answers.
-#[derive(Clone)]
-pub(crate) struct Proxy {
-    matches: Arc<Mutex<Vec<serde_json::Value>>>,
-    found: Arc<Mutex<bool>>,
-}
-
-impl Proxy {
-    fn asked(&self) -> usize {
-        self.matches.lock().unwrap().len()
-    }
-    fn last(&self) -> serde_json::Value {
-        self.matches.lock().unwrap().last().cloned().unwrap()
-    }
-    /// from now on: one exact match (true) or nothing (false)
-    pub(crate) fn finds(&self, yes: bool) {
-        *self.found.lock().unwrap() = yes;
-    }
-}
-
-/// The website's danmaku proxy on 127.0.0.1, used by the app with a test token.
 pub(crate) fn use_proxy(st: &AppState, db: &Db) -> Proxy {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
-    let p = Proxy { matches: Arc::default(), found: Arc::default() };
-    let q = p.clone();
-    std::thread::spawn(move || {
-        for s in l.incoming().flatten() {
-            let mut r = BufReader::new(s);
-            let mut first = String::new();
-            let _ = r.read_line(&mut first);
-            let mut len = 0usize;
-            loop {
-                let mut h = String::new();
-                if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
-                    break;
-                }
-                if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
-                    len = v.trim().parse().unwrap_or(0);
-                }
-            }
-            let mut body = vec![0u8; len];
-            let _ = r.read_exact(&mut body);
-            let answer = if first.starts_with("POST /api/danmaku/match") {
-                q.matches.lock().unwrap().push(serde_json::from_slice(&body).unwrap_or_default());
-                if *q.found.lock().unwrap() {
-                    serde_json::json!({"provider": "dandanplay", "isMatched": true, "matches": [{"episodeId": "123450004", "animeTitle": "テスト", "episodeTitle": "テスト", "shift": 0}]})
-                } else {
-                    serde_json::json!({"provider": "dandanplay", "isMatched": false, "matches": []})
-                }
-            } else if first.starts_with("GET /api/danmaku/comment/123450004") {
-                serde_json::json!({"comments": [{"id": 1, "time": 1.5, "mode": "scroll", "color": 16777215, "text": "hi"}]})
-            } else {
-                serde_json::json!({"error": "notFound"})
-            };
-            let b = answer.to_string();
-            let status = if answer.get("error").is_some() { "404 Not Found" } else { "200 OK" };
-            let mut s = r.into_inner();
-            let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
-        }
-    });
-    db.set_setting(site::S_SITE_BASE, &base).unwrap();
-    site::store_token(st.secrets.as_ref(), &base, TEST_TOKEN).unwrap();
-    p
+    start_proxy(st, db, "123450004", false)
 }
 
 /// A work with Bangumi id 7 and its local file for episode 4 (made-up
@@ -116,6 +51,10 @@ pub(crate) fn looked_up(st: &AppState) -> crate::state::NowPlaying {
     st.now.lock().unwrap().clone().unwrap()
 }
 
+pub(crate) fn wait_loaded(st: &AppState) {
+    wait("mpv finished loading the danmaku", 20.0, || st.now.lock().unwrap().as_ref().is_some_and(|n| n.danmaku_loaded));
+}
+
 // ------------------------------------------------------------------ 1. a request that asks more is sent at once
 
 /// The owner's case: an older version (which sent no Bangumi id) got
@@ -133,6 +72,7 @@ fn p1_an_older_nothing_does_not_hold_back_the_request_with_the_work() {
     // what the older version left: 「沒有」, just now, no record of what it sent
     media::save_danmaku_match(&db, &key, "[G] テスト - 04 [1080p]", "site:dandanplay", DanmakuState::None, None, &serde_json::json!([]), None).unwrap();
     play(&st, &db, file);
+    let local = LocalPlayer(testkit::mpv_for(&path.to_string_lossy()));
     let now = looked_up(&st);
     println!("{{\"asked\":{},\"danmaku\":{:?}}}", proxy.asked(), now.danmaku);
     assert_eq!(proxy.asked(), 1, "the older 「沒有」 held back the request with the Bangumi id");
@@ -140,9 +80,10 @@ fn p1_an_older_nothing_does_not_hold_back_the_request_with_the_work() {
     assert_eq!(proxy.last()["episode"], 4);
     assert_eq!(now.danmaku, "matched", "{:?}", now.danmaku_note);
     assert_eq!(media::danmaku(&db, &key).unwrap().unwrap().state, DanmakuState::Matched);
-    let mpv = testkit::mpv_for(&path.to_string_lossy());
+    let mpv = &local.0;
     mpv.loaded.store(true, std::sync::atomic::Ordering::SeqCst);
-    wait("the danmaku were added to mpv", 20.0, || !mpv.sent("sub-add").is_empty());
+    wait_loaded(&st);
+    assert!(!mpv.sent("sub-add").is_empty());
     plays::end_all_at_exit(&st);
 }
 
@@ -160,37 +101,49 @@ fn p3_recheck_asks_at_once_and_counts_once_in_ten_seconds() {
     let (w, file, path, key) = local_episode(&db, &tmp.path().join("lib"), 2);
     let proxy = use_proxy(&st, &db);
     play(&st, &db, file);
-    assert_eq!(looked_up(&st).danmaku, "none");
+    let local = LocalPlayer(testkit::mpv_for(&path.to_string_lossy()));
+    let now = looked_up(&st);
+    assert_eq!(now.danmaku, "none");
+    assert_eq!(now.bangumi_episode, Some((7, 4)));
     assert_eq!(proxy.asked(), 1);
-    let mpv = testkit::mpv_for(&path.to_string_lossy());
+    let saved = danmaku::last_sent(&db, &key).unwrap().unwrap();
+    assert_eq!((saved.bangumi_id, saved.episode), (Some(7), Some(4)));
+    let mpv = &local.0;
     mpv.loaded.store(true, std::sync::atomic::Ordering::SeqCst);
 
     // the proxy learns the file; a play now would not ask yet (a minute old)
     proxy.finds(true);
-    // the bar: no work given, the playing video's own Bangumi id is used
+    // The bar must prefer the current play to the saved 7/4.
+    st.with_now(now.id, |n| n.bangumi_episode = Some((8, 5)));
     let row = media_cmds::danmaku_recheck_of(&st, &db, &key, None, None).unwrap().unwrap();
     assert_eq!(proxy.asked(), 2, "asked at once");
-    assert_eq!((proxy.last()["bangumiId"].clone(), proxy.last()["episode"].clone()), (serde_json::json!(7), serde_json::json!(4)));
+    assert_eq!(proxy.last()["bangumiId"], 8);
+    assert_eq!(proxy.last()["episode"], 5);
     assert_eq!(row.state, DanmakuState::Matched);
     assert_eq!(st.now.lock().unwrap().as_ref().unwrap().danmaku, "matched");
-    wait("the danmaku were added to what plays", 20.0, || !mpv.sent("sub-add").is_empty());
+    wait_loaded(&st);
+    assert!(!mpv.sent("sub-add").is_empty());
 
     // pressed again at once: counted once
     let e = media_cmds::danmaku_recheck_of(&st, &db, &key, Some(w), Some(4)).unwrap_err();
     assert!(e.contains("秒後再試"), "{e}");
     assert_eq!(proxy.asked(), 2, "a second press within 10 s asks nothing");
-    plays::end_all_at_exit(&st);
 
-    // the work page, after the 10 s: its own work and episode are sent
+    // The work page must override both the play (9/6) and the saved request (8/5).
     std::thread::sleep(Duration::from_secs(danmaku::RECHECK_GAP_SECS));
     proxy.finds(false);
-    let row = media_cmds::danmaku_recheck_of(&st, &db, &key, Some(w), Some(4)).unwrap().unwrap();
+    st.with_now(now.id, |n| n.bangumi_episode = Some((9, 6)));
+    let saved = danmaku::last_sent(&db, &key).unwrap().unwrap();
+    assert_eq!((saved.bangumi_id, saved.episode), (Some(8), Some(5)));
+    let row = media_cmds::danmaku_recheck_of(&st, &db, &key, Some(w), Some(7)).unwrap().unwrap();
     assert_eq!(proxy.asked(), 3);
-    assert_eq!((proxy.last()["bangumiId"].clone(), proxy.last()["episode"].clone()), (serde_json::json!(7), serde_json::json!(4)));
+    assert_eq!(proxy.last()["bangumiId"], 7);
+    assert_eq!(proxy.last()["episode"], 7);
     assert_eq!(row.state, DanmakuState::None, "what the proxy says now");
     // a video never played has nothing to re-match
     assert!(media_cmds::danmaku_recheck_of(&st, &db, "00:1", None, None).is_err());
     assert_eq!(proxy.asked(), 3);
+    plays::end_all_at_exit(&st);
 }
 
 /// 「重新比對」 is refused while Trakt is written to (nothing is asked, the

@@ -256,7 +256,6 @@ impl Http for ModelNet {
                         } else if st.truth == Truth::Clean {
                             st.truth = Truth::Dirty(pre_show);
                         }
-                        st.owed = false;
                     }
                     PostKind::Show { restore: empty, value, truth }
                 }
@@ -298,9 +297,9 @@ fn snapshot(c: &Connection) -> Vec<u8> {
 fn load(c: &mut Connection, bytes: &[u8]) {
     // SAFETY: the buffer is allocated by sqlite3_malloc64, as deserialize requires
     unsafe {
-        let p = rusqlite::ffi::sqlite3_malloc64(bytes.len() as u64) as *mut u8;
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-        let data = rusqlite::serialize::OwnedData::from_raw_nonnull(NonNull::new(p).unwrap(), bytes.len());
+        let p = NonNull::new(rusqlite::ffi::sqlite3_malloc64(bytes.len() as u64).cast::<u8>()).expect("allocate SQLite snapshot");
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.as_ptr(), bytes.len());
+        let data = rusqlite::serialize::OwnedData::from_raw_nonnull(p, bytes.len());
         c.deserialize(DatabaseName::Main, data, false).unwrap();
     }
 }
@@ -366,6 +365,9 @@ struct Preview {
     work: i64,
     m: Mapping,
     version: i64,
+    // Keep the remaining holds separate so the fingerprint can normalize
+    // their identities without losing BeforeRead's private debt marks.
+    remaining: Vec<store::Hold>,
     before: BeforeRead,
     t: TraktState,
 }
@@ -546,7 +548,21 @@ impl Sim {
         let seen: Vec<String> = self.seen.iter().map(|s| ids.iter().position(|i| i == s).map_or("gone".to_string(), |p| p.to_string())).collect();
         let origins: Vec<String> = o.origins.iter().map(|r| format!("{}:{}:{}:{:?}:{:?}:{:?}:{:?}", r.0, r.1, r.2, r.3, r.4, r.5, r.5.as_deref().and_then(applied))).collect();
         let plans: Vec<String> = o.pending_plans.iter().map(|p| format!("{:?}:{}", self.slot_of(p.0), p.1)).collect();
-        let previews: Vec<String> = self.previews.iter().map(|p| format!("{:?}:{}:{:?}:{:?}", self.slot_of(p.work), p.version == self.version(p.work), p.before, p.t)).collect();
+        let previews: Vec<String> = self
+            .previews
+            .iter()
+            .map(|p| {
+                let remaining: Vec<_> = p
+                    .remaining
+                    .iter()
+                    .map(|h| {
+                        let current = ids.iter().position(|id| *id == h.id);
+                        (current, &h.account_id, h.kind, h.trakt_id, &h.item, &h.atom, &h.state, &h.request_id)
+                    })
+                    .collect();
+                format!("{:?}:{}:{:?}:{:?}:{:?}", self.slot_of(p.work), p.version == self.version(p.work), remaining, p.before, p.t)
+            })
+            .collect();
         let st = self.fake.st.lock().unwrap();
         let net = self.net.st.lock().unwrap();
         let raw = format!(
@@ -640,7 +656,7 @@ impl Sim {
             v.push(Action::StaleRelease(i));
         }
         for i in 0..self.previews.len() {
-            if !self.previews[i].before.holds.is_empty() {
+            if !self.previews[i].remaining.is_empty() {
                 v.push(Action::PreviewSettleOne(i));
             }
             v.push(Action::PreviewApply(i));
@@ -674,7 +690,7 @@ impl Sim {
             }
         }
         for i in 0..self.previews.len() {
-            if !self.previews[i].before.holds.is_empty() {
+            if !self.previews[i].remaining.is_empty() {
                 v.push(Action::PreviewSettleOne(i));
             }
             v.push(Action::PreviewApply(i));
@@ -820,21 +836,22 @@ impl Sim {
             Action::PreviewRead(slot) => {
                 let work = self.works[slot].unwrap();
                 if let Some((m, version)) = self.mapping(work) {
-                    let before = store::before_read(&self.db, OWNER, Kind::Show, SHOW).unwrap();
+                    let mut before = store::before_read(&self.db, OWNER, Kind::Show, SHOW).unwrap();
                     if let Ok(t) = self.trakt.trakt_state(&m) {
-                        self.previews.push(Preview { work, m, version, before, t });
+                        let remaining = std::mem::take(&mut before.holds);
+                        self.previews.push(Preview { work, m, version, remaining, before, t });
                     }
                 }
             }
             Action::PreviewSettleOne(i) => {
                 let p = &mut self.previews[i];
-                let rest = std::mem::take(&mut p.before.holds);
-                p.before.holds = vec![rest[0].clone()];
+                p.before.holds.push(p.remaining.remove(0));
                 let _ = store::resolve_holds(&self.db, OWNER, &p.m, &p.t, &p.before);
-                p.before.holds = rest[1..].to_vec();
+                p.before.holds.clear();
             }
             Action::PreviewApply(i) | Action::PreviewCrash(i, _) => {
-                let p = self.previews.remove(i);
+                let mut p = self.previews.remove(i);
+                p.before.holds = p.remaining;
                 if let Ok(plan) = sync::plan_for(&self.db, OWNER, p.work, &p.m, &p.t, &p.before) {
                     if !plan.ops.is_empty() {
                         let target = Target { kind: Kind::Show, trakt_id: SHOW, title: "show".into() };
@@ -1351,6 +1368,51 @@ fn random_walks() {
     }
     println!("random_walks {walks} × {len} (seed {seed0}): {stats:?} in {:.1?}", t.elapsed());
     report_found("random_walks");
+}
+
+#[test]
+fn preview_fingerprint_tracks_current_holds_without_row_metadata() {
+    let mut s = Sim::new(&read_back_roots()[0].snap);
+    s.step(Action::PreviewRead(0)).unwrap();
+    let current = s.fingerprint();
+    let hold = &mut s.previews[0].remaining[0];
+    hold.created_at = "a different second".into();
+    hold.plan_id = Some(999);
+    hold.work_id = Some(999);
+    assert_eq!(current, s.fingerprint());
+
+    s.previews[0].remaining[0].id = -1;
+    let stale = s.fingerprint();
+    assert_ne!(current, stale);
+    s.previews[0].remaining[0].id = -2;
+    assert_eq!(stale, s.fingerprint());
+    s.previews[0].remaining[0].request_id = "another request".into();
+    assert_ne!(stale, s.fingerprint());
+}
+
+#[test]
+fn an_applied_wrong_mean_does_not_settle_a_carried_debt() {
+    let mut s = Sim::new(&native_root(Some(5)).snap);
+    s.step(Action::Rate(0, Some(8))).unwrap();
+    s.step(Action::Sync(0, Fate::Reject, Fate::Ok)).unwrap();
+    assert!(s.net.st.lock().unwrap().owed);
+    assert_eq!(s.r5_target(), Some(Some(8)));
+    // Plant a wrong show write, with no new season confirmation to re-open the debt.
+    for rating in [9_u8, 8] {
+        let response = s
+            .net
+            .send(&Request {
+                method: Method::Post,
+                url: "https://api.trakt.tv/sync/ratings".into(),
+                headers: vec![],
+                body: Some(json!({"shows": [{"ids": {"trakt": SHOW}, "rating": rating}]})),
+            })
+            .unwrap();
+        assert_eq!(response.status, 201);
+        assert_eq!(s.trakt_show(), Some(rating));
+        s.settle_owed();
+        assert_eq!(s.net.st.lock().unwrap().owed, rating != 8);
+    }
 }
 
 /// The model is only worth something if it would catch a wrong move: these

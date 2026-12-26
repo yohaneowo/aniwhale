@@ -59,7 +59,7 @@ fn every_changing_command_is_refused_while_sending() {
         "trakt_login_cancel",
         "trakt_login_reopen",
     ];
-    let src = include_str!("commands.rs");
+    let src = include_str!("commands.rs").replace("\r\n", "\n");
     let mut seen = 0;
     for part in src.split("#[tauri::command").skip(1) {
         let name = part.split("pub fn ").nth(1).and_then(|r| r.split('(').next()).unwrap().trim();
@@ -89,7 +89,7 @@ fn every_changing_command_is_refused_while_sending() {
         "player_fullscreen",
         "player_stop",
     ];
-    let src = include_str!("media_cmds.rs");
+    let src = include_str!("media_cmds.rs").replace("\r\n", "\n");
     let mut seen = 0;
     for part in src.split("#[tauri::command").skip(1) {
         let name = part.split("pub fn ").nth(1).and_then(|r| r.split('(').next()).unwrap().trim();
@@ -110,18 +110,11 @@ fn every_changing_command_is_refused_while_sending() {
     assert!(seen >= 18, "found {seen} media commands");
     // phase 3b (stats_cmds.rs): the 統計 page only reads; the refresh writes the (unguarded) cache table
     const STATS_READ_ONLY: &[&str] = &["stats_dashboard", "stats_refresh", "stats_open_moviehub"];
-    let src = include_str!("stats_cmds.rs");
+    let src = include_str!("stats_cmds.rs").replace("\r\n", "\n");
     let mut seen = 0;
     for part in src.split("#[tauri::command").skip(1) {
         let name = part.split("pub fn ").nth(1).and_then(|r| r.split('(').next()).unwrap().trim();
-        let body = part
-            .split(
-                "
-}
-",
-            )
-            .next()
-            .unwrap();
+        let body = part.split("\n}\n").next().unwrap();
         seen += 1;
         assert!(STATS_READ_ONLY.contains(&name), "{name} is not listed as read-only");
         assert!(!body.contains("idle!("), "{name} is listed as read-only");

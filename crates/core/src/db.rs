@@ -547,16 +547,29 @@ impl std::fmt::Display for NotThisVersion {
 }
 impl std::error::Error for NotThisVersion {}
 
+fn entry_exists(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// What a new database must not be made next to: the database's own
 /// files that are there, and a play journal folder with anything in it
 /// (its plays belong to that database; given to a new one they would be
 /// thrown away).
-fn in_the_way(path: &Path, journal: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = std::iter::once(path.to_path_buf()).chain(SIDECARS.iter().map(|s| with_suffix(path, s))).filter(|p| std::fs::symlink_metadata(p).is_ok()).collect();
-    if std::fs::read_dir(journal).is_ok_and(|mut d| d.next().is_some()) {
+fn in_the_way(path: &Path, journal: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for p in std::iter::once(path.to_path_buf()).chain(SIDECARS.iter().map(|s| with_suffix(path, s))) {
+        if entry_exists(&p)? {
+            out.push(p);
+        }
+    }
+    if entry_exists(journal)? && std::fs::read_dir(journal).with_context(|| format!("讀 {}", journal.display()))?.next().transpose()?.is_some() {
         out.push(journal.to_path_buf());
     }
-    out
+    Ok(out)
 }
 
 /// Before anything at start-up: is the database at `path` this version's
@@ -566,11 +579,11 @@ fn in_the_way(path: &Path, journal: &Path) -> Vec<PathBuf> {
 pub fn check_at_start(path: &Path, journal: &Path) -> Result<()> {
     match file_kind(path)? {
         FileKind::Ours | FileKind::Upgradable(_) => Ok(()),
-        FileKind::Newer(v) => Err(NotThisVersion { newer: Some(v), files: in_the_way(path, journal) }.into()),
-        FileKind::TestVersion => Err(NotThisVersion { newer: None, files: in_the_way(path, journal) }.into()),
+        FileKind::Newer(v) => Err(NotThisVersion { newer: Some(v), files: in_the_way(path, journal)? }.into()),
+        FileKind::TestVersion => Err(NotThisVersion { newer: None, files: in_the_way(path, journal)? }.into()),
         // nothing of a database: only if nothing a database left is next to it
         FileKind::Missing | FileKind::Blank => {
-            let files: Vec<PathBuf> = in_the_way(path, journal);
+            let files = in_the_way(path, journal)?;
             let only_blank = files.iter().all(|p| p == path);
             if only_blank {
                 Ok(())
@@ -699,6 +712,14 @@ pub fn upgrade_at_start(path: &Path, from: i64, journal: &Path) -> Result<()> {
     Ok(())
 }
 
+fn require_work_uid(conn: &Connection) -> Result<()> {
+    let works = conn.prepare("SELECT * FROM works LIMIT 0")?;
+    if works.column_index("uid").is_err() {
+        bail!(OLD_V2_SHAPE);
+    }
+    Ok(())
+}
+
 /// One step. First the backup, a set of two things from the same moment
 /// ([`backup_pair`]): a copy of the database (`VACUUM INTO` a temporary
 /// file next to it, checked: `integrity_check`, the same mark and version,
@@ -725,6 +746,9 @@ fn upgrade_step(path: &Path, s: &Step, journal: &Path) -> Result<()> {
     backup_free(&backup, &jbackup, BACKUP_FAILED)?;
     let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    if s.from == V2 {
+        require_work_uid(&conn)?;
+    }
     backup_pair(&conn, &backup, journal, &jbackup, BACKUP_FAILED)?;
     // the upgrade itself, in rollback-journal mode: the header of the main
     // file says the new version as soon as this commits (no WAL to checkpoint)
@@ -797,7 +821,7 @@ fn halves_now(moves: &[(PathBuf, PathBuf)]) -> String {
 /// stops and names it — the database may have changed since, so it is the
 /// owner's to move away.
 fn undo_cut_move(plan: &Path, backup: &Path, jbackup: &Path) -> Result<()> {
-    if std::fs::symlink_metadata(plan).is_err() {
+    if !entry_exists(plan)? {
         return Ok(());
     }
     let text = std::fs::read_to_string(plan).with_context(|| format!("讀 {}", plan.display()))?;
@@ -807,17 +831,23 @@ fn undo_cut_move(plan: &Path, backup: &Path, jbackup: &Path) -> Result<()> {
         return Ok(());
     };
     let moves: Vec<(PathBuf, PathBuf)> = moves.into_iter().map(|[f, t]| (PathBuf::from(f), PathBuf::from(t))).collect();
+    let mut restore = Vec::new();
     for (from, to) in &moves {
-        if std::fs::symlink_metadata(from).is_err() && std::fs::symlink_metadata(to).is_ok() {
-            if let Err(e) = std::fs::rename(to, from) {
-                bail!(
-                    "上一次降版在移動較舊的 v2 備份時中斷，沒辦法把 {} 放回 {}（{e}），沒有降版，資料庫還是第 3 版。v2 備份的兩件現在在 {}；中斷的紀錄 {} 留著，下次降版會再放一次",
-                    to.display(),
-                    from.display(),
-                    halves_now(&moves),
-                    plan.display()
-                );
-            }
+        match (entry_exists(from)?, entry_exists(to)?) {
+            (true, false) => {}
+            (false, true) => restore.push((from, to)),
+            _ => bail!("上一次降版中斷，無法確認 v2 備份的位置：{}、{}。保留中斷紀錄 {}", from.display(), to.display(), plan.display()),
+        }
+    }
+    for (from, to) in restore {
+        if let Err(e) = std::fs::rename(to, from) {
+            bail!(
+                "上一次降版在移動較舊的 v2 備份時中斷，沒辦法把 {} 放回 {}（{e}），沒有降版，資料庫還是第 3 版。v2 備份的兩件現在在 {}；中斷的紀錄 {} 留著，下次降版會再放一次",
+                to.display(),
+                from.display(),
+                halves_now(&moves),
+                plan.display()
+            );
         }
     }
     for (_, to) in &moves {
@@ -1051,7 +1081,11 @@ fn journal_files(dir: &Path) -> Result<Vec<(std::ffi::OsString, PathBuf)>> {
     };
     for e in rd {
         let e = e?;
-        if std::fs::symlink_metadata(e.path())?.is_file() {
+        let ty = e.file_type()?;
+        if ty.is_symlink() {
+            bail!("播放紀錄不能備份連結：{}", e.path().display());
+        }
+        if ty.is_file() {
             out.push((e.file_name(), e.path()));
         }
     }
@@ -1170,10 +1204,7 @@ impl Db {
             (APP_ID, v) if v >= 1 => bail!("資料庫是第 {v} 版，還沒升到第 {SCHEMA_VERSION} 版（升級只在 app 啟動時做）"),
             _ => bail!("這不是這個 app 的資料庫，不打開也不改它"),
         }
-        // phase 3a fix 1 (M4): version 2 as it was before this fix (test databases only) is not this version's
-        if conn.prepare("SELECT uid FROM works LIMIT 0").is_err() {
-            bail!(OLD_V2_SHAPE);
-        }
+        require_work_uid(&conn)?;
         conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         let db = Db { conn, lock_path };
         db.set_session_guard(true)?;
@@ -1219,17 +1250,10 @@ impl Db {
         if !self.conn.is_autocommit() {
             return f();
         }
-        self.conn.execute_batch("BEGIN IMMEDIATE")?;
-        match f() {
-            Ok(v) => {
-                self.conn.execute_batch("COMMIT")?;
-                Ok(v)
-            }
-            Err(e) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
-                Err(e)
-            }
-        }
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let value = f()?;
+        tx.commit()?;
+        Ok(value)
     }
 
     // ------------------------------------------------------------ settings
@@ -1280,6 +1304,81 @@ mod tests {
 
     fn tables(db: &Db) -> Vec<String> {
         db.conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+    }
+
+    #[test]
+    fn failed_commit_leaves_the_connection_ready_for_a_new_transaction() -> Result<()> {
+        let db = Db::open_in_memory()?;
+        let failed = db.immediate(|| {
+            db.conn.execute_batch("PRAGMA defer_foreign_keys = ON")?;
+            db.conn.execute("INSERT INTO events(work_id, ep, event, at) VALUES(99,1,'watched','now')", [])?;
+            Ok(())
+        });
+        assert!(failed.is_err());
+        assert!(db.conn.is_autocommit());
+        assert_eq!(db.conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0))?, 0);
+        db.immediate(|| db.set_setting("after_rollback", "ok"))
+    }
+
+    #[test]
+    fn invalid_journal_path_prevents_database_creation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("db");
+        let journal = dir.path().join("plays");
+        std::fs::write(&journal, b"existing data")?;
+        assert!(open_at_start(&db, &journal).is_err());
+        assert!(!db.exists());
+        assert_eq!(std::fs::read(journal)?, b"existing data");
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_v2_stays_v2_without_backups() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let conn = Connection::open(&path)?;
+        conn.execute_batch("CREATE TABLE works(id INTEGER PRIMARY KEY)")?;
+        conn.pragma_update(None, "application_id", APP_ID)?;
+        conn.pragma_update(None, "user_version", V2)?;
+        drop(conn);
+        let before = std::fs::read(&path)?;
+        let error = open_at_start(&path, &dir.path().join("plays")).err().expect("must refuse obsolete v2");
+        assert_eq!(error.to_string(), OLD_V2_SHAPE);
+        assert_eq!(std::fs::read(&path)?, before);
+        assert!(!dir.path().join(V2_BACKUP).exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journal_backup_refuses_linked_entries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        std::fs::write(&source, b"{}")?;
+        std::os::unix::fs::symlink(source, dir.path().join("play.json"))?;
+        assert!(journal_files(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_interrupted_move_keeps_the_entire_recovery_plan() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let plan = dir.join(MOVE_PLAN);
+        let moves = [(dir.join("db"), dir.join("db.old")), (dir.join("plays"), dir.join("plays.old"))];
+        write_move_plan(&plan, &moves)?;
+        std::fs::write(&moves[0].1, b"original")?;
+        for both in [false, true] {
+            if both {
+                std::fs::create_dir(&moves[1].0)?;
+                std::fs::create_dir(&moves[1].1)?;
+            }
+            assert!(undo_cut_move(&plan, &dir.join("v3"), &dir.join("plays.v3")).is_err());
+            assert!(plan.exists());
+            assert!(!moves[0].0.exists());
+            assert_eq!(std::fs::read(&moves[0].1)?, b"original");
+        }
+        Ok(())
     }
 
     /// One schema, marked as this app's, version 3 (phase 3d part 1); opening again changes nothing.

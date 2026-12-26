@@ -208,6 +208,7 @@ pub fn save_site_locked(st: &AppState, db: &Db, base: &str, token: &str) -> R<()
         return Err("網址要是 https://…（本機測試可以用 http://127.0.0.1:…，要另外貼 ydtest_ 開頭的測試用 token）".into());
     }
     let to = if b.is_empty() { site::DEFAULT_BASE } else { b };
+    site::validate_token(to, token).map_err(err)?;
     // phase 3d (§7.5): a new token, or another site, is another identity —
     // the theater's plays of the one before end, in this same hold
     let before = site::base_or_default(db.setting(site::S_SITE_BASE).map_err(err)?.as_deref());
@@ -465,6 +466,18 @@ pub fn episode_mismatch(title: &str, episode: u32) -> Option<String> {
     }
 }
 
+fn check_video_episode(path: &str, want: u32) -> anyhow::Result<()> {
+    let name = base_name(path);
+    if let Some(got) = anime_core::library::episode_of(name) {
+        if want != got {
+            bail!("這個影片是第 {got} 集，不是第 {want} 集：不播放（不會記到錯的集數）");
+        }
+    } else if let Some(why) = episode_mismatch(&danmaku::match_name(name), want) {
+        bail!(why);
+    }
+    Ok(())
+}
+
 /// Which file of the torrent is the episode: the only video, or the video
 /// whose name says this episode. A single video whose name says another
 /// episode is not this one (H11).
@@ -474,10 +487,8 @@ fn pick_file(files: &[TorrentFile], episode: Option<u32>) -> anyhow::Result<Torr
     match videos.as_slice() {
         [] => bail!("這個種子裡沒有影片檔"),
         [one] => {
-            if let (Some(want), Some(got)) = (episode, name_ep(one)) {
-                if want != got {
-                    bail!("這個種子裡的影片是第 {got} 集，不是第 {want} 集：不播放（不會記到錯的集數）");
-                }
+            if let Some(want) = episode {
+                check_video_episode(&one.path, want)?;
             }
             Ok((*one).clone())
         }
@@ -607,9 +618,7 @@ pub fn play_cache_item(st: &AppState, db: &Db, item_id: i64) -> anyhow::Result<P
     let item = media::bt_item(db, item_id)?;
     // H11: what is stored is this episode's file
     if let (Some(ep), Some(name)) = (item.episode, item.file_name.as_deref()) {
-        if let Some(n) = anime_core::library::episode_of(base_name(name)).filter(|n| *n != ep) {
-            bail!("快取裡的這個檔案是第 {n} 集，不是第 {ep} 集：不播放（不會記到錯的集數）");
-        }
+        check_video_episode(name, ep)?;
     }
     let mpv = mpv_path(db)?;
     if let Some(path) = finished_file(&st.cache_root, &item) {
@@ -676,7 +685,6 @@ fn start_bt(st: &AppState, db: &Db, mpv: PathBuf, permit: Permit<Engine>, item: 
     let tid = st.bt.step(&permit, |e| e.add(&meta, &dir, file.index, &[])).map_err(cancel)?;
     // from here on the torrent stops when this guard goes, whatever happens
     let guard = st.bt.seeding_guard(&permit, tid);
-    media::set_bt_state(db, item.id, BtState::Running, None).map_err(cancel)?;
     let url = permit.engine().stream_url(tid, file.index).map_err(cancel)?;
     let start = player::resume_position(item.position_sec, item.duration_sec, item.percent);
     let title = title_of(db, &item);
@@ -693,8 +701,13 @@ fn start_bt(st: &AppState, db: &Db, mpv: PathBuf, permit: Permit<Engine>, item: 
         config_dir: crate::osc::config_dir(),
     };
     let session = st.spawn_player(&req).map_err(cancel)?;
-    if !session.player.contained() {
-        let e = anyhow::anyhow!("播放器沒有放進 job object（不會跟著 app 一起結束），這次不播放");
+    // Leave the previous state and error intact until startup succeeds.
+    let started = if session.player.contained() {
+        media::set_bt_state(db, item.id, BtState::Running, None)
+    } else {
+        Err(anyhow::anyhow!("播放器沒有放進 job object（不會跟著 app 一起結束），這次不播放"))
+    };
+    if let Err(e) = started {
         // the lease goes only once no process of it is left (R3-07); else at the next start
         return Err(if session.player.close(Duration::ZERO) { cancel(e) } else { e });
     }
@@ -849,11 +862,11 @@ fn follow_bt(st: AppState, a: Arc<Active>, session: Session, engine: Arc<Engine>
     // download progress for the cache page (best effort, its own thread)
     let done = Arc::new(AtomicBool::new(false));
     let d = done.clone();
-    let (poll_st, item_id) = (st.clone(), a.item_id.unwrap_or(0));
+    let (poll_st, token) = (st.clone(), a.token.clone());
     let poller = std::thread::spawn(move || {
         while !d.load(Ordering::SeqCst) {
             if let (Some(s), Ok(db)) = (engine.stats(tid), poll_st.db()) {
-                let _ = media::set_bt_progress(&db, item_id, s.have_bytes, s.uploaded_bytes);
+                let _ = media::set_play_progress(&db, &token, s.have_bytes, s.uploaded_bytes);
             }
             for _ in 0..20 {
                 if d.load(Ordering::SeqCst) {
@@ -1047,13 +1060,13 @@ fn on_progress(st: &AppState, id: u64, p: &Progress) {
         n.paused = p.paused;
         n.position = p.position;
         n.duration = p.duration;
-    });
-    if let Some(fs) = p.fullscreen {
-        if st.embed.set_fullscreen(fs) {
-            st.with_now(id, |n| n.fullscreen = fs);
-            st.emit("player-fullscreen", fs);
+        if let Some(fs) = p.fullscreen {
+            n.fullscreen = fs;
+            if st.embed.set_fullscreen(fs) {
+                st.emit("player-fullscreen", fs);
+            }
         }
-    }
+    });
 }
 
 /// Phase 3a: one video area. Before a play of `key` starts, every other
@@ -1183,24 +1196,19 @@ pub fn start_danmaku(st: AppState, id: u64, input: DanmakuInput, bangumi_episode
     std::thread::spawn(move || {
         let set = |f: &dyn Fn(&mut NowPlaying)| st.with_now(id, |n| f(n));
         set(&|n| n.bangumi_episode = bangumi_episode);
-        let Ok(db) = st.db() else { return };
-        let src: Arc<dyn danmaku::DanmakuSource> = match &input {
-            DanmakuInput::Theater { src, .. } => src.clone(),
-            _ => match st.danmaku(&db) {
-                Ok(s) => Arc::new(s),
-                Err(_) => return,
-            },
-        };
-        if let SourceStatus::NotConfigured { reason } = src.status() {
-            set(&|n| {
-                n.danmaku = "unconfigured".into();
-                n.danmaku_note = Some(reason.clone());
-            });
-            st.emit("now-playing", ());
-            crate::osc::push_state(&st, id);
-            return;
-        }
-        let r = (|| -> anyhow::Result<danmaku::Prepared> {
+        let r = (|| -> anyhow::Result<Option<danmaku::Prepared>> {
+            let db = st.db()?;
+            let src: Arc<dyn danmaku::DanmakuSource> = match &input {
+                DanmakuInput::Theater { src, .. } => src.clone(),
+                _ => Arc::new(st.danmaku(&db)?),
+            };
+            if let SourceStatus::NotConfigured { reason } = src.status() {
+                set(&|n| {
+                    n.danmaku = "unconfigured".into();
+                    n.danmaku_note = Some(reason.clone());
+                });
+                return Ok(None);
+            }
             let file = |p: &Path| -> anyhow::Result<(String, u64, String)> {
                 let path = p.to_string_lossy().to_string();
                 let size = std::fs::metadata(p)?.len();
@@ -1235,11 +1243,11 @@ pub fn start_danmaku(st: AppState, id: u64, input: DanmakuInput, bangumi_episode
             // extension to take off: `Dr.STONE 第 5 集` stays whole)
             let file_name = if matches!(input, DanmakuInput::Theater { .. }) { name } else { danmaku::match_name(&name) };
             let q = MatchQuery { file_name, file_hash: hash, file_size: size, duration: 0, bangumi_episode };
-            danmaku::prepare(&db, src.as_ref(), &q, &style_of(&db)?, &st.danmaku_dir())
+            danmaku::prepare(&db, src.as_ref(), &q, &style_of(&db)?, &st.danmaku_dir()).map(Some)
         })();
         match r {
-            Ok(p) => {
-                let row = media::danmaku(&db, &p.media_key).ok().flatten();
+            Ok(None) => {}
+            Ok(Some(p)) => {
                 // the file changes only under the admission (H08)
                 let Some(adm) = admission_for(&st, id) else { return };
                 let written = danmaku::write_ass(&p);
@@ -1254,10 +1262,8 @@ pub fn start_danmaku(st: AppState, id: u64, input: DanmakuInput, bangumi_episode
                     if let Err(e) = &written {
                         n.danmaku_note = Some(err(anyhow::anyhow!("{e:#}")));
                     }
-                    if let Some(r) = &row {
-                        n.offset = r.offset_sec;
-                        n.shift = r.shift_sec;
-                    }
+                    n.offset = p.offset;
+                    n.shift = p.shift;
                 });
                 drop(adm);
                 // the player: under its own admission, after mpv opened the file (R3-08)
@@ -1301,14 +1307,17 @@ pub fn load_if_on(st: &AppState, id: u64) {
     // the file: waited for; the play is over: nothing)
     let Some(_adm) = admission_for(st, id) else { return };
     let global = st.db().ok().and_then(|db| media::danmaku_enabled(&db).ok()).unwrap_or(false);
-    let mut g = st.now.lock().unwrap();
-    let Some(n) = g.as_mut().filter(|n| n.id == id && !n.danmaku_loaded) else { return };
-    let Some(ass) = n.ass.clone().filter(|_| global && n.enabled) else { return };
-    match player::danmaku_load(&n.pipe, &ass, n.delay, true) {
+    let (ass, delay) = {
+        let g = st.now.lock().unwrap();
+        let Some(n) = g.as_ref().filter(|n| n.id == id && !n.danmaku_loaded && global && n.enabled) else { return };
+        let Some(ass) = n.ass.clone() else { return };
+        (ass, n.delay)
+    };
+    let result = player::danmaku_load_ready(&pipe, &ass, delay, true);
+    st.with_now(id, |n| match result {
         Ok(_) => n.danmaku_loaded = true,
         Err(e) => n.danmaku_note = Some(err(e)),
-    }
-    drop(g);
+    });
     // phase 3 OSC: the bar shows them as loaded
     crate::osc::push_state(st, id);
 }
@@ -1682,15 +1691,21 @@ pub fn shelf_media(state: State<AppState>) -> R<BTreeMap<i64, ShelfMedia>> {
 
 /// [`shelf_media`].
 pub fn shelf_media_of(state: &AppState, db: &Db) -> anyhow::Result<BTreeMap<i64, ShelfMedia>> {
+    #[derive(Default)]
+    struct Episode {
+        has_bt: bool,
+        cached: bool,
+        matched: bool,
+    }
     let mut out: BTreeMap<i64, ShelfMedia> = BTreeMap::new();
-    let mut seen: BTreeMap<(i64, u32), (bool, bool)> = BTreeMap::new();
+    let mut seen: BTreeMap<(i64, u32), Episode> = BTreeMap::new();
     for it in media::bt_items(db)? {
         let (Some(w), Some(ep)) = (it.work_id, it.episode) else { continue };
         let matched = item_media_key(state, db, &it).ok().flatten().and_then(|k| media::danmaku(db, &k).ok().flatten()).is_some_and(|r| r.state == media::DanmakuState::Matched);
         let e = seen.entry((w, ep)).or_default();
-        e.0 |= finished_file(&state.cache_root, &it).is_some();
-        e.1 |= matched;
-        out.entry(w).or_default();
+        e.cached |= finished_file(&state.cache_root, &it).is_some();
+        e.matched |= matched;
+        e.has_bt = true;
     }
     // local files whose danmaku were matched when they played
     for w in store::works(db)? {
@@ -1699,17 +1714,15 @@ pub fn shelf_media_of(state: &AppState, db: &Db) -> anyhow::Result<BTreeMap<i64,
             let matched =
                 media::cached_media_key(db, &f.path).ok().flatten().and_then(|k| media::danmaku(db, &k).ok().flatten()).is_some_and(|r| r.state == media::DanmakuState::Matched);
             if matched {
-                seen.entry((w.id, ep)).or_default().1 = true;
-                out.entry(w.id).or_default();
+                seen.entry((w.id, ep)).or_default().matched = true;
             }
         }
     }
-    for ((w, ep), (fin, dm)) in &seen {
-        let has_bt = media::bt_items_of_work(db, *w)?.iter().any(|i| i.episode == Some(*ep));
-        let s = out.entry(*w).or_default();
-        s.bt += has_bt as usize;
-        s.cached += *fin as usize;
-        s.danmaku += *dm as usize;
+    for ((w, _), episode) in seen {
+        let s = out.entry(w).or_default();
+        s.bt += episode.has_bt as usize;
+        s.cached += episode.cached as usize;
+        s.danmaku += episode.matched as usize;
     }
     Ok(out)
 }
@@ -1720,6 +1733,138 @@ mod tests {
 
     fn f(index: usize, path: &str) -> TorrentFile {
         TorrentFile { index, path: path.into(), len: 1 }
+    }
+
+    #[test]
+    fn rejected_token_does_not_retire_the_current_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = crate::testkit::app(tmp.path());
+        let db = st.db().unwrap();
+        let token = "ydt_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
+        save_site(&st, &db, site::DEFAULT_BASE, token).unwrap();
+        let generation = st.theater.gen();
+        begin_now(&st, 1, "A", "theater", "", None, None);
+        assert!(save_site(&st, &db, site::DEFAULT_BASE, "ydt_short").is_err());
+        assert_eq!(st.theater.gen(), generation);
+        assert!(still_playing(&st, 1));
+        assert_eq!(st.secrets.get(&site::token_key(site::DEFAULT_BASE)).unwrap().as_deref(), Some(token));
+    }
+
+    #[test]
+    fn late_fullscreen_reports_do_not_change_the_window_or_emit_events() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = crate::testkit::app(tmp.path());
+        let (tx, rx) = std::sync::mpsc::channel();
+        st.set_events(move |name, value| {
+            if name == "player-fullscreen" {
+                tx.send(value).unwrap();
+            }
+        });
+        begin_now(&st, 2, "B", "file", "", None, None);
+        let mut p = Progress::default();
+        p.fullscreen = Some(true);
+        on_progress(&st, 1, &p);
+        assert!(!st.embed.is_fullscreen());
+        assert!(rx.try_recv().is_err());
+        on_progress(&st, 2, &p);
+        assert!(st.embed.is_fullscreen());
+        assert_eq!(rx.try_recv().unwrap(), true);
+        assert!(st.now.lock().unwrap().as_ref().unwrap().fullscreen);
+    }
+
+    #[test]
+    fn a_source_setup_error_finishes_loading_and_notifies_the_page() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = crate::testkit::app(tmp.path());
+        let db = st.db().unwrap();
+        db.conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?1, CAST(X'FF' AS TEXT))", [site::S_SITE_BASE]).unwrap();
+        assert!(st.danmaku(&db).is_err());
+        let (tx, rx) = std::sync::mpsc::channel();
+        st.set_events(move |name, _| {
+            if name == "now-playing" {
+                tx.send(()).unwrap();
+            }
+        });
+        begin_now(&st, 1, "A", "file", "", None, None);
+        start_danmaku(st.clone(), 1, DanmakuInput::File(PathBuf::new()), None);
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let now = st.now.lock().unwrap().snapshot().now.unwrap();
+        assert_eq!(now.danmaku, "error");
+        assert!(now.danmaku_note.is_some());
+    }
+
+    fn test_work(db: &Db) -> i64 {
+        store::upsert_work(db, &store::NewWork { bgm_id: Some(7), name: "A".into(), eps: Some(12), ..Default::default() }).unwrap()
+    }
+
+    fn test_item(st: &AppState, db: &Db, work: i64, ep: u32, link: &str) -> BtItem {
+        let new = NewBtItem {
+            work_id: Some(work),
+            episode: Some(ep),
+            title: "A".into(),
+            site: "feed".into(),
+            parsed: serde_json::json!({}),
+            source_url: link.into(),
+            info_hash: rss::info_hash_of(link),
+        };
+        media::upsert_bt_item(db, &st.cache_root, &new).unwrap()
+    }
+
+    #[test]
+    fn cached_range_is_checked_before_playback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = crate::testkit::app(tmp.path());
+        let db = st.db().unwrap();
+        let item = test_item(&st, &db, test_work(&db), 8, "a");
+        media::set_bt_file(&db, item.id, "02767050e0be2fd4db9a2ad6c12416ac806ed6ed", Path::new(&item.dir), 0, "Show [01-06].mkv", 10).unwrap();
+        let error = play_cache_item(&st, &db, item.id).err().unwrap();
+        assert!(error.to_string().contains("沒有第 8 集"), "{error:#}");
+    }
+
+    #[test]
+    fn shelf_counts_distinct_episodes_and_keeps_local_matches_separate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = crate::testkit::app(tmp.path());
+        let db = st.db().unwrap();
+        let w = test_work(&db);
+        for (ep, url) in [(1, "a"), (1, "b"), (2, "c")] {
+            test_item(&st, &db, w, ep, url);
+        }
+        let file = tmp.path().join("03.mkv");
+        std::fs::write(&file, b"A").unwrap();
+        let folder = store::add_folder(&db, &tmp.path().to_string_lossy(), Some(w)).unwrap();
+        store::upsert_file(&db, folder, &file.to_string_lossy(), 1, Some(3), &serde_json::json!({})).unwrap();
+        media::save_media_key(&db, &file.to_string_lossy(), "a:1").unwrap();
+        media::save_danmaku_match(&db, "a:1", "A", "site", media::DanmakuState::Matched, Some(("3", "A", "", 0.0)), &serde_json::json!([]), None).unwrap();
+        let shelf = shelf_media_of(&st, &db).unwrap();
+        assert_eq!((shelf[&w].bt, shelf[&w].cached, shelf[&w].danmaku), (2, 0, 1));
+    }
+
+    #[test]
+    fn failed_bt_start_keeps_the_previous_state_and_releases_the_lease() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = AppState::with(tmp.path().to_owned(), crate::testkit::offline, Arc::new(anime_core::secrets::MemoryStore::default())).unwrap();
+        st.set_spawner(|_| bail!("mpv startup failed"));
+        let db = st.db().unwrap();
+        db.set_setting(S_MPV, &std::env::current_exe().unwrap().to_string_lossy()).unwrap();
+        media::set_flag(&db, media::S_BT_ENABLED, true).unwrap();
+        let name = "[G] A - 03 [1080p].mkv";
+        let src = tmp.path().join("src");
+        let bytes = crate::testkit::made_up_torrent(&src, name, &[("", 300 * 1024)]);
+        let hash = librqbit::torrent_from_bytes(&bytes).unwrap().info_hash.as_string();
+        media::save_torrent(&st.cache_root, &hash, &bytes).unwrap();
+        let item = test_item(&st, &db, test_work(&db), 3, &format!("magnet:?xt=urn:btih:{hash}"));
+        let dir = Path::new(&item.dir);
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::copy(src.join(name), dir.join(name)).unwrap();
+        media::set_bt_file(&db, item.id, &hash, dir, 0, name, 300 * 1024).unwrap();
+        media::set_bt_state(&db, item.id, BtState::Error, Some("previous")).unwrap();
+        let _adm = gate::admit_media(&db, Duration::from_secs(5)).unwrap();
+        let failure = play_cache_item(&st, &db, item.id).err().unwrap();
+        assert_eq!(failure.to_string(), "mpv startup failed");
+        let row = media::bt_item(&db, item.id).unwrap();
+        assert_eq!((row.state, row.error.as_deref()), (BtState::Error, Some("previous")));
+        assert_eq!(db.conn.query_row("SELECT COUNT(*) FROM bt_plays", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     }
 
     #[test]
@@ -1749,6 +1894,9 @@ mod tests {
         assert!(pick_file(&one, Some(8)).is_err(), "the only video is episode 7");
         assert_eq!(pick_file(&one, Some(7)).unwrap().index, 0);
         let unnamed = vec![f(0, "Show/video.mkv")];
+        let range = vec![f(0, "Show/Show [01-06].mkv")];
+        assert!(pick_file(&range, Some(8)).is_err());
+        assert!(pick_file(&range, Some(6)).is_ok());
         assert_eq!(pick_file(&unnamed, Some(8)).unwrap().index, 0, "a name without a number is taken");
     }
 }

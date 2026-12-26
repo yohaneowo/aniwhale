@@ -37,8 +37,8 @@ pub struct EngineConfig {
     /// default folder (each torrent gets its own `output_folder` anyway);
     /// files are only written inside it
     pub cache_root: PathBuf,
-    /// the cap: never more than this many bytes uploaded in any second
-    /// (the limiter runs at [`paced_rate`] of it)
+    /// Maximum bytes uploaded in any second. Must exceed [`PACE_BURST`]
+    /// to leave room for the minimum pacing rate of 1 B/s.
     pub upload_limit_bps: u32,
     pub dht: bool,
     pub trackers: bool,
@@ -57,8 +57,8 @@ pub const PACE_BURST: u32 = 16 * 1024;
 /// spends tokens only on bytes a socket accepted, one bucket for all peers
 /// and torrents, so in any window of `t` seconds at most
 /// `PACE_BURST + rate * t` bytes of shared data are handed to the network.
-/// With `rate = cap - PACE_BURST - cap/25` that is below `cap * t` for every
-/// window of one second or more. For the app: 81,920 B/s; at most 98,304 B
+/// For `cap > PACE_BURST`, even with a minimum rate of 1 B/s this is at most
+/// `cap * t` for every window of one second or more. For the app: 81,920 B/s; at most 98,304 B
 /// in any one second.
 pub fn paced_rate(cap: u32) -> u32 {
     cap.saturating_sub(PACE_BURST).saturating_sub(cap / 25).max(1)
@@ -181,6 +181,9 @@ impl Engine {
     /// Start a session (DHT, listener, the stream server). Only the BT
     /// controller calls this, and only while BT is switched on.
     pub fn start(cfg: EngineConfig) -> Result<Engine> {
+        if cfg.upload_limit_bps <= PACE_BURST {
+            bail!("BT 上傳上限必須大於每秒 {PACE_BURST} 位元組");
+        }
         // the cache root and the way to it hold no link (R3-04)
         fs_safe::make_dirs(&cfg.cache_root).with_context(|| format!("建立快取資料夾 {}", cfg.cache_root.display()))?;
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).thread_name("anime-bt").enable_all().build()?;
@@ -265,11 +268,18 @@ impl Engine {
         let bytes = meta.torrent_bytes.clone();
         self.run(async move {
             let resp = session.add_torrent(AddTorrent::from_bytes(bytes), Some(opts)).await?;
-            let (id, handle) = match resp {
-                AddTorrentResponse::Added(id, h) | AddTorrentResponse::AlreadyManaged(id, h) => (id, h),
+            let (id, handle, added) = match resp {
+                AddTorrentResponse::Added(id, h) => (id, h, true),
+                AddTorrentResponse::AlreadyManaged(id, h) => (id, h, false),
                 AddTorrentResponse::ListOnly(_) => bail!("unexpected list-only answer"),
             };
-            handle.wait_until_initialized().await?;
+            if let Err(err) = handle.wait_until_initialized().await {
+                // A failed handle still occupies its hash. Release only our new entry and keep the cache.
+                if added {
+                    let _ = session.delete(TorrentIdOrHash::Id(id), false).await;
+                }
+                return Err(err);
+            }
             Ok(id)
         })?
     }

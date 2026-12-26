@@ -87,27 +87,20 @@ fn work_row(r: &Row) -> rusqlite::Result<Work> {
 }
 
 pub fn upsert_work(db: &Db, w: &NewWork) -> Result<i64> {
-    let t = now();
-    if let Some(bgm) = w.bgm_id {
-        if let Some(id) = db.conn.query_row("SELECT id FROM works WHERE bgm_id = ?1", [bgm], |r| r.get::<_, i64>(0)).optional()? {
-            db.conn.execute(
-                "UPDATE works SET name = ?2, name_cn = ?3, air_date = COALESCE(?4, air_date), platform = CASE WHEN ?5 = '' THEN platform ELSE ?5 END,
-                 eps = COALESCE(?6, eps), image_url = CASE WHEN ?7 = '' THEN image_url ELSE ?7 END, updated_at = ?8 WHERE id = ?1",
-                params![id, w.name, w.name_cn, w.air_date, w.platform, w.eps, w.image_url, t],
-            )?;
-            return Ok(id);
-        }
-    }
-    // phase 3a fix 1 (M4): the row's never-reused identity is given here
-    db.conn.execute(
+    Ok(db.conn.query_row(
         &format!(
             "INSERT INTO works(bgm_id, name, name_cn, air_date, platform, eps, image_url, added_at, updated_at, uid)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, {})",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, {})
+             ON CONFLICT(bgm_id) DO UPDATE SET
+                 name = excluded.name, name_cn = excluded.name_cn, air_date = COALESCE(excluded.air_date, works.air_date),
+                 platform = COALESCE(NULLIF(excluded.platform, ''), works.platform), eps = COALESCE(excluded.eps, works.eps),
+                 image_url = COALESCE(NULLIF(excluded.image_url, ''), works.image_url), updated_at = excluded.updated_at
+             RETURNING id",
             crate::db::WORK_UID_SQL
         ),
-        params![w.bgm_id, w.name, w.name_cn, w.air_date, w.platform, w.eps, w.image_url, t],
-    )?;
-    Ok(db.conn.last_insert_rowid())
+        params![w.bgm_id, w.name, w.name_cn, w.air_date, w.platform, w.eps, w.image_url, now()],
+        |r| r.get(0),
+    )?)
 }
 
 pub fn work(db: &Db, id: i64) -> Result<Work> {
@@ -142,11 +135,13 @@ fn touch(db: &Db, id: i64) -> Result<()> {
 /// Put a work on a shelf. Moving to "want" records an AddWant event (the
 /// planner turns it into a watchlist write only if nothing was watched, R2/R3).
 pub fn set_shelf(db: &Db, id: i64, shelf: Option<Shelf>) -> Result<()> {
-    db.conn.execute("UPDATE works SET shelf = ?2, updated_at = ?3 WHERE id = ?1", params![id, shelf.map(|s| s.as_str()), now()])?;
-    if shelf == Some(Shelf::Want) {
-        add_event(db, id, 1, EpisodeEvent::AddWant, None)?;
-    }
-    Ok(())
+    db.immediate(|| {
+        db.conn.execute("UPDATE works SET shelf = ?2, updated_at = ?3 WHERE id = ?1", params![id, shelf.map(|s| s.as_str()), now()])?;
+        if shelf == Some(Shelf::Want) {
+            add_event(db, id, 1, EpisodeEvent::AddWant, None)?;
+        }
+        Ok(())
+    })
 }
 
 // ------------------------------------------------------------ events
@@ -156,9 +151,10 @@ pub fn event_to_str(e: &EpisodeEvent) -> String {
 }
 
 pub fn add_event(db: &Db, work_id: i64, ep: u32, e: EpisodeEvent, at: Option<String>) -> Result<()> {
-    db.conn.execute("INSERT INTO events(work_id, ep, event, at) VALUES (?1, ?2, ?3, ?4)", params![work_id, ep, event_to_str(&e), at.unwrap_or_else(now)])?;
-    touch(db, work_id)?;
-    Ok(())
+    db.immediate(|| {
+        db.conn.execute("INSERT INTO events(work_id, ep, event, at) VALUES (?1, ?2, ?3, ?4)", params![work_id, ep, event_to_str(&e), at.unwrap_or_else(now)])?;
+        touch(db, work_id)
+    })
 }
 
 pub fn events(db: &Db, work_id: i64) -> Result<Vec<LocalEvent>> {
@@ -860,14 +856,21 @@ pub fn unanswered_requests(db: &Db) -> Result<Vec<(i64, i64, String, Vec<Atom>)>
     let rows = st
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows
-        .into_iter()
+    rows.into_iter()
         .map(|(id, plan, rid, a, path, body)| {
-            let atoms =
-                a.and_then(|a| serde_json::from_str(&a).ok()).unwrap_or_else(|| crate::trakt::write::atoms_of_body(&path, &serde_json::from_str(&body).unwrap_or_default()));
-            (id, plan, rid, atoms)
+            let atoms = match a.and_then(|a| serde_json::from_str::<Vec<Atom>>(&a).ok()).filter(|items| !items.is_empty()) {
+                Some(items) => items,
+                None => {
+                    let items = crate::trakt::write::atoms_of_body(&path, &serde_json::from_str(&body)?);
+                    if items.is_empty() && path != crate::trakt::write::SYNC_WATCHLIST {
+                        bail!("無法還原 Trakt 傳送紀錄 {id} 的待對帳項目");
+                    }
+                    items
+                }
+            };
+            Ok((id, plan, rid, atoms))
         })
-        .collect())
+        .collect()
 }
 
 /// `outcome`: sent (2xx) | rejected (any other status) | unknown (no answer:
@@ -1060,7 +1063,7 @@ fn file_counts_by_work(db: &Db) -> Result<HashMap<i64, usize>> {
 /// connection removes a work and reuses its ID while the shelf is loading.
 pub fn shelf_items(db: &Db) -> Result<Vec<ShelfItem>> {
     let tx = db.conn.unchecked_transaction()?;
-    let pending: BTreeSet<i64> = plans(db, &["pending"], 100_000)?.into_iter().map(|p| p.work_id).collect();
+    let pending: BTreeSet<i64> = tx.prepare("SELECT work_id FROM write_plans WHERE status = 'pending'")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     let counts = file_counts_by_work(db)?;
     let mut out = vec![];
     for work in works(db)? {
@@ -1125,15 +1128,21 @@ fn fingerprint(path: &str) -> Option<(i64, String)> {
 }
 
 pub fn begin_play(db: &Db, file_id: i64) -> Result<PlayStart> {
-    let file = file(db, file_id)?;
-    let work_id = work_of_file(db, file_id)?;
-    let (size, mtime) = fingerprint(&file.path).with_context(|| format!("讀不到檔案 {}", file.path))?;
+    let initial = file(db, file_id)?;
+    let (size, mtime) = fingerprint(&initial.path).with_context(|| format!("讀不到檔案 {}", initial.path))?;
     let token = crate::trakt::auth::random_token(12);
-    db.conn.execute(
-        "INSERT INTO play_sessions(token, file_id, work_id, path, size, mtime, started_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![token, file_id, work_id, file.path, size, mtime, now()],
-    )?;
-    Ok(PlayStart { token, file, work_id })
+    db.immediate(|| {
+        let file = file(db, file_id)?;
+        if file.path != initial.path || file.folder_id != initial.folder_id {
+            bail!("檔案已變更，請重新選擇");
+        }
+        let work_id = work_of_file(db, file_id)?;
+        db.conn.execute(
+            "INSERT INTO play_sessions(token, file_id, work_id, path, size, mtime, started_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![token, file_id, work_id, file.path, size, mtime, now()],
+        )?;
+        Ok(PlayStart { token, file, work_id })
+    })
 }
 
 /// The resume point while mpv plays, only while the play session stands and
@@ -1168,12 +1177,11 @@ pub struct Sample {
 /// and the episode event in one transaction (once per session).
 pub fn end_play_with(db: &Db, token: &str, s: &Sample) -> Result<PlayEnd> {
     db.immediate(|| {
-        if let Some(pos) = s.position {
-            save_play_progress(db, token, pos, s.duration, s.percent)?;
-        }
         // phase 3a: the seconds watched, while the session row still says what played
         crate::watch::record_file_play(db, token, s)?;
-        end_play(db, token, s.percent)
+        let outcome = finish_file(db, token, s)?;
+        db.conn.execute("DELETE FROM play_sessions WHERE token = ?1", [token])?;
+        Ok(outcome)
     })
 }
 
@@ -1192,34 +1200,39 @@ pub enum PlayEnd {
 /// (2H10), and only if the work, the folder binding and the file are the
 /// ones the session started with (2H11). One transaction.
 pub fn end_play(db: &Db, token: &str, percent: Option<f64>) -> Result<PlayEnd> {
-    db.immediate(|| {
-        let row: Option<(i64, Option<i64>, String, i64, String)> = db
-            .conn
-            .query_row("SELECT file_id, work_id, path, size, mtime FROM play_sessions WHERE token = ?1", [token], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
-            .optional()?;
-        let discard = |why: &str| Ok(PlayEnd::Discarded { reason: format!("{why}，這次播放不記錄") });
-        let Some((file_id, work_id, path, size, mtime)) = row else {
-            return discard("播放途中作品、資料夾或檔案被移除了");
-        };
-        db.conn.execute("DELETE FROM play_sessions WHERE token = ?1", [token])?;
-        let Some(f) = file(db, file_id).ok().filter(|f| f.path == path) else { return discard("播放途中檔案換了") };
-        if work_of_file(db, file_id)? != work_id {
-            return discard("播放途中資料夾改成了別的作品");
-        }
-        if fingerprint(&path) != Some((size, mtime)) {
-            return discard("檔案在播放途中被換掉了");
-        }
-        let Some(work_id) = work_id else { return Ok(PlayEnd::NotRecorded { reason: "這個資料夾還沒有指定作品".into() }) };
-        let Some(ep) = f.episode else {
-            return Ok(PlayEnd::NotRecorded { reason: "檔名認不出集數，不當成看過正片（只記續播位置）".into() });
-        };
-        let Some(pct) = percent.filter(|p| *p >= crate::model::MIN_PROGRESS as f64) else {
-            return Ok(PlayEnd::NotRecorded { reason: "進度不明或太少".into() });
-        };
-        add_event(db, work_id, ep, EpisodeEvent::Progress(pct as f32), None)?;
-        update_shelf_after_progress(db, work_id)?;
-        Ok(PlayEnd::Recorded { work_id, episode: ep, watched: pct >= crate::model::WATCHED_THRESHOLD as f64 })
-    })
+    end_play_with(db, token, &Sample { percent, ..Default::default() })
+}
+
+fn finish_file(db: &Db, token: &str, s: &Sample) -> Result<PlayEnd> {
+    let row: Option<(i64, Option<i64>, String, i64, String)> = db
+        .conn
+        .query_row("SELECT file_id, work_id, path, size, mtime FROM play_sessions WHERE token = ?1", [token], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .optional()?;
+    let discard = |why: &str| Ok(PlayEnd::Discarded { reason: format!("{why}，這次播放不記錄") });
+    let Some((file_id, work_id, path, size, mtime)) = row else {
+        return discard("播放途中作品、資料夾或檔案被移除了");
+    };
+    let current = db.conn.query_row(&format!("{FILE_SELECT} WHERE f.id = ?1"), [file_id], file_row).optional()?;
+    let Some(f) = current.filter(|f| f.path == path) else { return discard("播放途中檔案換了") };
+    if work_of_file(db, file_id)? != work_id {
+        return discard("播放途中資料夾改成了別的作品");
+    }
+    if fingerprint(&path) != Some((size, mtime)) {
+        return discard("檔案在播放途中被換掉了");
+    }
+    if let Some(pos) = s.position {
+        save_play_progress(db, token, pos, s.duration, s.percent)?;
+    }
+    let Some(work_id) = work_id else { return Ok(PlayEnd::NotRecorded { reason: "這個資料夾還沒有指定作品".into() }) };
+    let Some(ep) = f.episode else {
+        return Ok(PlayEnd::NotRecorded { reason: "檔名認不出集數，不當成看過正片（只記續播位置）".into() });
+    };
+    let Some(pct) = s.percent.filter(|p| *p >= crate::model::MIN_PROGRESS as f64) else {
+        return Ok(PlayEnd::NotRecorded { reason: "進度不明或太少".into() });
+    };
+    add_event(db, work_id, ep, EpisodeEvent::Progress(pct as f32), None)?;
+    update_shelf_after_progress(db, work_id)?;
+    Ok(PlayEnd::Recorded { work_id, episode: ep, watched: pct >= crate::model::WATCHED_THRESHOLD as f64 })
 }
 
 #[cfg(test)]
@@ -1242,6 +1255,18 @@ mod tests {
         let w = work(&db, id).unwrap();
         assert_eq!(w.name, "テスト2");
         assert_eq!(w.eps, Some(2), "missing eps does not erase the known count");
+    }
+
+    #[test]
+    fn shelf_and_event_mutations_roll_back_together() -> Result<()> {
+        let (db, id) = db_with_work();
+        db.conn.execute_batch("CREATE TEMP TRIGGER no_event BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'blocked'); END;")?;
+        assert!(set_shelf(&db, id, Some(Shelf::Want)).is_err());
+        assert_eq!(work(&db, id)?.shelf, None);
+        db.conn.execute_batch("DROP TRIGGER no_event; CREATE TEMP TRIGGER no_touch BEFORE UPDATE ON works BEGIN SELECT RAISE(ABORT, 'blocked'); END;")?;
+        assert!(add_event(&db, id, 1, EpisodeEvent::AddWant, None).is_err());
+        assert!(events(&db, id)?.is_empty());
+        Ok(())
     }
 
     #[test]
@@ -1296,6 +1321,31 @@ mod tests {
         assert_eq!(get_plan(&db, b).unwrap().status, "pending");
         assert!(transition_plan(&db, b, "pending", "sending", None).unwrap());
         assert!(!transition_plan(&db, b, "pending", "sending", None).unwrap(), "second confirm loses the race");
+    }
+
+    #[test]
+    fn recovery_retains_unreadable_requests_until_they_can_be_held() -> Result<()> {
+        let (db, id) = db_with_work();
+        let v = map_show(&db, id, 9);
+        let target = Target { kind: Kind::Show, trakt_id: 9, title: "x".into() };
+        let plan = insert_plan(&db, id, &target, &Plan::default(), v, "uuid-me")?;
+        db.conn.execute("UPDATE write_plans SET notes_json = 'broken' WHERE id = ?1", [plan])?;
+        assert!(shelf_items(&db)?[0].pending_plan);
+        assert!(claim_plan(&db, plan)?);
+        let body = serde_json::json!({"shows":[{"seasons":[{"number":1,"episodes":[{"number":2}]}]}]});
+        let log = journal_begin(&db, plan, crate::trakt::write::SYNC_HISTORY, &body, &[])?;
+        assert!(crate::gate::recover(&db).is_err());
+        assert_eq!(unanswered_requests(&db)?[0].0, log);
+        db.conn.execute("UPDATE write_plans SET notes_json = '[]' WHERE id = ?1", [plan])?;
+        db.conn.execute("UPDATE write_log SET atoms_json = 'broken', body_json = 'null' WHERE id = ?1", [log])?;
+        assert!(crate::gate::recover(&db).is_err());
+        assert_eq!(get_plan(&db, plan)?.status, "sending");
+        db.conn.execute("UPDATE write_log SET body_json = ?1 WHERE id = ?2", params![body.to_string(), log])?;
+        assert_eq!(crate::gate::recover(&db)?, 1);
+        let held = holds(&db)?;
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].item, "history:1:2");
+        Ok(())
     }
 
     #[test]
@@ -1461,6 +1511,28 @@ mod tests {
         assert_eq!(folder_views(&reader)?[0].work_name.as_deref(), Some("start+"));
         reader.conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         assert_eq!(work(&reader, id)?.name, "start++");
+        Ok(())
+    }
+
+    #[test]
+    fn replaced_file_gets_no_resume_point_and_read_errors_can_retry() -> Result<()> {
+        let (db, _) = db_with_work();
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("movie.mkv");
+        std::fs::write(&path, b"a")?;
+        let folder = add_folder(&db, &dir.path().to_string_lossy(), None)?;
+        let file_id = upsert_file(&db, folder, &path.to_string_lossy(), 1, None, &serde_json::json!({}))?;
+        let play = begin_play(&db, file_id)?;
+        let sample = Sample { position: Some(10.0), ..Default::default() };
+        std::fs::write(&path, b"replacement")?;
+        assert!(matches!(end_play_with(&db, &play.token, &sample)?, PlayEnd::Discarded { .. }));
+        assert_eq!(file(&db, file_id)?.position_sec, None);
+        let next = begin_play(&db, file_id)?;
+        db.conn.execute("UPDATE files SET size = 'invalid' WHERE id = ?1", [file_id])?;
+        assert!(end_play_with(&db, &next.token, &sample).is_err());
+        db.conn.execute("UPDATE files SET size = 11 WHERE id = ?1", [file_id])?;
+        assert!(matches!(end_play_with(&db, &next.token, &sample)?, PlayEnd::NotRecorded { .. }));
+        assert_eq!(file(&db, file_id)?.position_sec, Some(10.0));
         Ok(())
     }
 

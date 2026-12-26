@@ -59,7 +59,7 @@ pub fn stats_view_of(state: &AppState, db: &anime_core::db::Db, range: Range, sc
     let works = stats::shelf_works(db)?;
     let resume = stats::resume_points(db, stats::RESUME_LIMIT)?;
     // the owner's own zone: the quarter starts at local midnight
-    let now = chrono::Local::now().fixed_offset();
+    let now = chrono::Local::now();
     let dashboard = stats::dashboard(range, scope, stats::Inputs { snapshot: snapshot.as_ref(), works: &works, resume, now, logged_in });
     let base = site::base_or_default(db.setting(site::S_SITE_BASE)?.as_deref());
     // member mode decides (3b + 3c), after the dashboard is built: no lock is held here

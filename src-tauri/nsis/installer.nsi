@@ -631,7 +631,7 @@ Function PageReinstall
   ${If} $R0 = 0
     StrCpy $R1 "$(alreadyInstalledLong)"
     StrCpy $R2 "$(addOrReinstall)"
-    StrCpy $R3 "$(uninstallApp)"
+    StrCpy $R3 "$(uninstallBeforeInstalling)"
     !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$(chooseMaintenanceOption)"
   ; Upgrading
   ${ElseIf} $R0 = 1
@@ -722,7 +722,7 @@ Function PageLeaveReinstall
   ${If} $R0 = 0 ; Same version, proceed
     ${If} $R1 = 1              ; User chose to add/reinstall
       Goto reinst_done
-    ${Else}                    ; User chose to uninstall
+    ${Else}                    ; User chose to uninstall before reinstalling
       Goto reinst_uninstall
     ${EndIf}
   ${ElseIf} $R0 = 1 ; Upgrading
@@ -924,6 +924,8 @@ LangString animeCloseAndRetry ${LANG_TRADCHINESE} "關掉以後按「重試」�
 LangString animeCloseAndRetry ${LANG_ENGLISH} "Close it and click Retry, or click Cancel to leave."
 LangString animeFolderRefused ${LANG_TRADCHINESE} "不能安裝到這個資料夾：$INSTDIR$\n$\n裡面已經有別的檔案（可能是別的程式的），或它是磁碟的根目錄。請選一個空的（或還不存在的）資料夾，或原本安裝 ${PRODUCTNAME} 的資料夾。什麼都還沒改。"
 LangString animeFolderRefused ${LANG_ENGLISH} "${PRODUCTNAME} cannot be installed in this folder: $INSTDIR$\n$\nIt already holds other files (perhaps another program's), or it is a drive's root. Choose an empty (or new) folder, or the folder ${PRODUCTNAME} was installed in. Nothing was changed."
+LangString animeMarkFailed ${LANG_TRADCHINESE} "無法確認 $INSTDIR 的安裝標記。請檢查磁碟空間和資料夾權限後再試一次。"
+LangString animeMarkFailed ${LANG_ENGLISH} "Could not verify the installation mark in $INSTDIR. Check disk space and folder permissions, then retry."
 LangString animeNotAppFolder ${LANG_TRADCHINESE} "這個資料夾沒有 ${PRODUCTNAME} 安裝程式留下的標記（${INSTALLMARK}）：$INSTDIR$\n$\n它不是 ${PRODUCTNAME} 安裝的，解除安裝程式不刪任何檔案。"
 LangString animeNotAppFolder ${LANG_ENGLISH} "This folder has no mark of the ${PRODUCTNAME} installer (${INSTALLMARK}): $INSTDIR$\n$\n${PRODUCTNAME} was not installed here; the uninstaller deletes nothing."
 LangString animeOldUninstaller ${LANG_TRADCHINESE} "已安裝版本的解除安裝程式不認得這個安裝程式拿著的鎖（它是較舊的版本），所以停了下來，沒有刪任何檔案。$\n$\n請改選「增加或重新安裝元件」或「請勿解除安裝」直接裝上去，或先從 Windows 的「設定 → 應用程式」解除安裝它。"
@@ -1077,13 +1079,14 @@ Section WebView2
 
       DetailPrint "$(installingWebview2)"
       ; $6 holds the path to the webview2 installer
+      ClearErrors
       ExecWait '"$6" ${WEBVIEW2INSTALLERARGS} /install' $1
-      ${If} $1 = 0
-        DetailPrint "$(webview2InstallSuccess)"
-      ${Else}
+      ${If} ${Errors}
+      ${OrIf} $1 <> 0
         DetailPrint "$(webview2InstallError)"
         Abort "$(webview2AbortError)"
       ${EndIf}
+      DetailPrint "$(webview2InstallSuccess)"
     ${EndIf}
   ${EndIf}
   ; anime-desktop: no "minimum WebView2 version" path (it ran the Edge updater
@@ -1095,13 +1098,25 @@ Section Install
 
   ; anime-desktop: this folder is the app's from now on: the mark is written
   ; before any other file (a later install here, and the uninstaller, check it)
-  ClearErrors
-  FileOpen $0 "$INSTDIR\${INSTALLMARK}" w
-  ${If} ${Errors}
-    Abort "$(animeFolderRefused)"
+  ; Never truncate an existing mark on upgrade. Only remove a failed new mark.
+  Call IsAppFolder
+  ${If} $1 <> 1
+    ${If} ${FileExists} "$INSTDIR\${INSTALLMARK}"
+      Abort "$(animeMarkFailed)"
+    ${EndIf}
+    ClearErrors
+    FileOpen $0 "$INSTDIR\${INSTALLMARK}" w
+    ${If} ${Errors}
+      Abort "$(animeMarkFailed)"
+    ${EndIf}
+    FileWrite $0 "${BUNDLEID}"
+    FileClose $0
+    Call IsAppFolder
+    ${If} $1 <> 1
+      Delete "$INSTDIR\${INSTALLMARK}"
+      Abort "$(animeMarkFailed)"
+    ${EndIf}
   ${EndIf}
-  FileWrite $0 "${BUNDLEID}"
-  FileClose $0
 
   !ifmacrodef NSIS_HOOK_PREINSTALL
     !insertmacro NSIS_HOOK_PREINSTALL
@@ -1280,7 +1295,9 @@ Section Uninstall
   ; Delete the app directory and its content from disk
   ; (anime-desktop: only the files this installer put here, by name; the folder
   ; itself only once it is empty)
-  ; Copy main executable
+  ; Keep the mark, uninstaller and registration for a retry if any payload
+  ; is locked. The in-place uninstaller itself is removed by its caller.
+  ClearErrors
   Delete "$INSTDIR\${MAINBINARYNAME}.exe"
 
   ; Delete resources
@@ -1292,6 +1309,9 @@ Section Uninstall
   {{#each binaries}}
     Delete "$INSTDIR\\{{this}}"
   {{/each}}
+  ${If} ${Errors}
+    Abort "$(unableToUninstall)"
+  ${EndIf}
 
   ; Delete app associations
   {{#each file_associations as |association| ~}}

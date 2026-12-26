@@ -82,7 +82,7 @@ fn progress(pct: f64) -> Progress {
 #[test]
 fn fix5_1_the_clear_button_and_command_are_gone_and_the_names_to_remove_by_hand_are_listed() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
-    let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap_or_default();
+    let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap_or_else(|e| panic!("cannot read {p}: {e}"));
     let main = read("src-tauri/src/main.rs");
     assert!(main.contains("tauri::generate_handler!["), "main.rs read");
     assert!(!main.contains("clear_login_data"), "the command is still registered");
@@ -195,7 +195,7 @@ fn fix5_2_a_cache_item_or_a_source_has_one_play_at_a_time() {
             .collect();
         h.into_iter().map(|h| h.join().unwrap()).collect()
     });
-    println!("{{\"at_once\":{started:?},\"plays\":{}}}", st2.plays.all().len());
+    assert!(started.contains(&true), "neither simultaneous press succeeded");
     assert_eq!(st2.plays.all().len(), 1, "two plays of the same episode at once");
     plays::end_all_at_exit(&st2);
     drop(tmp2);

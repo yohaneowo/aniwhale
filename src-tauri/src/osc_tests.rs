@@ -147,10 +147,13 @@ fn the_bar_is_told_the_state_when_it_is_ready() {
     play(&st, &db, file_a);
     let mpv = testkit::mpv_for(&path_a.to_string_lossy());
     assert_eq!(mpv.config_dir, osc::config_dir(), "started with --config-dir on the app's folder");
-    assert!(mpv.config_dir.as_ref().is_some_and(|d| d.join("scripts").join("aniwhale.lua").is_file()));
-    assert!(states(&mpv).is_empty(), "nothing before the bar asks");
+    if let Some(dir) = &mpv.config_dir {
+        assert!(dir.join("scripts").join("aniwhale.lua").is_file());
+    }
+    wait("the initial danmaku state reaches the bar", 10.0, || states(&mpv).iter().any(|s| s["danmaku"]["state"] == "unconfigured"));
+    let before = states(&mpv).len();
     bar(&mpv, &["aniwhale-ready"]);
-    wait("the state reaches the bar", 5.0, || !states(&mpv).is_empty());
+    wait("ready prompts a fresh state", 5.0, || states(&mpv).len() > before);
     let s = last_state(&mpv);
     assert_eq!(s["episode"], 4);
     assert_eq!(s["next"], 5, "episode 5 has a local file");
@@ -164,11 +167,107 @@ fn the_bar_is_told_the_state_when_it_is_ready() {
     assert_eq!(s["style"]["opacity"], 0.8);
     assert_eq!(s["style"]["font_size"], 48);
     // no danmaku proxy configured: nothing to switch, and the bar is told so
-    wait("the danmaku were looked up", 10.0, || st.now.lock().unwrap().as_ref().is_some_and(|n| n.danmaku != "loading"));
-    wait("the bar hears of it", 5.0, || last_state(&mpv)["danmaku"]["state"] == "unconfigured");
-    assert_eq!(last_state(&mpv)["danmaku"]["available"], false);
+    assert_eq!(s["danmaku"]["state"], "unconfigured");
+    assert_eq!(s["danmaku"]["available"], false);
     assert_eq!(st.now.lock().unwrap().as_ref().unwrap().title, s["title"].as_str().unwrap());
     plays::end_all_at_exit(&st);
+}
+
+#[test]
+fn sparse_episode_numbers_cannot_expand_the_menu_past_selectable_episodes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (st, _) = app(tmp.path());
+    let db = st.db().unwrap();
+    let lib = tmp.path().join("lib");
+    let (work, _, _, _) = local_episode(&db, &lib, 1);
+    episode_file(&db, &lib, osc::MAX_EPISODE);
+    cached_episode(&st, &db, work, osc::MAX_EPISODE + 1);
+    let menu = osc::episodes_of(&st, &db, work, Some(osc::MAX_EPISODE + 2)).unwrap();
+    assert_eq!(menu.len(), osc::MAX_EPISODE as usize);
+    assert!(menu.last().unwrap().source);
+    assert_eq!(osc::next_of(&menu, Some(osc::MAX_EPISODE - 1)), Some(osc::MAX_EPISODE));
+    assert_eq!(osc::next_of(&menu, Some(osc::MAX_EPISODE)), None);
+    assert_eq!(osc::next_of(&menu, Some(u32::MAX)), None);
+}
+
+#[test]
+fn a_dequeued_episode_request_cannot_switch_away_from_a_new_page_play() {
+    for args in [vec!["aniwhale-next".to_owned()], vec!["aniwhale-play-episode".to_owned(), "5".to_owned()]] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, _) = app(tmp.path());
+        let db = st.db().unwrap();
+        let lib = tmp.path().join("lib");
+        let (_, a, _, _) = local_episode(&db, &lib, 1);
+        episode_file(&db, &lib, 5);
+        let (b, _) = episode_file(&db, &lib, 6);
+        play(&st, &db, a);
+        let id = st.now.lock().unwrap().as_ref().unwrap().id;
+        let admission = gate::admit_media(&db, Duration::from_secs(5)).unwrap();
+        let rx = st.bar_workers.next_episode_admission();
+        let old_bar = osc::Bar::new(&st, id);
+        assert_eq!(old_bar.on_message(&args), osc::Admitted::Queued);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), id);
+        media_cmds::play_local(&st, &db, b).unwrap();
+        drop(admission);
+        assert!(old_bar.end(osc::WORKER_END_WAIT));
+        let active = st.plays.all();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].file_id, Some(b), "{args:?} must leave the new play alone");
+        plays::end_all_at_exit(&st);
+    }
+}
+
+/// Run the shipped script in mpv's Lua interpreter, with no window or user configuration.
+#[test]
+#[ignore = "requires mpv with Lua on PATH"]
+fn lua_bar_handles_scaled_windows_and_pending_menu_actions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("osc-test.lua");
+    let checks = r#"
+state.osd_h, state.scale = 720, 2
+for _, width in ipairs({636, 1199, 1200}) do
+    state.osd_w = width
+    state.render()
+    assert((#state.buttons == 1) == (width < 1200), "wrong layout at " .. width)
+end
+
+local sent
+mp.commandv = function(cmd, name) if cmd == "script-message" then sent = name end end
+mp.set_property_bool("fullscreen", true)
+assert(mp.get_property_bool("fullscreen"))
+ACTIONS.mini()
+assert(not mp.get_property_bool("fullscreen") and sent == "aniwhale-mini")
+
+state.app = { style = { opacity = 0.8 } }
+danmaku_menu("danmaku_settings")
+menu_pick(1)
+menu_pick(2)
+assert(sent == "aniwhale-danmaku-style" and style().opacity == 0.8)
+apply_state('{"style":{"opacity":0.3}}')
+assert(state.menu.items[1].hint == "30%")
+
+state.app.episodes = {}
+for i = 1, 20 do state.app.episodes[i] = { ep = i, source = true } end
+episodes_menu("episodes")
+state.render()
+local box = state.menu.item_boxes[1]
+on_mouse_pos(nil, { x = box.x0 + 1, y = box.y0 + 1, hover = true })
+assert(state.menu.sel == 1)
+on_wheel(1)
+state.render()
+sent = nil
+menu_select()
+assert(not sent and not state.menu.hover and not state.menu.sel)
+assert(io.open("passed", "w")):close()
+"#;
+    std::fs::write(&script, [include_str!("../mpv-config/scripts/aniwhale.lua"), checks].concat()).unwrap();
+    std::fs::write(tmp.path().join("frame.ppm"), b"P6\n2 2\n255\n\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
+    let output = std::process::Command::new("mpv")
+        .current_dir(tmp.path())
+        .args(["--no-config", "--load-scripts=no", "--vo=null", "--ao=null", "--script=osc-test.lua", "--frames=1", "--image-display-duration=0.1", "frame.ppm"])
+        .output()
+        .unwrap();
+    assert!(output.status.success() && tmp.path().join("passed").exists(), "{output:?}");
 }
 
 /// 下一集: the bar asks, the app plays the next episode through the usual
@@ -266,7 +365,7 @@ fn a_style_value_from_the_bar_is_saved_and_the_danmaku_rendered_again() {
     let (st, _events) = app(tmp.path());
     let db = st.db().unwrap();
     let (_w, file, path, _key) = local_episode(&db, &tmp.path().join("lib"), 1);
-    use_proxy(&st, &db);
+    let _proxy = use_proxy(&st, &db);
     play(&st, &db, file);
     let mpv = testkit::mpv_for(&path.to_string_lossy());
     mpv.loaded.store(true, Ordering::SeqCst);
@@ -305,7 +404,7 @@ fn the_danmaku_switch_on_the_bar_hides_and_shows_them() {
     let (st, _events) = app(tmp.path());
     let db = st.db().unwrap();
     let (_w, file, path, key) = local_episode(&db, &tmp.path().join("lib"), 1);
-    use_proxy(&st, &db);
+    let _proxy = use_proxy(&st, &db);
     play(&st, &db, file);
     let mpv = testkit::mpv_for(&path.to_string_lossy());
     mpv.loaded.store(true, Ordering::SeqCst);

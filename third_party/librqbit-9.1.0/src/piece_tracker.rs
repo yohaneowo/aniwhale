@@ -7,6 +7,7 @@
 //! - HAVE (completed)
 //! - QUEUED (available to download)
 //! - IN_FLIGHT (currently being downloaded)
+//! - VERIFYING (all chunks written, waiting for the hash result)
 //! - NOT_NEEDED (not selected for download)
 
 use std::{
@@ -79,6 +80,7 @@ where
 pub struct PieceTracker {
     chunks: ChunkTracker,
     inflight: HashMap<ValidPieceIndex, InflightPiece>,
+    verifying: HashSet<ValidPieceIndex>,
 }
 
 impl PieceTracker {
@@ -89,6 +91,7 @@ impl PieceTracker {
         Self {
             chunks,
             inflight: HashMap::new(),
+            verifying: HashSet::new(),
         }
     }
 
@@ -102,8 +105,8 @@ impl PieceTracker {
     /// This is used when pausing a torrent - any pieces that were being downloaded
     /// need to be put back in the queue so they can be re-downloaded on resume.
     pub fn into_chunks(mut self) -> ChunkTracker {
-        // Requeue all in-flight pieces so they'll be re-downloaded on resume
-        for piece in self.inflight.into_keys() {
+        // A verifier in the old live state can't commit after a pause.
+        for piece in self.inflight.into_keys().chain(self.verifying) {
             self.chunks.mark_piece_broken_if_not_have(piece);
         }
         self.chunks
@@ -132,10 +135,11 @@ impl PieceTracker {
         }
 
         // 2. Try reserve from priority_pieces then queued pieces
-        // First check priority pieces that aren't already downloaded or in-flight
+        // Streams can request unselected pieces, so the queue bit alone isn't enough.
         for piece in &mut req.priority_pieces {
             if !self.chunks.is_piece_have(piece)
                 && !self.inflight.contains_key(&piece)
+                && !self.verifying.contains(&piece)
                 && (req.peer_has_piece)(piece)
             {
                 return self.reserve_piece(piece, req.peer);
@@ -219,23 +223,26 @@ impl PieceTracker {
 
     // === PIECE COMPLETION ===
 
-    /// Remove piece from inflight tracking (e.g., after all chunks received).
+    /// Transfer a completed piece from its peer to the verifier.
     ///
     /// Returns download duration if piece was in-flight.
     /// Note: Does NOT mark the piece as downloaded - caller should do hash check
     /// and then call `mark_piece_hash_ok` or `mark_piece_hash_failed`.
     pub fn take_inflight(&mut self, piece: ValidPieceIndex) -> Option<Duration> {
         let inflight = self.inflight.remove(&piece)?;
+        self.verifying.insert(piece);
         Some(inflight.started.elapsed())
     }
 
     /// Mark piece as downloaded after successful hash verification.
     pub fn mark_piece_hash_ok(&mut self, piece: ValidPieceIndex) {
+        self.verifying.remove(&piece);
         self.chunks.mark_piece_downloaded(piece);
     }
 
     /// Mark piece as failed after hash verification failure - requeues the piece.
     pub fn mark_piece_hash_failed(&mut self, piece: ValidPieceIndex) {
+        self.verifying.remove(&piece);
         self.chunks.mark_piece_broken_if_not_have(piece);
     }
 
@@ -295,7 +302,11 @@ impl PieceTracker {
         file_infos: &FileInfos,
         new_only_files: &HashSet<usize>,
     ) -> anyhow::Result<crate::chunk_tracker::HaveNeededSelected> {
-        self.chunks.update_only_files(file_infos, new_only_files)
+        // Reselecting a file mustn't reset chunks still owned by a peer or verifier.
+        self.chunks
+            .update_only_files_with_reservations(file_infos, new_only_files, |piece| {
+                self.inflight.contains_key(&piece) || self.verifying.contains(&piece)
+            })
     }
 
     /// Update per-file have bytes when a piece completes. Returns remaining bytes for the file.
@@ -474,6 +485,91 @@ mod tests {
     }
 
     #[test]
+    fn verifying_piece_cannot_be_reserved_or_stolen() {
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(1));
+        let files = make_test_file_infos(1);
+        let priorities = make_default_file_priorities(&files);
+        let piece = tracker
+            .chunks()
+            .get_lengths()
+            .validate_piece_index(0)
+            .unwrap();
+        let request = |id| AcquireRequest {
+            peer: peer(id),
+            peer_avg_time: Some(Duration::ZERO),
+            priority_pieces: std::iter::once(piece),
+            file_priorities: &priorities,
+            file_infos: &files,
+            peer_has_piece: |_| true,
+            can_steal: |_| true,
+        };
+
+        // An unselected file is available through stream priority alone.
+        tracker.update_only_files(&files, &HashSet::new()).unwrap();
+        assert!(matches!(
+            tracker.acquire_piece(request(1)),
+            AcquireResult::Reserved(_)
+        ));
+        tracker
+            .update_only_files(&files, &HashSet::from([0]))
+            .unwrap();
+        assert!(
+            tracker
+                .chunks()
+                .iter_queued_pieces(&priorities, &files)
+                .next()
+                .is_none()
+        );
+        tracker.update_only_files(&files, &HashSet::new()).unwrap();
+        let chunk = Piece::from_data(0, 0, &[0; 16384]);
+        assert!(matches!(
+            tracker.mark_chunk_downloaded(&chunk),
+            Some(ChunkMarkingResult::Completed)
+        ));
+        tracker.take_inflight(piece).unwrap();
+        assert_eq!(tracker.release_pieces_owned_by(peer(1)), 0);
+        assert!(matches!(
+            tracker.acquire_piece(request(2)),
+            AcquireResult::NoneAvailable
+        ));
+
+        // Selecting it must not expose it through the ordinary queue either.
+        tracker
+            .update_only_files(&files, &HashSet::from([0]))
+            .unwrap();
+        assert!(matches!(
+            tracker.acquire_piece(request(2)),
+            AcquireResult::NoneAvailable
+        ));
+        tracker.mark_piece_hash_ok(piece);
+        assert!(tracker.verifying.is_empty());
+        assert!(tracker.get_inflight(piece).is_none());
+        assert!(matches!(
+            tracker.acquire_piece(request(2)),
+            AcquireResult::NoneAvailable
+        ));
+    }
+
+    #[test]
+    fn pause_during_verification_requeues_unverified_piece() {
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(1));
+        let files = make_test_file_infos(1);
+        let priorities = make_default_file_priorities(&files);
+        let piece = tracker
+            .chunks()
+            .get_lengths()
+            .validate_piece_index(0)
+            .unwrap();
+        tracker.reserve_piece(piece, peer(1));
+        tracker.take_inflight(piece).unwrap();
+        let chunks = tracker.into_chunks();
+        assert_eq!(
+            chunks.iter_queued_pieces(&priorities, &files).next(),
+            Some(piece)
+        );
+    }
+
+    #[test]
     fn test_fail_piece_requeues() {
         let chunks = make_test_chunk_tracker(5);
         let mut tracker = PieceTracker::new(chunks);
@@ -504,6 +600,7 @@ mod tests {
         assert!(duration.is_some());
         // Simulate failed hash check
         tracker.mark_piece_hash_failed(piece);
+        assert!(tracker.verifying.is_empty());
 
         // Should no longer be in-flight
         assert!(!tracker.is_inflight(piece));

@@ -10,7 +10,7 @@ import { useSending } from "@/lib/sending";
 
 /** One row's state, in words. */
 export function cacheState(r: CacheRow): string {
-  if (r.running) return "播放中（BT 連線中）";
+  if (r.running) return r.finished ? "播放中" : "播放中（BT 連線中）";
   if (r.finished) return "已下載完";
   if (r.item.state === "error") return `出錯：${r.item.error ?? ""}`;
   const len = r.item.file_len;
@@ -55,8 +55,10 @@ export function CachePage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted) =
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const sending = useSending();
+  const [loadError, setLoadError] = useState<string | null>(null);
   const load = () => {
-    api.cacheList().then(setRows).catch((e) => setMsg(errorText(e)));
+    setLoadError(null);
+    api.cacheList().then(setRows).catch((e) => setLoadError(errorText(e)));
   };
   useEffect(load, []);
   const run = async (f: () => Promise<unknown>, ok?: string) => {
@@ -89,7 +91,12 @@ export function CachePage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted) =
           </CardDescription>
         </CardHeader>
         <CardContent>
-          {rows === null ? (
+          {loadError !== null ? (
+            <div role="alert" className="flex items-center gap-3 text-sm">
+              讀不到快取：{loadError}
+              <Button variant="outline" size="sm" onClick={load}>再試一次</Button>
+            </div>
+          ) : rows === null ? (
             <p className="text-sm text-muted-foreground">讀取中…</p>
           ) : (
             <CacheList

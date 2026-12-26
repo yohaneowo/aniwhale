@@ -9,9 +9,15 @@ use anime_core::secrets::MemoryStore;
 use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(windows)]
 fn junction(link: &Path, to: &Path) {
     let ok = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(to).stdout(std::process::Stdio::null()).status().unwrap().success();
     assert!(ok, "mklink /J");
+}
+
+#[cfg(unix)]
+fn junction(link: &Path, to: &Path) {
+    std::os::unix::fs::symlink(to, link).unwrap();
 }
 
 /// R3-04: the data folder (or AppData) was moved elsewhere through a

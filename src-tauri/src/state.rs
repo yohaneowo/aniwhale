@@ -254,7 +254,7 @@ impl AppState {
         anime_core::gate::recover(&db)?;
         // plays the last run could not end (a crash, or the database was
         // locked while it closed): ended once, with their last progress (H06)
-        let recovered = anime_core::journal::recover(&db, &journal).unwrap_or_default();
+        let recovered = anime_core::journal::recover(&db, &journal)?;
         let writer = Writer::start(journal);
         let cache_root = data_dir.join("bt-cache");
         // cache files whose removal failed last time (H08)

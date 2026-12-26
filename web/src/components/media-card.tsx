@@ -49,7 +49,10 @@ export function MediaCards({
   const baseChanged = target !== s.site_base;
   const typedLocal = target.startsWith("http://");
   useEffect(() => setScoring(s.scoring), [s.scoring]);
-  useEffect(() => setStyle(s.danmaku_style), [s.danmaku_style]);
+  const { font, font_size, opacity, scroll_secs, fixed_secs, area, outline } = s.danmaku_style;
+  useEffect(() => {
+    setStyle({ font, font_size, opacity, scroll_secs, fixed_secs, area, outline });
+  }, [font, font_size, opacity, scroll_secs, fixed_secs, area, outline]);
   const configured = s.danmaku_source.state === "ready";
   const num = (k: keyof DanmakuStyle) => (e: React.ChangeEvent<HTMLInputElement>) => setStyle({ ...style, [k]: Number(e.target.value) });
   return (

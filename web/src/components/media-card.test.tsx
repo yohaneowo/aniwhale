@@ -77,6 +77,7 @@ describe("media settings", () => {
     const save = html.indexOf(">儲存</button>");
     expect(html.indexOf('value="https://dev.example.test"')).toBeGreaterThan(-1);
     expect(html.indexOf('value="https://dev.example.test"')).toBeLessThan(save);
+    expect(html.indexOf('type="password"')).toBeGreaterThanOrEqual(0);
     expect(html.indexOf('type="password"')).toBeLessThan(save);
     expect(html).toContain("網址和 token 一起存：貼上的 token 會綁在上面這個網址");
   });
@@ -106,6 +107,7 @@ describe("cache page", () => {
   it("labels", () => {
     expect(cacheState(row())).toBe("下載到 25%（已停止，不做種）");
     expect(cacheState(row({ finished: true }))).toBe("已下載完");
+    expect(cacheState(row({ finished: true, running: true }))).toBe("播放中");
     expect(cacheState(row({ running: true }))).toBe("播放中（BT 連線中）");
   });
   it("a playing item cannot be deleted", () => {

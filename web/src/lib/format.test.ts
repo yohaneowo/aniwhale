@@ -58,7 +58,7 @@ describe("scanMessage (2M5)", () => {
   it("reports unreadable sub-folders after a re-scan too", () => {
     const r = { folder_id: 1, files: 3, with_episode: 2, removed: 0, unreadable: [] as string[] };
     expect(scanMessage(r)).toBe("找到 3 個影片檔，其中 2 個認出集數。");
-    expect(scanMessage({ ...r, unreadable: ["D:\nas\s2"] })).toContain("有 1 個子資料夾這次讀不到");
+    expect(scanMessage({ ...r, unreadable: ["D:\\nas\\s2"] })).toContain("有 1 個子資料夾這次讀不到");
   });
 });
 

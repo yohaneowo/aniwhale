@@ -112,6 +112,23 @@ fn h1_a_queue_folds_duplicates_and_drops_beyond_its_bounds() {
     assert_eq!(r.dropped, 2);
 }
 
+#[test]
+fn returning_to_an_earlier_setting_keeps_the_last_choice() {
+    let now = Instant::now();
+    let style = |value: &str| Request::DanmakuStyle { key: "opacity".into(), value: value.into() };
+    for (first, second) in [(Request::Upscale("high".into()), Request::Upscale("off".into())), (style("0.8"), style("0.5"))] {
+        let mut queue = Queue::new(now);
+        assert_eq!(queue.push(first.clone(), now), Admitted::Queued);
+        assert_eq!(queue.push(second.clone(), now), Admitted::Queued);
+        assert_eq!(queue.push(first.clone(), now), Admitted::Queued);
+        assert_eq!(queue.push(first.clone(), now), Admitted::Duplicate);
+        assert_eq!(queue.pop(), Some(first.clone()));
+        assert_eq!(queue.pop(), Some(second));
+        assert_eq!(queue.pop(), Some(first));
+        assert_eq!(queue.pop(), None);
+    }
+}
+
 /// A flood of requests from a play's mpv (a script of the user's, or a
 /// local IPC client) does not become a flood of threads: the follower only
 /// checks and queues, one worker carries them out, the rest are dropped.
@@ -177,7 +194,7 @@ fn h1_repeated_requests_of_one_play_are_folded_and_run_in_order() {
     let (_w, file_a, path_a, _key) = crate::danmaku_recheck_tests::local_episode(&db, &lib, 1);
     play(&st, &db, file_a);
     let mpv = testkit::mpv_for(&path_a.to_string_lossy());
-    wait("the danmaku lookup is over", 10.0, || st.now.lock().unwrap().as_ref().is_some_and(|n| n.danmaku != "loading"));
+    wait("the initial danmaku state reaches the bar", 10.0, || states(&mpv).iter().any(|s| s["danmaku"]["state"] == "unconfigured"));
     let pushed_before = states(&mpv).len();
     for _ in 0..50 {
         bar(&mpv, &["aniwhale-ready"]);
@@ -351,8 +368,7 @@ fn h2_a_release_program_takes_only_a_complete_folder_beside_it() {
     std::fs::remove_file(full.join("shaders/anime4k/Anime4K_Clamp_Highlights.glsl")).unwrap();
     assert_eq!(osc::resolve(&[full.clone()]), None, "one shader gone: not used");
     assert_eq!(osc::resolve(&[]), None);
-    // this test binary (a development build) finds the source tree
-    assert_eq!(osc::config_dir(), Some(source));
+    assert_eq!(osc::resolve(&osc::candidates(false, None, None)), Some(source));
 }
 
 /// The build script checks the same list before packaging, and makes the

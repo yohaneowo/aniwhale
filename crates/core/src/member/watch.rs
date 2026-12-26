@@ -182,9 +182,9 @@ pub fn accepted_episodes(trakt_id: u64, body: &Value, response: Option<&Value>, 
             continue;
         }
         for s in show["seasons"].as_array().into_iter().flatten() {
-            let Some(season) = s["number"].as_u64().map(|n| n as u32) else { continue };
+            let season = u32::try_from(s["number"].as_u64()?).ok()?;
             for e in s["episodes"].as_array().into_iter().flatten() {
-                let Some(episode) = e["number"].as_u64().map(|n| n as u32) else { continue };
+                let episode = u32::try_from(e["number"].as_u64()?).ok()?;
                 sent.push((season, episode, e["watched_at"].as_str().map(String::from).unwrap_or_else(|| sent_at.to_string())));
             }
         }
@@ -194,6 +194,7 @@ pub fn accepted_episodes(trakt_id: u64, body: &Value, response: Option<&Value>, 
     if !nf.is_null() && !nf.is_object() {
         return None;
     }
+    let requested: BTreeSet<_> = sent.iter().map(|&(s, e, _)| (s, e)).collect();
     let mut excluded: BTreeSet<(u32, u32)> = BTreeSet::new();
     let mut whole_show = false;
     for show in nf["shows"].as_array().into_iter().flatten() {
@@ -204,12 +205,14 @@ pub fn accepted_episodes(trakt_id: u64, body: &Value, response: Option<&Value>, 
             None => whole_show = true,
             Some(seasons) => {
                 for s in seasons {
-                    let season = s["number"].as_u64().map(|n| n as u32)?;
+                    let season = u32::try_from(s["number"].as_u64()?).ok()?;
+                    let mut in_season = requested.range((season, 0)..=(season, u32::MAX)).peekable();
+                    in_season.peek()?;
                     match s["episodes"].as_array() {
-                        None => excluded.extend(sent.iter().filter(|(se, _, _)| *se == season).map(|(se, ep, _)| (*se, *ep))),
+                        None => excluded.extend(in_season.copied()),
                         Some(eps) => {
                             for e in eps {
-                                let ep = e["number"].as_u64().map(|n| n as u32)?;
+                                let ep = u32::try_from(e["number"].as_u64()?).ok()?;
                                 excluded.insert((season, ep));
                             }
                         }
@@ -219,14 +222,11 @@ pub fn accepted_episodes(trakt_id: u64, body: &Value, response: Option<&Value>, 
         }
     }
     for e in nf["episodes"].as_array().into_iter().flatten() {
-        match (e["season"].as_u64(), e["number"].as_u64()) {
-            (Some(s), Some(n)) => {
-                excluded.insert((s as u32, n as u32));
-            }
-            _ => return None,
-        }
+        let season = u32::try_from(e["season"].as_u64()?).ok()?;
+        let episode = u32::try_from(e["number"].as_u64()?).ok()?;
+        excluded.insert((season, episode));
     }
-    if nf["seasons"].as_array().is_some_and(|a| !a.is_empty()) || nf["movies"].as_array().is_some_and(|a| !a.is_empty()) {
+    if !excluded.is_subset(&requested) || nf["seasons"].as_array().is_some_and(|a| !a.is_empty()) || nf["movies"].as_array().is_some_and(|a| !a.is_empty()) {
         return None;
     }
     let confirmed: Vec<(u32, u32, String)> = if whole_show { vec![] } else { sent.into_iter().filter(|(s, e, _)| !excluded.contains(&(*s, *e))).collect() };
@@ -839,6 +839,22 @@ mod tests {
         assert!(!movie_accepted(99, None), "no answer");
     }
 
+    #[test]
+    fn foreign_not_found_items_invalidate_an_otherwise_matching_count() {
+        let body = show_body(&[1, 2, 3]);
+        for missing in [
+            json!({"episodes": [{"season": 1, "number": 2}, {"season": 1, "number": 99}]}),
+            json!({"episodes": [{"season": 1, "number": 4294967298u64}]}),
+            json!({"shows": [{"ids": {"trakt": 4242}, "seasons": [{"number": 1, "episodes": [{"number": 2}, {"number": 99}]}]}]}),
+            json!({"shows": [{"ids": {"trakt": 4242}, "seasons": [{"number": 1, "episodes": [{"number": 2}]}, {"number": 99}]}]}),
+        ] {
+            let answer = json!({"added": {"episodes": 2}, "not_found": missing});
+            assert_eq!(accepted_episodes(4242, &body, Some(&answer), "t"), None, "{answer}");
+        }
+        let season = json!({"added": {"episodes": 0}, "not_found": {"shows": [{"ids": {"trakt": 4242}, "seasons": [{"number": 1}]}]}});
+        assert_eq!(accepted_episodes(4242, &body, Some(&season), "t"), Some(vec![]));
+    }
+
     /// Events come from the journal: only live `/sync/history` requests
     /// Trakt took and confirmed; a dry run, a rejected request, a watchlist
     /// write, an unanswered one and one with a partial answer give only
@@ -984,6 +1000,31 @@ mod tests {
             .unwrap();
         }
         assert!(events_for_plan(&db, fid2).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_queue_retries_an_unacknowledged_watch() {
+        for data in [json!({}), json!({"recorded": false, "duplicate": false})] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("q.json");
+            let q = Queue::open(&path);
+            let o = owner();
+            let t0 = t("2026-11-29T10:00:00Z");
+            q.enqueue_at(vec![ev("a")], &o, t0).unwrap();
+            let http = Arc::new(Recorder::new(move |_| json_response(200, json!({"success": true, "data": data}))));
+            let r = q.flush(&client(http.clone()), Some(&o), t0).unwrap();
+            assert_eq!(r, Flush { retried: 1, ..Flush::default() });
+            let q = Queue::open(&path);
+            let status = q.status(Some(&o));
+            assert_eq!(status.pending, 1);
+            assert_eq!(status.last_error.as_deref(), Some("member-bad-answer"));
+            assert_eq!(status.last_sent_at, None);
+            let retry = Arc::new(Recorder::new(|_| ok(false)));
+            let r = q.flush(&client(retry.clone()), Some(&o), t0 + Duration::minutes(1)).unwrap();
+            assert_eq!(r, Flush { duplicates: 1, ..Flush::default() });
+            assert_eq!(http.requests()[0].body, retry.requests()[0].body);
+            assert!(q.is_empty());
+        }
     }
 
     /// Sending: a 2xx (recorded or duplicate) takes the event out; a network
@@ -1254,7 +1295,7 @@ mod tests {
         let http = Arc::new(Recorder::new(move |_| {
             if first.swap(false, Ordering::SeqCst) {
                 left_tx.send(()).unwrap();
-                go.lock().unwrap().recv().unwrap();
+                go.lock().unwrap().recv_timeout(within).expect("the held request should have been released");
             }
             ok(true)
         }));

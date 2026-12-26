@@ -300,9 +300,11 @@ impl ManagedTorrent {
 
     fn stop_with_error(&self, error: anyhow::Error) {
         let mut g = self.locked.write();
+        let mut streams = None;
 
         match g.state.take() {
             ManagedTorrentState::Live(live) => {
+                streams = Some(live.streams.clone());
                 if let Err(err) = live.pause() {
                     warn!(
                         id = self.shared.id,
@@ -311,6 +313,7 @@ impl ManagedTorrent {
                     );
                 }
             }
+            ManagedTorrentState::Paused(paused) => streams = Some(paused.streams),
             ManagedTorrentState::Error(e) => {
                 warn!(
                     id = self.shared.id,
@@ -328,9 +331,12 @@ impl ManagedTorrent {
             _ => {}
         };
 
+        g.state = ManagedTorrentState::Error(error);
+        drop(g);
         self.state_change_notify.notify_waiters();
-
-        g.state = ManagedTorrentState::Error(error)
+        if let Some(streams) = streams {
+            streams.wake_all();
+        }
     }
 
     /// peer_rx: the peer stream. If start_paused=false, must be set.

@@ -60,7 +60,15 @@ export function SettingsPage({ onChange }: { onChange: () => void }) {
     }
   };
 
-  if (!s) return <p className="text-sm text-muted-foreground">讀取中…</p>;
+  if (!s) {
+    if (!msg) return <p className="text-sm text-muted-foreground">讀取中…</p>;
+    return (
+      <div role="alert" className="flex items-center gap-3 text-sm">
+        讀不到設定：{msg}
+        <Button variant="outline" size="sm" onClick={() => { setMsg(null); load(); }}>再試一次</Button>
+      </div>
+    );
+  }
   return (
     <div className="flex max-w-3xl flex-col gap-4">
       <h1 className="text-xl font-semibold">設定</h1>
@@ -161,7 +169,7 @@ export function SettingsPage({ onChange }: { onChange: () => void }) {
       <Card>
         <CardHeader>
           <CardTitle>播放器</CardTitle>
-          <CardDescription>獨立的 mpv 視窗（控制列是 mpv 的 OSC，字幕由 libass 畫）。留空會自動找 PATH 與常見安裝位置。</CardDescription>
+          <CardDescription>mpv 預設在 app 內播放，無法嵌入時會開啟獨立視窗。留空會自動找 PATH 與常見安裝位置。</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-3 text-sm">
           <label className="flex flex-col gap-1">

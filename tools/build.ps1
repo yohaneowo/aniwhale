@@ -66,7 +66,7 @@ $product = if ($ProductName) { $ProductName } else { $conf.productName }
 Write-Output "version $version, product name $product"
 
 # ---- where the output goes (phase 3 OSC fix 2, review 2 H2): resolved and checked now, before anything
-# is built — never the repo or a source tree (src-tauri, crates, web, tools), so the program copy can
+# is built — never the repo or a source tree, so the program copy can
 # never land on, or take the place of, the source mpv-config (tools\build-lib.ps1)
 . (Join-Path $PSScriptRoot "build-lib.ps1")
 $outDir = Resolve-OutDir $Out $repo
@@ -88,8 +88,8 @@ if ($UpdateUrl) {
         $insecure = $true
         Write-Warning "test build: updates over plain http from $UpdateUrl"
     } elseif ($u.Scheme -ne "https") { throw "an update URL must be https: $UpdateUrl" }
-    if (-not $DownloadBase) {
-        $DownloadBase = if ($urlFromRepo) { "https://github.com/$ReleaseRepo/releases/download/v$version" } else { $UpdateUrl.Substring(0, $UpdateUrl.LastIndexOf('/')) }
+    if (-not $DownloadBase -and $urlFromRepo) {
+        $DownloadBase = "https://github.com/$ReleaseRepo/releases/download/v$version"
     }
     Write-Output "update URL $UpdateUrl"
 } else {
@@ -159,6 +159,7 @@ try {
 
 # A queued build may have waited while an output path changed.
 $outDir = Resolve-OutDir $Out $repo
+$manifest = Get-UpdateManifestPath $outDir $UpdateUrl
 
 # ---- the WebView2 bootstrapper put in the installer (docs §1): Microsoft's, checked
 # Microsoft's code-signing roots (Microsoft Root Certificate Authority 2010 and 2011, Microsoft
@@ -268,6 +269,7 @@ $sigFile = "$($setup.FullName).sig"
 if (-not (Test-Path $sigFile)) { throw "no update signature $sigFile (is bundle.createUpdaterArtifacts on?)" }
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 Copy-Item $setup.FullName, $sigFile $outDir -Force
+$artifacts = @((Join-Path $outDir $setup.Name), (Join-Path $outDir "$($setup.Name).sig"))
 # ---- a copy of the program as installed, for a run without the installer: the exe with
 # mpv-config\ beside it. A release program takes ANIME_DESKTOP_MPV_CONFIG first when it is set and
 # not empty, then the mpv-config\ next to it, never the source tree (src-tauri\src\osc.rs
@@ -291,13 +293,14 @@ if ($UpdateUrl) {
         platforms = [ordered]@{
             "windows-x86_64" = [ordered]@{
                 signature = (Get-Content $sigFile -Raw).Trim()
-                url = "$DownloadBase/$($setup.Name)"
+                url = Get-InstallerUrl $u $DownloadBase $setup.Name
             }
         }
     }
-    Write-Utf8 (Join-Path $outDir "latest.json") ($latest | ConvertTo-Json -Depth 8)
+    Write-Utf8 $manifest ($latest | ConvertTo-Json -Depth 8)
+    $artifacts += $manifest
 }
-Get-ChildItem $outDir -File | Where-Object { $_.Name -like "*$version*" -or $_.Name -eq "latest.json" } | ForEach-Object { "{0}  {1} bytes  sha256 {2}" -f $_.Name, $_.Length, (Get-FileHash $_.FullName -Algorithm SHA256).Hash }
+Get-Item -LiteralPath $artifacts | ForEach-Object { "{0}  {1} bytes  sha256 {2}" -f $_.Name, $_.Length, (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
 } finally {
     if ($ownsSlot) { $buildSlot.ReleaseMutex() }
     $buildSlot.Dispose()

@@ -36,9 +36,11 @@ export function sameRect(a: ViewRect | null, b: ViewRect | null): boolean {
  * The page's requests to place the player run as separate commands and may arrive out of order,
  * so each carries a number; the app ignores one older than the last it applied.
  */
-export function viewSequence() {
+export function viewSequence(clock = () => performance.timeOrigin + performance.now()) {
+  // Rust keeps the last sequence across WebView reloads. Use the same time base across
+  // documents, with a counter for measurements in the same clock tick.
   let seq = 0;
-  return () => ++seq;
+  return () => (seq = Math.max(seq + 1, Math.floor(clock() * 1000)));
 }
 
 /** What the state line under the video says. */

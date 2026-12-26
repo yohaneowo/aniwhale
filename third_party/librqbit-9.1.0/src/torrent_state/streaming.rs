@@ -13,10 +13,8 @@ use anyhow::Context;
 use dashmap::DashMap;
 
 use librqbit_core::lengths::{CurrentPiece, Lengths, ValidPieceIndex};
-use tokio::{
-    io::{AsyncRead, AsyncSeek},
-    sync::OwnedSemaphorePermit,
-};
+use tokio::io::{AsyncRead, AsyncSeek};
+use tokio_util::sync::PollSemaphore;
 use tracing::{debug, trace};
 
 use crate::{ManagedTorrent, file_info::FileInfo, storage::TorrentStorage};
@@ -125,6 +123,18 @@ impl TorrentStreams {
         self.streams.remove(&stream_id).map(|s| s.1)
     }
 
+    pub(super) fn wake_all(&self) {
+        // Drop the map guards before waking tasks that may close their streams.
+        let wakers: Vec<_> = self
+            .streams
+            .iter_mut()
+            .filter_map(|mut s| s.waker.take())
+            .collect();
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
     pub(crate) fn streamed_file_ids(&self) -> impl Iterator<Item = usize> + '_ {
         self.streams.iter().map(|s| s.value().file_id)
     }
@@ -142,7 +152,7 @@ pub struct FileStream {
     file_len: u64,
     file_torrent_abs_offset: u64,
 
-    _blocking_permit: OwnedSemaphorePermit,
+    blocking: PollSemaphore,
 }
 
 macro_rules! map_io_err {
@@ -202,7 +212,10 @@ impl AsyncRead for FileStream {
             return Poll::Pending;
         }
 
-        // actually stream the piece
+        // Writers need the same permits to make missing pieces available.
+        let _permit = poll_try_io!(
+            std::task::ready!(self.blocking.poll_acquire(cx)).context("blocking semaphore closed")
+        );
         let buf = tbuf.initialize_unfilled();
         let file_remaining = self.file_len - self.position;
         let bytes_to_read: usize = poll_try_io!(
@@ -262,6 +275,8 @@ impl AsyncSeek for FileStream {
             ));
         }
 
+        // Cancel any queued permit request for the previous read position.
+        self.blocking = PollSemaphore::new(self.torrent.shared.spawner.semaphore());
         self.as_mut().set_position(map_io_err!(new_pos.try_into())?);
         debug!(stream_id = self.stream_id, position = self.position, "seek");
         Ok(())
@@ -348,7 +363,6 @@ impl ManagedTorrent {
             &metadata,
         )?;
         let streams = self.streams()?;
-        let blocking_permit = self.shared().spawner.semaphore().acquire_owned().await?;
         let s = FileStream {
             stream_id: streams.next_id(),
             streams: streams.clone(),
@@ -357,11 +371,10 @@ impl ManagedTorrent {
 
             file_len: fd_len,
             file_torrent_abs_offset: fd_offset,
-            _blocking_permit: blocking_permit,
+            blocking: PollSemaphore::new(self.shared().spawner.semaphore()),
             torrent: self,
             metadata,
         };
-        s.torrent.maybe_reconnect_needed_peers_for_file(file_id);
         streams.streams.insert(
             s.stream_id,
             StreamState {
@@ -373,6 +386,8 @@ impl ManagedTorrent {
             },
         );
 
+        // Reconnecting peers check for active streams as soon as they start.
+        s.torrent.maybe_reconnect_needed_peers_for_file(file_id);
         debug!(stream_id = s.stream_id, file_id, "started stream");
 
         Ok(s)
@@ -400,5 +415,66 @@ impl FileStream {
 
     pub fn len(&self) -> u64 {
         self.file_len
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        AddTorrent, Session, SessionOptions, create_torrent, spawn_utils::BlockingSpawner,
+    };
+    use std::{pin::Pin, sync::atomic::AtomicBool, task::Wake};
+    use tokio::io::ReadBuf;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_stream_allows_writes_and_wakes_on_fatal_error() -> anyhow::Result<()> {
+        struct Signal(AtomicBool);
+        impl Wake for Signal {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source.bin");
+        std::fs::write(&source, b"missing")?;
+        let torrent = create_torrent(&source, Default::default(), &BlockingSpawner::new(1)).await?;
+        let session = Session::new_with_opts(
+            dir.path().join("download"),
+            SessionOptions {
+                runtime_worker_threads: Some(1),
+                dht: None,
+                disable_trackers: true,
+                disable_local_service_discovery: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let handle = session
+            .add_torrent(AddTorrent::from_bytes(torrent.as_bytes()?), None)
+            .await?
+            .into_handle()
+            .unwrap();
+        let mut stream = handle.clone().stream(0).await?;
+        let signal = Arc::new(Signal(AtomicBool::new(false)));
+        let waker = Waker::from(signal.clone());
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut bytes = [0; 1];
+        let mut buf = ReadBuf::new(&mut bytes);
+        assert!(
+            Pin::new(&mut stream)
+                .poll_read(&mut cx, &mut buf)
+                .is_pending()
+        );
+        assert!(handle.shared().spawner.semaphore().try_acquire().is_ok());
+
+        handle.stop_with_error(anyhow::anyhow!("storage failed"));
+        assert!(signal.0.load(Ordering::SeqCst));
+        assert!(matches!(
+            Pin::new(&mut stream).poll_read(&mut cx, &mut buf),
+            Poll::Ready(Err(_))
+        ));
+        Ok(())
     }
 }

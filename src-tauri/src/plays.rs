@@ -556,12 +556,20 @@ fn finish(st: &AppState, a: &Arc<Active>, cause: Cause, seeding: Option<(Option<
     let entry = Entry { token: a.token.clone(), kind: a.kind, sample, ended: true, item, until_restart: keep_lease };
     // the end is on disk before anything that may wait (H06), written after
     // anything of this play the writer had (R3-06)
-    if let Err(e) = st.writer.finish(entry.clone(), a.finish_wait()) {
-        add_note(&mut ev, err(e));
-    }
+    let journaled = match st.writer.finish(entry.clone(), a.finish_wait()) {
+        Ok(()) => true,
+        Err(e) => {
+            add_note(&mut ev, err(e));
+            false
+        }
+    };
     ev.percent = sample.percent;
     if keep_lease {
-        add_note(&mut ev, "播放器關不掉：這次播放的進度先存在本機，下次開 app 時記上（在那之前快取裡這一集不會被刪）".into());
+        if journaled {
+            add_note(&mut ev, "播放器關不掉：這次播放的進度先存在本機，下次開 app 時記上（在那之前快取裡這一集不會被刪）".into());
+        } else {
+            add_note(&mut ev, "播放器關不掉，最後的進度可能遺失".into());
+        }
         return (ev, None);
     }
     let applied = st.db().and_then(|db| journal::apply_one(&db, st.journal(), &entry));
@@ -576,8 +584,12 @@ fn finish(st: &AppState, a: &Arc<Active>, cause: Cause, seeding: Option<(Option<
             PlayEnd::NotRecorded { reason } | PlayEnd::Discarded { reason } => add_note(&mut ev, reason),
         },
         Ok(None) => {
-            ev.waiting = true;
-            add_note(&mut ev, WAITING.into());
+            if journaled {
+                ev.waiting = true;
+                add_note(&mut ev, WAITING.into());
+            } else {
+                add_note(&mut ev, "正在送出到 Trakt，最後的進度可能遺失".into());
+            }
             if !exiting {
                 wait_then_apply(st.clone());
             }
@@ -883,6 +895,20 @@ pub(crate) mod tests {
         assert!(st.plays.all().is_empty());
         assert!(st.journal().all().is_empty(), "given to SQLite, nothing left waiting");
         assert!(end(&st, &a, Cause::AppExit).is_none(), "nothing more after the end");
+    }
+
+    #[test]
+    fn failed_journal_write_during_a_send_does_not_promise_recovery() {
+        let (_tmp, st, a, _w) = app_with_a_play(40.0);
+        crate::testkit::wait("initial sample", 5.0, || st.writer.idle());
+        std::fs::create_dir(st.journal().dir().join(format!("{}.tmp", a.token))).unwrap();
+        let session = write_session(&st);
+        let ev = end(&st, &a, Cause::Player(Ok(progress(85.0)))).unwrap();
+        end_session(&session);
+        assert!(!ev.waiting);
+        let note = ev.note.unwrap();
+        assert!(note.contains("最後的進度可能遺失") && !note.contains(WAITING), "{note}");
+        assert_eq!(st.journal().read(&a.token).unwrap().sample.percent, Some(40.0));
     }
 
     /// H06 (fix 2), first order: the play ends while a Trakt write session

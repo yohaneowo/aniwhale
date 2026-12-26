@@ -136,7 +136,22 @@ pub trait DanmakuSource: Send + Sync {
     fn status(&self) -> SourceStatus;
     fn match_file(&self, q: &MatchQuery) -> Result<MatchAnswer>;
     fn comments(&self, episode_id: &str) -> Result<Vec<Comment>>;
+    /// A proxy may serve several providers whose episode IDs overlap.
+    fn comments_for(&self, episode_id: &str, _provider: Option<&str>) -> Result<Vec<Comment>> {
+        self.comments(episode_id)
+    }
 }
+
+#[derive(Debug)]
+struct ProviderChanged;
+
+impl std::fmt::Display for ProviderChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("彈幕來源已更換，請重新比對")
+    }
+}
+
+impl std::error::Error for ProviderChanged {}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -198,7 +213,8 @@ pub fn comments_cached(db: &crate::db::Db, src: &dyn DanmakuSource, source: &str
             }
         }
     }
-    let c = src.comments(episode_id)?;
+    let provider = source.split_once(':').map(|(_, provider)| provider);
+    let c = src.comments_for(episode_id, provider)?;
     db.cache_put(&key, &serde_json::to_string(&c)?)?;
     Ok(c)
 }
@@ -215,6 +231,11 @@ pub struct Prepared {
     pub ass_text: Option<String>,
     /// secondary-sub-delay for mpv: the source's shift plus the owner's offset
     pub delay: f64,
+    /// Keep the two inputs even when a write session prevents saving the match.
+    #[serde(skip)]
+    pub shift: f64,
+    #[serde(skip)]
+    pub offset: f64,
     pub enabled: bool,
     pub shown: usize,
     pub dropped: usize,
@@ -336,6 +357,8 @@ pub fn prepare_with(db: &crate::db::Db, src: &dyn DanmakuSource, q: &MatchQuery,
     let ours = |r: &media::DanmakuRow| r.source == src.id() || r.source.starts_with(&format!("{}:", src.id()));
     let last = last_sent(db, &key)?;
     let known = ask == Ask::IfNeeded && row.as_ref().is_some_and(|r| ours(r) && still_known(r, last.as_ref(), q, chrono::Utc::now()));
+    let mut fetched = None;
+    let mut persisted = true;
     if !known {
         let answer = src.match_file(q);
         if let Err(e) = &answer {
@@ -360,27 +383,39 @@ pub fn prepare_with(db: &crate::db::Db, src: &dyn DanmakuSource, q: &MatchQuery,
             },
             Err(e) => (DanmakuState::Error, None, serde_json::json!([]), Some(format!("{e:#}"))),
         };
-        // what was sent is kept only with the row it answered (a row write
-        // refused during a Trakt write session keeps neither)
-        if media::save_danmaku_match(db, &key, &q.file_name, &source, state, episode, &candidates, error.as_deref()).is_ok() {
-            let _ = db.cache_put(&sent_key(&key), &serde_json::to_string(&q.sent())?);
+        // A forced recheck replaces a selection only after its comments
+        // are available. Never hold the write transaction across the GET.
+        if let (Ask::Now, Some((ep, ..))) = (ask, episode) {
+            fetched = Some(comments_cached(db, src, &source, ep)?);
         }
-        row = Some(media::danmaku(db, &key)?.unwrap_or(media::DanmakuRow {
-            media_key: key.clone(),
-            file_name: q.file_name.clone(),
-            source,
-            state,
-            episode_id: episode.map(|e| e.0.to_string()),
-            anime_title: episode.map(|e| e.1.to_string()).unwrap_or_default(),
-            episode_title: episode.map(|e| e.2.to_string()).unwrap_or_default(),
-            candidates,
-            shift_sec: episode.map(|e| e.3).unwrap_or(0.0),
-            offset_sec: 0.0,
-            enabled: true,
-            comment_count: None,
-            error,
-            updated_at: crate::db::now(),
-        }));
+        let saved = db.immediate(|| {
+            media::save_danmaku_match(db, &key, &q.file_name, &source, state, episode, &candidates, error.as_deref())?;
+            db.cache_put(&sent_key(&key), &serde_json::to_string(&q.sent())?)?;
+            media::danmaku(db, &key)
+        });
+        row = match saved {
+            Ok(r) => r,
+            Err(e) if ask == Ask::IfNeeded && crate::db::is_busy(&e) => {
+                persisted = false;
+                Some(media::DanmakuRow {
+                    media_key: key.clone(),
+                    file_name: q.file_name.clone(),
+                    source,
+                    state,
+                    episode_id: episode.map(|e| e.0.to_string()),
+                    anime_title: episode.map(|e| e.1.to_string()).unwrap_or_default(),
+                    episode_title: episode.map(|e| e.2.to_string()).unwrap_or_default(),
+                    candidates,
+                    shift_sec: episode.map(|e| e.3).unwrap_or(0.0),
+                    offset_sec: row.as_ref().map_or(0.0, |r| r.offset_sec),
+                    enabled: row.as_ref().is_none_or(|r| r.enabled),
+                    comment_count: None,
+                    error,
+                    updated_at: crate::db::now(),
+                })
+            }
+            Err(e) => return Err(e),
+        };
         answer?;
     }
     let r = row.expect("set above");
@@ -390,14 +425,24 @@ pub fn prepare_with(db: &crate::db::Db, src: &dyn DanmakuSource, q: &MatchQuery,
         ass: None,
         ass_text: None,
         delay: crate::player::danmaku_delay(r.shift_sec, r.offset_sec),
+        shift: r.shift_sec,
+        offset: r.offset_sec,
         enabled: r.enabled,
         shown: 0,
         dropped: 0,
         note: None,
     };
     let (DanmakuState::Matched, Some(ep)) = (r.state, r.episode_id.as_deref()) else { return Ok(p) };
-    let comments = comments_cached(db, src, &r.source, ep)?;
-    let _ = media::set_danmaku_count(db, &key, comments.len() as u32);
+    let comments = match fetched {
+        Some(c) => c,
+        None => match comments_cached(db, src, &r.source, ep) {
+            Err(e) if known && e.is::<ProviderChanged>() => return prepare_with(db, src, q, style, out_dir, Ask::Now),
+            result => result?,
+        },
+    };
+    if persisted {
+        let _ = media::set_matched_count(db, &key, &r.source, ep, comments.len() as u32);
+    }
     let rendered = ass::render(&comments, style);
     let file = out_dir.join(format!("{}.ass", key.replace(':', "-")));
     p.ass_text = Some(rendered.ass);
@@ -728,6 +773,8 @@ mod tests {
         go(&db, &src, &q("A - 05"));
         assert_eq!(src.asked(), 1, "59 minutes: not yet");
         age(&db, 61);
+        crate::media::set_danmaku_enabled(&db, "abcdef:99", false).unwrap();
+        crate::media::set_danmaku_offset(&db, "abcdef:99", 1.0).unwrap();
         go(&db, &src, &q("A - 05"));
         assert_eq!(src.asked(), 2, "61 minutes: asked again");
         // 待確認: 24 h
@@ -739,6 +786,7 @@ mod tests {
         go(&db, &src, &q("A - 05"));
         assert_eq!(src.asked(), 3, "待確認, 23 h: not yet");
         age(&db, 25 * 60);
+        crate::media::set_danmaku_enabled(&db, "abcdef:99", true).unwrap();
         go(&db, &src, &q("A - 05"));
         assert_eq!(src.asked(), 4, "待確認, 25 h: asked again");
         // a match: kept however old, whatever is sent
@@ -773,6 +821,63 @@ mod tests {
         assert!(now(&q("A - 05")).is_err());
         let r = crate::media::danmaku(&db, "abcdef:99").unwrap().unwrap();
         assert_eq!((r.state, r.episode_id.as_deref()), (DanmakuState::Matched, Some("5")), "the match is kept");
+    }
+
+    #[test]
+    fn a_guarded_refresh_uses_the_new_match_and_keeps_preferences() {
+        use crate::media;
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let src = Changing::new(answer(false, vec![]));
+        let key = go(&db, &src, &q("A")).media_key;
+        media::set_danmaku_offset(&db, &key, 2.0).unwrap();
+        media::set_danmaku_enabled(&db, &key, false).unwrap();
+        let before = media::danmaku(&db, &key).unwrap();
+        let sent = last_sent(&db, &key).unwrap();
+        let mut c = cand(7, "7");
+        c.shift = -0.5;
+        src.answers(answer(true, vec![c]));
+        db.conn.execute("INSERT INTO write_session(id, plan_id, account_id, started_at) VALUES (1, 1, 'a', 'n')", []).unwrap();
+        let p = go(&db, &src, &with_bgm("A", 8, 7));
+        assert_eq!(p.state, media::DanmakuState::Matched);
+        assert_eq!((p.enabled, p.delay, p.shown), (false, 1.5, 1));
+        assert_eq!(media::danmaku(&db, &key).unwrap(), before);
+        assert_eq!(last_sent(&db, &key).unwrap(), sent);
+    }
+
+    #[test]
+    fn a_failed_request_record_rolls_back_the_match_and_reports_the_error() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.conn
+            .execute_batch("CREATE TEMP TRIGGER reject_sent BEFORE INSERT ON cache WHEN NEW.key LIKE 'danmaku-sent:%' BEGIN SELECT RAISE(ABORT, 'cannot save request'); END;")
+            .unwrap();
+        let src = Changing::new(answer(false, vec![]));
+        let e = prepare(&db, &src, &q("A"), &Default::default(), Path::new(".")).unwrap_err();
+        assert!(format!("{e:#}").contains("cannot save request"));
+        assert!(crate::media::danmaku(&db, "abcdef:99").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_failed_comment_fetch_keeps_the_previous_match_and_request() {
+        use crate::http::{json_response, Recorder};
+        use std::sync::Arc;
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let key = go(&db, &Changing::new(answer(true, vec![cand(5, "5")])), &q("A")).media_key;
+        let before = crate::media::danmaku(&db, &key).unwrap();
+        let sent = last_sent(&db, &key).unwrap();
+        let http = Arc::new(Recorder::new(|req| {
+            if req.url.ends_with("/match") {
+                json_response(200, serde_json::json!({"matches":[{"episodeId":"6"}],"isMatched":true}))
+            } else {
+                json_response(502, serde_json::json!({}))
+            }
+        }));
+        let secrets = Arc::new(crate::secrets::MemoryStore::default());
+        site::store_token(secrets.as_ref(), site::DEFAULT_BASE, "ydt_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG").unwrap();
+        let proxy = site::SiteProxy::new(http.clone(), secrets, site::DEFAULT_BASE);
+        assert!(prepare_with(&db, &proxy, &with_bgm("A", 7, 6), &Default::default(), Path::new("."), Ask::Now).is_err());
+        assert_eq!(http.requests().len(), 2);
+        assert_eq!(crate::media::danmaku(&db, &key).unwrap(), before);
+        assert_eq!(last_sent(&db, &key).unwrap(), sent);
     }
 
     /// Owner 2026-11-29 (3): pressing 「重新比對」 again within 10 s counts once.

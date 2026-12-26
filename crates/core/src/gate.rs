@@ -290,14 +290,11 @@ fn recover_locked(db: &Db) -> Result<usize> {
         let session_account: Option<String> = db.conn.query_row("SELECT account_id FROM write_session", [], |r| r.get(0)).optional()?;
         db.conn.execute("DELETE FROM write_session", [])?;
         for (log_id, plan_id, request_id, items) in store::unanswered_requests(db)? {
-            if let Ok(p) = store::get_plan(db, plan_id) {
-                // A request journalled by an older version has no account:
-                // held under no account, which holds the item back for every
-                // account until the owner releases it (review 3H1).
-                let acc = p.account_id.clone().or(session_account.clone()).unwrap_or_default();
-                for a in &items {
-                    store::add_hold(db, &acc, &p.target, a, "unknown", plan_id, p.work_id, &request_id)?;
-                }
+            let p = store::get_plan(db, plan_id)?;
+            // Older requests without an account must hold the item back for every account.
+            let acc = p.account_id.as_deref().or(session_account.as_deref()).unwrap_or_default();
+            for a in &items {
+                store::add_hold(db, acc, &p.target, a, "unknown", plan_id, p.work_id, &request_id)?;
             }
             db.conn.execute("UPDATE write_log SET outcome = 'unknown' WHERE id = ?1", [log_id])?;
         }
@@ -523,7 +520,7 @@ fn post(db: &Db, trakt: &Trakt, plan: &StoredPlan, account: &str, b: &Body, item
                 store::journal_end(db, jid, "sent", Some(r.status), Some(&r.response))?;
                 hold("sent")?;
                 // a reply that does not count this one show says nothing: held (5H5, 6H5)
-                answered(items.first().and_then(|a| origin::answer_of_2xx(&r.response, a)))
+                answered(show.and_then(|(show_id, _)| items.first().and_then(|a| origin::answer_of_2xx_for_show(&r.response, a, show_id))))
             })?;
             run.unread = true;
             run.not_found += not_found;

@@ -98,7 +98,7 @@ fn starting_another_video_ends_the_first_and_play_again_shows_the_page() {
     let a = testkit::mpv_for(&path_a.to_string_lossy());
     a.say(r#"{"event":"property-change","name":"percent-pos","data":85.0}"#);
     a.say(r#"{"event":"property-change","name":"time-pos","data":1200.0}"#);
-    std::thread::sleep(Duration::from_millis(200));
+    wait("A's progress reached the app", 5.0, || st.now.lock().unwrap().as_ref().and_then(|n| n.position) == Some(1200.0));
     // 播放 again for A: nothing new, the window to the front, the page to 正在播放
     let again = play(&st, &db, file_a);
     assert!(again.already() && again.raised());
@@ -140,16 +140,18 @@ fn the_window_follows_mpvs_fullscreen_and_comes_back_when_the_video_ends() {
     let mpv = testkit::mpv_for(&path.to_string_lossy());
     mpv.say(r#"{"event":"property-change","name":"fullscreen","data":false}"#);
     mpv.say(r#"{"event":"property-change","name":"time-pos","data":1.0}"#);
-    std::thread::sleep(Duration::from_millis(200));
+    wait("the initial fullscreen report was processed", 5.0, || st.now.lock().unwrap().as_ref().and_then(|n| n.position) == Some(1.0));
     assert!(rec.fullscreen.lock().unwrap().is_empty(), "false at the start: nothing to change");
+    let fs_events = || events.lock().unwrap().iter().filter(|(n, _)| n == "player-fullscreen").map(|(_, p)| p.clone()).collect::<Vec<_>>();
     mpv.say(r#"{"event":"property-change","name":"fullscreen","data":true}"#);
-    wait("the window goes full-screen", 5.0, || *rec.fullscreen.lock().unwrap() == vec![true]);
+    wait("the page was told the window went full-screen", 5.0, || !fs_events().is_empty());
+    assert_eq!(*rec.fullscreen.lock().unwrap(), vec![true]);
     assert!(st.embed.is_fullscreen());
     assert!(st.now.lock().unwrap().as_ref().unwrap().fullscreen);
-    let fs_events = || events.lock().unwrap().iter().filter(|(n, _)| n == "player-fullscreen").map(|(_, p)| p.clone()).collect::<Vec<_>>();
     assert_eq!(fs_events(), vec![serde_json::json!(true)]);
     mpv.say(r#"{"event":"property-change","name":"fullscreen","data":true}"#);
-    std::thread::sleep(Duration::from_millis(200));
+    mpv.say(r#"{"event":"property-change","name":"time-pos","data":2.0}"#);
+    wait("the repeated fullscreen report was processed", 5.0, || st.now.lock().unwrap().as_ref().and_then(|n| n.position) == Some(2.0));
     assert_eq!(*rec.fullscreen.lock().unwrap(), vec![true], "said again: nothing more");
     // the page's button: mpv's property is set, the window at once
     assert!(!media_cmds::player_fullscreen_of(&st, false));
@@ -179,15 +181,16 @@ fn stop_asks_mpv_to_quit_and_the_play_ends_as_usual() {
     let mpv = testkit::mpv_for(&path.to_string_lossy());
     mpv.say(r#"{"event":"property-change","name":"percent-pos","data":42.0}"#);
     mpv.say(r#"{"event":"property-change","name":"time-pos","data":600.0}"#);
-    std::thread::sleep(Duration::from_millis(200));
+    wait("the progress report reached the app", 5.0, || st.now.lock().unwrap().as_ref().and_then(|n| n.position) == Some(600.0));
     assert!(media_cmds::player_stop_of(&st));
-    wait("mpv was asked to quit", 5.0, || mpv.quits.load(std::sync::atomic::Ordering::SeqCst) == 1);
+    // Closing the still-running stand-in after end-file can send a second quit.
+    wait("mpv was asked to quit", 5.0, || mpv.quits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
     wait("the play ended", 10.0, || st.plays.all().is_empty());
     assert!(st.now.lock().unwrap().is_none());
     let ev = store::events(&db, w).unwrap();
     assert_eq!(ev.len(), 1, "progress recorded: {ev:?}");
     assert!(!store::watched_episodes(&db, w).unwrap().contains(&4), "42 %: not watched");
-    assert!(names(&events).contains(&"playback-ended".to_string()));
+    wait("the page was told playback ended", 10.0, || names(&events).contains(&"playback-ended".to_string()));
     assert!(mpv.player.gone());
 }
 
@@ -221,15 +224,14 @@ fn watched_seconds_reach_the_plays_journal_entry() {
     pos(701.0); // 2.5
     mpv.say(r#"{"event":"property-change","name":"percent-pos","data":50.0}"#);
     // a Trakt write session holds the app: the end stays in the journal, where its total can be read
-    let session = plays::tests::write_session(&st);
-    std::thread::sleep(Duration::from_millis(200));
+    let session = crate::fix4_tests::trakt_send(&st);
     mpv.say(r#"{"event":"end-file","reason":"quit","playlist_entry_id":1}"#);
     wait("the play ended into the journal", 10.0, || st.plays.all().is_empty());
     let entry = st.journal().read(&token).expect("the final entry waits in the journal");
     assert!(entry.ended);
     assert!((entry.sample.watched_sec - 2.5).abs() < 1e-6, "{:?}", entry.sample);
     assert_eq!(entry.sample.position, Some(701.0));
-    plays::tests::end_session(&session);
+    crate::fix4_tests::end_send(session);
     plays::apply_pending(&st);
     assert!(st.journal().all().is_empty(), "given to SQLite once the session is over");
     // and lands in watch_time (schema version 2) with the work and episode the play started for

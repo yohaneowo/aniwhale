@@ -43,7 +43,7 @@ local opts = {
     font = "Microsoft JhengHei",
     -- seconds the mouse may rest before the bar hides (while playing)
     hide_after = 2.5,
-    -- the bar is the small one below this window width (device pixels)
+    -- the bar is the small one below this window width (logical pixels)
     mini_below = 600,
     -- colours as RRGGBB
     accent = "34D399",
@@ -94,7 +94,6 @@ local state = {
     menu = nil, -- the open menu, see open_menu
     buttons = {}, -- hit boxes of the last render
     progress = nil, -- hit box of the progress line
-    layout = "full",
     -- the app's state (aniwhale-state); nothing is known until it arrives
     app = nil,
     ready_timer = nil,
@@ -385,7 +384,6 @@ local function danmaku_menu(anchor)
                             active = cur and math.abs(cur - val) < 1e-6 or false,
                             on = function()
                                 tell("aniwhale-danmaku-style", c.key, tostring(val))
-                                if state.app and state.app.style then state.app.style[c.key] = val end
                                 state.menu.items = root()
                                 state.menu.in_sub = false
                                 state.menu.sel = nil
@@ -461,6 +459,7 @@ local ACTIONS = {
     upscale = function() toggle_menu("upscale") end,
     speed = function() toggle_menu("speed") end,
     mini = function()
+        mp.set_property_bool("fullscreen", false)
         tell("aniwhale-mini")
         close_menu()
     end,
@@ -954,9 +953,8 @@ function state.render()
     end
     local ass = Ass.new()
     local s = state.scale
-    state.layout = (W < opts.mini_below) and "mini" or "full"
     if state.visible then
-        if state.layout == "mini" then
+        if W / s < opts.mini_below then
             render_mini(ass, W, H, s)
         else
             render_full(ass, W, H, s)
@@ -1066,7 +1064,11 @@ end
 local function on_wheel(d)
     local m = state.menu
     if m then
-        m.scroll = clamp(m.scroll + d, 0, math.max(0, #m.items - (m.rows or 1)))
+        local scroll = clamp(m.scroll + d, 0, math.max(0, #m.items - (m.rows or 1)))
+        if scroll == m.scroll then return end
+        m.scroll = scroll
+        -- The old hit boxes and keyboard selection belong to the previous rows.
+        m.hover, m.sel, m.item_boxes = nil, nil, nil
         request_render()
     end
 end

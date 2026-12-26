@@ -304,6 +304,13 @@ pub(crate) mod tests {
         return std::os::unix::fs::symlink(to, link).is_ok();
     }
 
+    fn remove_junction(link: &Path) {
+        #[cfg(windows)]
+        std::fs::remove_dir(link).unwrap();
+        #[cfg(unix)]
+        std::fs::remove_file(link).unwrap();
+    }
+
     /// H04 (fix 2): any link anywhere in the cache — the root, a folder deep
     /// below it, a file with a second name — stops the cache from being used.
     #[test]
@@ -328,13 +335,13 @@ pub(crate) mod tests {
         assert!(is_reparse(&link));
         let e = check_tree(&root).unwrap_err().to_string();
         assert!(e.contains("連結") && e.contains("link"), "{e}");
-        std::fs::remove_dir(&link).unwrap();
+        remove_junction(&link);
         check_tree(&root).unwrap();
         // the cache root itself
         let other_root = tmp.path().join("cache2");
         assert!(junction(&other_root, &outside));
         assert!(check_tree(&other_root).is_err());
-        std::fs::remove_dir(&other_root).unwrap();
+        remove_junction(&other_root);
         // a hard link: a file in the cache that is also a file outside it
         let hard = deep.join("ep01.mkv");
         std::fs::hard_link(outside.join("owner.txt"), &hard).unwrap();

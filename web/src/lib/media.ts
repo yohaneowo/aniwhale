@@ -95,12 +95,14 @@ export const RECHECK_GAP_MS = 10_000;
  * a second press for the same video within `gapMs` does not.
  */
 export function recheckGate(gapMs = RECHECK_GAP_MS) {
-  const last = new Map<string, number>();
+  const deadlines = new Map<string, number>();
+  const cooling = (key: string, now: number) => now < (deadlines.get(key) ?? -Infinity);
   return {
+    cooling,
     take(key: string, now: number): boolean {
-      const t = last.get(key);
-      if (t !== undefined && now - t < gapMs) return false;
-      last.set(key, now);
+      if (cooling(key, now)) return false;
+      for (const [k, until] of deadlines) if (until <= now) deadlines.delete(k);
+      deadlines.set(key, now + gapMs);
       return true;
     },
   };

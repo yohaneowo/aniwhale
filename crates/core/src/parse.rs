@@ -95,6 +95,7 @@ re!(re_season_cn, r"第\s*([0-9一二三四五六七八九十]{1,3})\s*[季期]"
 re!(re_season_en, r"(?i)(?:\bSeason\s*(\d{1,2})\b|\b(\d)(?:st|nd|rd|th)\s+Season\b|(?:^|[\s\[/(])S(\d{1,2})(?:\b|$))");
 re!(re_season_trailing, r"[^\d\s.:]\s([2-9])\s+(?:/|-|\[)");
 re!(re_ep_cn, r"第\s*(\d{1,4})\s*[集话話页頁]");
+re!(re_ep_dash_range, r"\s-\s+(\d{1,3})\s*-\s*(\d{1,3})(?:\+|\s|\[|$)");
 re!(re_ep_dash, r"\s-\s+(\d{1,4})(?:v\d)?(?:\s|\[|\(|$|\.)");
 re!(re_ep_dash_sp, r"\s-\s+(特别篇|特別篇|SP)\b");
 re!(re_ep_bracket, r"\[(\d{1,4})(?:v\d)?\]");
@@ -177,6 +178,13 @@ fn episode(t: &str, movie: bool) -> Ep {
     }
     if re_ep_dash_sp().is_match(t) {
         return Ep::Special;
+    }
+    // Require the leading dash here. "Season 2 - 46" is a single episode.
+    if let Some(c) = re_ep_dash_range().captures(t) {
+        let (a, b): (u32, u32) = (c[1].parse().unwrap(), c[2].parse().unwrap());
+        if a < b {
+            return Ep::Range(a, b);
+        }
     }
     if let Some(c) = re_ep_dash().captures(t) {
         return Ep::One(c[1].parse().unwrap());

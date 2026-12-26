@@ -112,7 +112,7 @@ fn r3_01_a_test_versions_database_in_use_stops_the_start() {
     assert_eq!(std::fs::read(&path).unwrap(), before, "the test version's database is as it was");
     let v: i64 = old_app.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
     assert_eq!(v, 8, "not upgraded");
-    let names: Vec<String> = std::fs::read_dir(tmp.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    let names: Vec<String> = std::fs::read_dir(tmp.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
     assert!(names.iter().all(|n| !n.contains("backup")), "nothing moved or copied: {names:?}");
 }
 
@@ -178,7 +178,7 @@ fn r3_09_a_test_versions_rebound_play_is_never_recorded() {
     assert_eq!(v, 7);
 }
 
-/// A first start with nothing there: a new database, this version's schema (2 since phase 3a).
+/// A first start creates a new database with the current schema.
 #[test]
 fn a_first_start_makes_a_database() {
     let tmp = tempfile::tempdir().unwrap();

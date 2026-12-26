@@ -39,9 +39,9 @@ describe("stats words (phase 3b)", () => {
     // 3b fix 1 (H5): an episode Trakt has not listed yet waits for Trakt, apart from 待同步
     expect(progressText(row({ behind: 0, pending: 1, unlisted: 2 }))).toBe("3/12 · 跟上 · 還有 1 集待同步 · Trakt 還沒收錄 2 集");
     // 3b fix 1 (H8): the page can say how old the aired list is
-    expect(airedAsOfText(row({ aired_as_of: "2026-11-20T06:05:00Z" }))).toMatch(/^已播 5 集是 11\/20 \d\d:\d\d 從 Trakt 讀到的$/);
+    expect(airedAsOfText(row({ aired_as_of: new Date(2026, 10, 20, 6, 5).toISOString() }))).toMatch(/^已播 5 集是 11\/20 \d\d:\d\d 從 Trakt 讀到的$/);
     expect(airedAsOfText(row())).toBeNull();
-    expect(airedAsOfText(row({ aired: null, aired_as_of: "2026-11-20T06:05:00Z" }))).toBeNull();
+    expect(airedAsOfText(row({ aired: null, aired_as_of: new Date(2026, 10, 20, 6, 5).toISOString() }))).toBeNull();
     expect(progressPercent(row({ pending: 3 }))).toEqual({ watched: 25, pending: 25 });
     expect(progressPercent(row({ total: null }))).toEqual({ watched: 0, pending: 0 });
   });
@@ -81,7 +81,8 @@ describe("boardNotice (phase 3b fix 2, review 2 H2): what is said above the boar
   });
   it("a failure names the selection it failed for and, when a board of another selection stays, whose it is", () => {
     const n = boardNotice({ state: "failed", error: "database is locked" }, week, season);
-    expect(n?.text).toBe("讀不到本週（書架上已對照的番）的數字（database is locked）。下面仍是本季（書架上已對照的番）的數字，不是本週的");
+    expect(boardNotice({ state: "failed", error: "x" }, allTrakt, week)?.text).toBe("讀不到本週（全部 Trakt 歷史）的數字（x）。下面仍是本週（書架上已對照的番）的數字");
+    expect(n?.text).toBe("讀不到本週（書架上已對照的番）的數字（database is locked）。下面仍是本季（書架上已對照的番）的數字");
     expect(n?.retry).toBe(true);
     expect(boardNotice({ state: "failed", error: "x" }, week, null)?.text).toBe("讀不到本週（書架上已對照的番）的數字：x");
     expect(boardNotice({ state: "failed", error: "x" }, week, week)?.text).toBe("重新讀取本週（書架上已對照的番）失敗（x）。下面是上次讀到的本週（書架上已對照的番）數字");

@@ -140,7 +140,7 @@ fn h6_an_end_that_clears_nothing_carries_no_version() {
     assert_eq!(media_cmds::end_now(&st, 42), None);
     // the event the page gets says `version: null` then
     let ev = plays::PlaybackEnded { play_id: 2, version: None, ..Default::default() };
-    assert!(serde_json::to_value(&ev).unwrap()["version"].is_null());
+    assert_eq!(serde_json::to_value(&ev).unwrap().get("version"), Some(&serde_json::Value::Null));
     assert_eq!(media_cmds::end_now(&st, 3), Some(b.version + 1));
 }
 
@@ -166,7 +166,7 @@ fn h6_a_late_end_through_the_real_path_leaves_the_next_record_alone() {
     wait("A's end is reported", 15.0, || events.lock().unwrap().iter().any(|(n, _)| n == "playback-ended"));
     let ended = events.lock().unwrap().iter().find(|(n, _)| n == "playback-ended").map(|(_, p)| p.clone()).unwrap();
     assert_eq!(ended["play_id"].as_u64(), Some(a_id));
-    assert!(ended["version"].is_null(), "A's end borrowed a version: {ended}");
+    assert_eq!(ended.get("version"), Some(&serde_json::Value::Null), "A's end must include a null version: {ended}");
     let after = st.now.lock().unwrap().snapshot();
     assert_eq!((after.version, after.now.as_ref().map(|n| n.id)), (s_b.version, Some(a_id + 1000)), "B's record and version are untouched");
     assert!(st.plays.all().is_empty(), "A left the list");
@@ -222,7 +222,15 @@ fn seed_a_data_folder_for_the_real_machine_run() {
     use chrono::{Duration as D, Timelike, Utc};
     let dir = std::path::PathBuf::from(std::env::var("ANIME_DESKTOP_3B_SEED").expect("ANIME_DESKTOP_3B_SEED"));
     std::fs::create_dir_all(&dir).unwrap();
-    let st = AppState::with(dir.clone(), testkit::offline, Arc::new(anime_core::secrets::MemoryStore::default())).unwrap();
+    let service = std::env::var("ANIME_DESKTOP_3B_SECRET_SERVICE").ok();
+    let secrets: Arc<dyn anime_core::secrets::SecretStore> = if let Some(explicit) = &service {
+        let name = crate::state::secret_service_for(Some(&dir), Some(explicit)).unwrap();
+        assert!(name.starts_with(anime_core::secrets::TEST_SERVICE_PREFIX), "{name}");
+        Arc::new(anime_core::secrets::CredentialManager::new(&name))
+    } else {
+        Arc::new(anime_core::secrets::MemoryStore::default())
+    };
+    let st = AppState::with(dir.clone(), testkit::offline, secrets).unwrap();
     let db = st.db().unwrap();
     let now = Utc::now();
     // `days` ago at `hour` UTC
@@ -318,15 +326,25 @@ fn seed_a_data_folder_for_the_real_machine_run() {
     )
     .unwrap();
     // a made-up device token, in the test store only (3c's rule names it; never the owner's)
-    if let Ok(explicit) = std::env::var("ANIME_DESKTOP_3B_SECRET_SERVICE") {
-        use anime_core::secrets::SecretStore;
-        let service = crate::state::secret_service_for(Some(&dir), Some(&explicit)).unwrap();
-        assert!(service.starts_with(anime_core::secrets::TEST_SERVICE_PREFIX), "{service}");
-        anime_core::secrets::CredentialManager::new(&service)
-            .set(&anime_core::danmaku::site::token_key(anime_core::danmaku::site::DEFAULT_BASE), "ydt_test_phase3b_not_a_real_token")
-            .unwrap();
+    if service.is_some() {
+        seed_unconfirmed_member(&st, &db);
     }
     println!("seeded {}", dir.display());
+}
+
+fn seed_unconfirmed_member(st: &AppState, db: &Db) {
+    use anime_core::danmaku::site;
+    site::store_token(st.secrets.as_ref(), site::DEFAULT_BASE, "ydt_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG").unwrap();
+    let status = crate::member_cmds::status_of(st, db, false).unwrap();
+    assert!(status.logged_in);
+    assert!(status.display_name.is_none() && status.member_trakt.is_none() && status.account.is_none());
+}
+
+#[test]
+fn the_seed_token_logs_in_without_confirming_a_member() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = testkit::app(tmp.path());
+    seed_unconfirmed_member(&st, &st.db().unwrap());
 }
 
 /// Removes what the seed put in the test Credential Manager store (the same

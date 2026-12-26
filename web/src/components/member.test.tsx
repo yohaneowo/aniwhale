@@ -13,9 +13,9 @@ const noop = () => undefined;
 const render = (el: React.ReactElement) => renderToString(el).replaceAll("<!-- -->", "");
 /** the opening tag of the button with this label */
 const button = (html: string, label: string) => {
-  const end = html.indexOf(`>${label}</button>`);
-  expect(end, label).toBeGreaterThan(-1);
-  return html.slice(html.lastIndexOf("<button", end), end);
+  const match = (html.match(/<button\b[^>]*>.*?<\/button>/gs) ?? []).find((b) => b.replace(/<[^>]+>/g, "").trim() === label);
+  expect(match, label).toBeDefined();
+  return match!.slice(0, match!.indexOf(">"));
 };
 
 const queue = (over: Partial<MemberQueue> = {}): MemberQueue => ({ pending: 0, held: 0, last_sent_at: null, last_error: null, last_error_at: null, items: [], ...over });
@@ -180,6 +180,13 @@ describe("member picks", () => {
     expect(quotaLine(view())).toBe("今天 5 次，還剩 4 次；加送 13 次");
   });
 
+  it("blocks quota mutations during a write while allowing read-only refresh", () => {
+    const html = render(<MemberPicks view={view()} quota={quotaOfView(view())} card={card()} error={null} busy={false} sending onDraw={noop} onRefresh={noop} />);
+    expect(button(html, "抽一張")).toContain('disabled=""');
+    expect(button(html, "換一張（跳過這張）")).toContain('disabled=""');
+    expect(button(html, "重新整理")).not.toContain('disabled=""');
+  });
+
   it("the quota used up is one clear message and the draw button is off", () => {
     const html = render(<MemberPicks view={view({ remaining_today: 0, bonus: 0 })} quota={quotaOfView(view({ remaining_today: 0, bonus: 0 }))} card={null} error={null} busy={false} onDraw={noop} onRefresh={noop} />);
     expect(html).toContain("今天的額度用完了（網站、Discord 和 app 共用），明天台北時間 0 點之後再抽。");
@@ -255,9 +262,9 @@ describe("member picks", () => {
 
 describe("member calendar", () => {
   it("groups the window by day with time, S/E and the episode title", () => {
-    const items = [item(), item({ airs_at: "2026-11-30T01:00:00Z", show_title: "Show", is_anime: false, source: "trakt", season: 2, episode: 1, episode_title: null, poster: null })];
+    const items = [item({ airs_at: new Date(2026, 10, 29, 23).toISOString() }), item({ airs_at: new Date(2026, 10, 30, 1).toISOString(), show_title: "Show", is_anime: false, source: "trakt", season: 2, episode: 1, episode_title: null, poster: null })];
     const days = groupByDay(items);
-    expect(days.map((d) => d.items.length)).toEqual(items.map(() => 1).slice(0, days.length));
+    expect(days.map((d) => [d.day, d.items.length])).toEqual([["2026-11-29", 1], ["2026-11-30", 1]]);
     expect(episodeLabel(item())).toBe("S1E9");
     expect(episodeLabel({ season: null, episode: 3 })).toBe("E3");
     const html = render(<MemberCalendarView cal={cal(items)} error={null} busy={false} onLoad={noop} onShift={noop} />);

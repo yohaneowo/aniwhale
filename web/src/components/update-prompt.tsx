@@ -45,9 +45,14 @@ export function UpdatePrompt() {
   const { s } = useUpdateStatus();
   // 「稍後」: not asked again for this version until the next start
   const [later, setLater] = useState<string | null>(null);
+  if (!s?.available || !shouldPrompt(s, later)) return null;
+  const version = s.available.version;
+  return <OfferDialog key={version} s={s} postpone={() => setLater(version)} />;
+}
+
+function OfferDialog({ s, postpone }: { s: UpdateStatus; postpone: () => void }) {
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
-  if (!s || !shouldPrompt(s, later)) return null;
   const now = () => {
     setBusy(true);
     setMsg(null);
@@ -58,7 +63,7 @@ export function UpdatePrompt() {
       .finally(() => setBusy(false));
   };
   return (
-    <Dialog open onOpenChange={(open) => !open && !busy && setLater(s.available?.version ?? null)}>
+    <Dialog open onOpenChange={(open) => !open && !busy && postpone()}>
       <DialogContent showCloseButton={false}>
         <DialogHeader>
           <DialogTitle>有新版本</DialogTitle>
@@ -66,7 +71,7 @@ export function UpdatePrompt() {
         </DialogHeader>
         <UpdatePromptBody s={s} busy={busy} msg={msg} />
         <DialogFooter>
-          <Button variant="outline" disabled={busy} onClick={() => setLater(s.available?.version ?? null)}>
+          <Button variant="outline" disabled={busy} onClick={postpone}>
             稍後
           </Button>
           <Button disabled={busy} onClick={now}>

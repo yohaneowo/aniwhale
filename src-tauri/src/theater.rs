@@ -935,6 +935,12 @@ impl Job {
         self.ended.load(Ordering::SeqCst)
     }
 
+    /// Tests: identify the live stand-in before spawn returns its pipe.
+    #[cfg(test)]
+    pub fn proxy_url(&self) -> String {
+        self.proxy.lock().unwrap().as_ref().unwrap().url()
+    }
+
     /// Tests: the pipe of its mpv, once one was started.
     #[cfg(test)]
     pub fn pipe_now(&self) -> Option<String> {
@@ -950,11 +956,13 @@ impl Job {
     /// What mpv reports (the IPC thread: memory only, never the disk).
     pub fn sample(&self, p: &Progress) {
         let mut g = self.pos.lock().unwrap_or_else(|e| e.into_inner());
-        if p.position.is_some() && p.position != g.position {
+        let position = p.position.or(g.position);
+        let duration = p.duration.or(g.duration);
+        if position != g.position || duration != g.duration {
             g.saved = false;
         }
-        g.position = p.position.or(g.position);
-        g.duration = p.duration.or(g.duration);
+        g.position = position;
+        g.duration = duration;
         g.watched = g.watched.max(p.watched_sec);
     }
 
@@ -1042,7 +1050,7 @@ impl Job {
         }
         st.db().and_then(|db| rows::write_resume(&db, &self.snap.member_key, &self.item_id, &self.source_id, &self.uid, p.position, p.duration))?;
         let mut g = self.pos.lock().unwrap_or_else(|e| e.into_inner());
-        if g.position == p.position {
+        if g.position == p.position && g.duration == p.duration {
             g.saved = true;
         }
         Ok(())
@@ -1763,10 +1771,13 @@ impl DanmakuSource for PlayDanmaku {
         a
     }
     fn comments(&self, episode_id: &str) -> Result<Vec<anime_core::danmaku::Comment>> {
+        self.comments_for(episode_id, None)
+    }
+    fn comments_for(&self, episode_id: &str, provider: Option<&str>) -> Result<Vec<anime_core::danmaku::Comment>> {
         #[cfg(test)]
         hold(&self.theater.holds.danmaku);
         self.current()?;
-        let c = self.src.comments(episode_id);
+        let c = self.src.comments_for(episode_id, provider);
         self.current()?;
         c
     }
@@ -1894,6 +1905,12 @@ fn worker(st: AppState, job: Arc<Job>) {
             let _ = job.write_resume(&st, false);
             next_resume = now + t.resume;
         }
+        // SQLite may have waited for a writer across the grant deadline.
+        let now = Instant::now();
+        if now >= grant_until {
+            job.stop(RENEW_LAPSED_NOTE);
+            return;
+        }
         if now < next_renew {
             continue;
         }
@@ -1904,7 +1921,6 @@ fn worker(st: AppState, job: Arc<Job>) {
             return;
         }
         let played = job.played.lock().unwrap_or_else(|p| p.into_inner()).next(job.watched());
-        job.renewals.fetch_add(1, Ordering::SeqCst);
         // review M6: the call is waited for only until the grant ends (the
         // answer of a call still on its way then is dropped)
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1914,7 +1930,11 @@ fn worker(st: AppState, job: Arc<Job>) {
             hold(&s.theater.holds.renew_thread);
             // review 2: approved on this thread, right before it goes to the
             // network (the thread's start is a wait of its own)
-            let answer = approve_play(&s, &j, || ()).and_then(|()| j.snap.client.renew(&j.plan.plan_id, Some(played)));
+            let answer = approve_play(&s, &j, || Instant::now() < grant_until).and_then(|valid| {
+                anyhow::ensure!(valid, RENEW_LAPSED_NOTE);
+                j.renewals.fetch_add(1, Ordering::SeqCst);
+                j.snap.client.renew(&j.plan.plan_id, Some(played))
+            });
             let _ = tx.send(answer);
         });
         let answer = match rx.recv_timeout(grant_until.saturating_duration_since(Instant::now())) {

@@ -7,7 +7,7 @@
 use anime_core::db::Db;
 use anime_core::gate::{self, Outcome};
 use anime_core::http::{json_response, Method, Recorder, Request, Response};
-use anime_core::model::{Kind, MapStatus, WriteOp};
+use anime_core::model::{EpisodeEvent, Kind, MapStatus, WriteOp};
 use anime_core::secrets::{MemoryStore, SecretStore};
 use anime_core::store::{self, MappingRow, NewWork};
 use anime_core::sync::{self, Prepared};
@@ -226,17 +226,18 @@ fn new_unconfirmed_items_make_the_plan_stale() {
 fn items_trakt_already_has_are_not_sent_again() {
     let w = world(MapStatus::Auto, true);
     gate::set_live_write(&w.db, true).unwrap();
-    finish_episode(&w, 1);
-    finish_episode(&w, 2);
+    for ep in [1, 2] {
+        let at = format!("2021-01-0{ep}T12:00:00Z");
+        store::add_event(&w.db, w.work, ep, EpisodeEvent::Progress(93.0), Some(at)).unwrap();
+    }
     let p = pending(&w);
+    let [WriteOp::AddHistory { season: 1, watched_at, .. }] = p.ops.as_slice() else { panic!("expected S1 history, got {:?}", p.ops) };
+    let expected_time = watched_at.get(&2).expect("episode 2 has a confirmed timestamp");
     w.fake.watched.lock().unwrap().insert(1); // e.g. the website marked it meanwhile
     confirm(&w, p.id, &p.hash).unwrap();
     let sent: Vec<Request> = w.http.requests().into_iter().filter(|r| r.method == Method::Post).collect();
     assert_eq!(sent.len(), 1);
-    assert_eq!(
-        sent[0].body.as_ref().unwrap()["shows"][0]["seasons"][0]["episodes"],
-        json!([{"number": 2, "watched_at": sent[0].body.as_ref().unwrap()["shows"][0]["seasons"][0]["episodes"][0]["watched_at"]}])
-    );
+    assert_eq!(sent[0].body.as_ref().unwrap()["shows"][0]["seasons"][0]["episodes"], json!([{"number": 2, "watched_at": expected_time}]));
 }
 
 #[test]
@@ -290,6 +291,57 @@ fn turning_live_on_does_not_send_earlier_dry_runs() {
     assert_eq!(posts(&w), 0);
 }
 
+// These sources are rustfmt-formatted. Skip one test item at a time,
+// stopping at the first dedented line even if its closing brace is missing.
+fn production_code(text: &str) -> String {
+    let mut lines = text.lines().filter(|line| !line.trim_start().starts_with("//") && !line.trim().is_empty()).peekable();
+    let mut code = String::new();
+    while let Some(line) = lines.next() {
+        if line.trim() == "#[cfg(test)]" {
+            while lines.next_if(|next| next.trim_start().starts_with("#[") && next.trim_end().ends_with(']')).is_some() {}
+            let Some(item) = lines.next() else { break };
+            if item.trim_end().ends_with('{') {
+                let indent = item.len() - item.trim_start().len();
+                while lines.next_if(|next| next.len() - next.trim_start().len() > indent).is_some() {}
+                lines.next_if(|next| next.trim() == "}");
+            }
+            continue;
+        }
+        code.push_str(line);
+        code.push('\n');
+    }
+    code
+}
+
+#[test]
+fn write_scan_keeps_production_code_between_and_after_test_items() {
+    let code = production_code(
+        r#"
+#[cfg(test)]
+mod testkit;
+struct Client {
+    #[cfg(test)]
+    fake: bool,
+    live: bool,
+}
+impl Client {
+    #[cfg(test)]
+    fn fake(&self) {
+        self.post_sync("test");
+    }
+    fn send(&self) { self.post_sync("live"); }
+}
+#[cfg(test)]
+mod tests {
+    fn simulated() { confirm_live(); }
+}
+fn main() { set_live_write(true); }
+"#,
+    );
+    assert!(!code.contains("testkit") && !code.contains("fake") && !code.contains("confirm_live("));
+    assert!(code.contains("live: bool") && code.contains("post_sync(") && code.contains("set_live_write("));
+}
+
 /// Source scan: the only code that may POST to Trakt's write endpoints is the
 /// gate (via `post_sync` in trakt/write.rs). OAuth token calls live in auth.rs.
 #[test]
@@ -307,12 +359,7 @@ fn no_other_write_paths() {
     for f in &files {
         let rel = f.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
         let text = std::fs::read_to_string(f).unwrap();
-        // strip the test module (test doubles) and comment lines
-        let code: String = text.split("#[cfg(test)]").next().unwrap().lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join(
-            "
-",
-        );
-        let code = code.as_str();
+        let code = production_code(&text);
         for (needle, allowed) in [
             ("post_sync(", &["crates/core/src/gate.rs", "crates/core/src/trakt/write.rs"][..]),
             // phase 3c: member_tests drives a live write end to end to check what the server is told afterwards
@@ -425,7 +472,7 @@ fn walk(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 fn m1_release_builds_have_no_local_test_theater() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
     let theater = std::fs::read_to_string(root.join("crates/core/src/member/theater.rs")).unwrap();
-    let code = theater.split("#[cfg(test)]").next().unwrap();
+    let code = production_code(&theater);
     // the cookie: only under debug assertions
     let cookie = code.find("return Some(\"yo_media_l\")").expect("the local cookie name");
     assert!(code[..cookie].trim_end().ends_with("#[cfg(debug_assertions)]"), "yo_media_l is for debug builds only");

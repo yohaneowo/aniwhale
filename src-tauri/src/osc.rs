@@ -20,8 +20,8 @@
 //!   Fix 1 (review H1): it no longer starts a thread per message. Each
 //!   message is checked first ([`Request::parse`]: a known name, the exact
 //!   number of arguments, short ones, numbers that are numbers), then put
-//!   on the play's own bounded queue ([`Queue`]: a duplicate of a pending
-//!   request is folded into it, more than [`QUEUE_CAPACITY`] pending or more
+//!   on the play's own bounded queue ([`Queue`]: duplicate requests are
+//!   folded where safe, more than [`QUEUE_CAPACITY`] pending or more
 //!   than [`RATE_PER_SECOND`] accepted in a second are dropped), and one
 //!   worker thread per play carries them out in order. Anything that starts
 //!   a play goes through the usual flow (the media admission, the
@@ -50,7 +50,7 @@ use anime_core::player;
 use anime_core::store;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -172,7 +172,7 @@ pub struct OscState {
 }
 
 /// The episodes of a work for the bar: 1 … the work's count (or the highest
-/// episode anything knows), each with whether it was watched, plays now,
+/// episode anything knows), capped at [`MAX_EPISODE`], each with whether it was watched, plays now,
 /// and has a source (a local file, or a cache item — finished or not).
 pub fn episodes_of(st: &AppState, db: &anime_core::db::Db, work_id: i64, playing: Option<u32>) -> Result<Vec<Episode>> {
     let work = store::work(db, work_id)?;
@@ -180,21 +180,15 @@ pub fn episodes_of(st: &AppState, db: &anime_core::db::Db, work_id: i64, playing
     let items = media::bt_items_of_work(db, work_id)?;
     let watched = store::watched_episodes(db, work_id)?;
     let _ = st;
-    let max_known = files.iter().filter_map(|f| f.episode).chain(items.iter().filter_map(|i| i.episode)).chain(watched.iter().copied()).chain(playing).max().unwrap_or(0);
-    let n = work.eps.unwrap_or(0).max(max_known);
-    Ok((1..=n)
-        .map(|ep| Episode {
-            ep,
-            watched: watched.contains(&ep),
-            playing: playing == Some(ep),
-            source: files.iter().any(|f| f.episode == Some(ep)) || items.iter().any(|i| i.episode == Some(ep)),
-        })
-        .collect())
+    let sources: BTreeSet<_> = files.iter().filter_map(|f| f.episode).chain(items.iter().filter_map(|i| i.episode)).collect();
+    let max_known = sources.last().into_iter().chain(watched.last()).copied().chain(playing).max().unwrap_or(0);
+    let n = work.eps.unwrap_or(0).max(max_known).min(MAX_EPISODE);
+    Ok((1..=n).map(|ep| Episode { ep, watched: watched.contains(&ep), playing: playing == Some(ep), source: sources.contains(&ep) }).collect())
 }
 
 /// The episode 下一集 plays: the one right after `current`, if it has a source.
 pub fn next_of(episodes: &[Episode], current: Option<u32>) -> Option<u32> {
-    let want = current? + 1;
+    let want = current?.checked_add(1)?;
     episodes.iter().find(|e| e.ep == want && e.source).map(|e| e.ep)
 }
 
@@ -363,7 +357,13 @@ impl Queue {
         if self.closed {
             return Admitted::Ignored;
         }
-        if self.pending.contains(&r) {
+        // A setting can return to an earlier value (high, off, high). Only
+        // consecutive identical edits are redundant, even while the worker is busy.
+        let duplicate = match &r {
+            Request::Upscale(_) | Request::DanmakuStyle { .. } => self.pending.back() == Some(&r),
+            _ => self.pending.contains(&r),
+        };
+        if duplicate {
             return Admitted::Duplicate;
         }
         if now.duration_since(self.window) >= Duration::from_secs(1) {
@@ -408,6 +408,8 @@ pub const WORKER_END_WAIT: Duration = Duration::from_secs(15);
 pub struct Workers {
     live: AtomicUsize,
     #[cfg(test)]
+    admitting_episode: Mutex<Option<std::sync::mpsc::Sender<u64>>>,
+    #[cfg(test)]
     before_wait: Mutex<Option<Arc<dyn Fn(u64) + Send + Sync>>>,
 }
 
@@ -429,6 +431,14 @@ impl Workers {
     fn enter(&self) -> Live<'_> {
         self.live.fetch_add(1, Ordering::SeqCst);
         Live(self)
+    }
+
+    /// Signal once an episode request has left the queue and reached media admission.
+    #[cfg(test)]
+    pub fn next_episode_admission(&self) -> std::sync::mpsc::Receiver<u64> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self.admitting_episode.lock().unwrap() = Some(tx);
+        rx
     }
 
     /// What every worker of this app does right before it waits (the queue
@@ -626,9 +636,14 @@ pub fn set_upscale(st: &AppState, id: u64, mode: &str) -> Result<()> {
 /// admission like 播放 pressed on the page; whatever plays now ends first
 /// (`switch_away`, inside the flow).
 pub fn play_episode(st: &AppState, id: u64, ep: u32) -> Result<()> {
-    let work_id = st.now.lock().unwrap().as_ref().filter(|n| n.id == id).and_then(|n| n.work_id).context("這次播放已經結束，或不知道是哪部作品")?;
     let db = st.db()?;
+    #[cfg(test)]
+    if let Some(tx) = st.bar_workers.admitting_episode.lock().unwrap().take() {
+        let _ = tx.send(id);
+    }
     let _adm = gate::admit_media(&db, Duration::from_secs(5))?;
+    // A page start can replace the originating play while this worker waits.
+    let work_id = st.now.lock().unwrap().as_ref().filter(|n| n.id == id).and_then(|n| n.work_id).context("這次播放已經結束，或不知道是哪部作品")?;
     gate::ensure_idle(&db)?;
     if let Some(f) = store::files_of_work(&db, work_id)?.into_iter().find(|f| f.episode == Some(ep)) {
         media_cmds::play_local(st, &db, f.id)?;
@@ -653,7 +668,7 @@ mod tests {
 
     #[test]
     fn the_configuration_folder_holds_the_bar() {
-        let dir = config_dir().expect("the source tree has mpv-config (a development build)");
+        let dir = resolve(&candidates(false, None, None)).expect("the source tree has mpv-config");
         for f in ["scripts/aniwhale.lua", "mpv.conf", "input.conf", "shaders/anime4k/Anime4K_Clamp_Highlights.glsl", "shaders/anime4k/LICENSE"] {
             assert!(dir.join(f).is_file(), "{f}");
         }

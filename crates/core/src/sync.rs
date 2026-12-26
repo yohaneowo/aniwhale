@@ -62,7 +62,13 @@ pub fn season_facts(seasons: &[Season], show_status: Option<&str>, season: u32, 
     };
     let listed: BTreeSet<u32> = s.episodes.iter().map(|e| e.number).collect();
     let aired: BTreeSet<u32> = s.episodes.iter().filter(|e| e.first_aired.as_deref().is_some_and(|a| aired_before(a, now))).map(|e| e.number).collect();
-    let last = unit_eps.map(|u| episode_start + u.max(1) - 1);
+    let last = match unit_eps {
+        Some(u) => match episode_start.checked_add(u.saturating_sub(1)) {
+            Some(n) => Some(n),
+            None => return SeasonFacts { trakt_season_eps: listed.iter().max().copied(), trakt_aired: None, status: AirStatus::Unknown },
+        },
+        None => None,
+    };
     let in_unit = |n: u32| n >= episode_start && last.is_none_or(|l| n <= l);
     let recent_from = now - Duration::days(AIRING_WINDOW_DAYS);
     let airs_now = s
@@ -96,8 +102,8 @@ pub fn doubts(f: &SeasonFacts, season: u32, episode_start: u32, unit_eps: Option
     match (f.trakt_season_eps, unit_eps) {
         (None, _) => d.push(format!("Trakt 第 {season} 季沒有集數表，無法核對")),
         (Some(ts), Some(u)) if f.status != AirStatus::Airing => {
-            let last = episode_start + u.max(1) - 1;
-            if ts < episode_start || last > ts + MAX_EXTRA_EPS {
+            let last = u64::from(episode_start) + u64::from(u.saturating_sub(1));
+            if ts < episode_start || last > u64::from(ts.saturating_add(MAX_EXTRA_EPS)) {
                 d.push(format!("集數對不上：Bangumi {u} 集放不進 Trakt 第 {season} 季（{ts} 集，從第 {episode_start} 集起）"));
             }
         }
@@ -227,7 +233,12 @@ pub fn compute_mapping(db: &Db, trakt: &Trakt, tables: &Tables, work_id: i64, fo
         version: 0,
         air_status: String::new(),
     };
-    if !store::save_mapping_checked(db, work_id, &row, Some(expected))? {
+    if !db.immediate(|| {
+        if store::work(db, work_id)?.uid != w.uid {
+            anyhow::bail!("搜尋對照時作品被換掉了，請重新搜尋");
+        }
+        store::save_mapping_checked(db, work_id, &row, Some(expected))
+    })? {
         // the owner decided something while Trakt was searched: theirs wins
         return store::mapping(db, work_id)?.context("對照被刪掉了");
     }
@@ -240,6 +251,10 @@ const CONFIRMED: &str = "手動確認";
 
 /// The owner picked a mapping by hand → `manual` (can write).
 pub fn set_manual_mapping(db: &Db, trakt: &Trakt, work_id: i64, kind: Kind, trakt_id: u64, title: &str, season: u32, episode_start: u32) -> Result<MappingRow> {
+    if kind == Kind::Show {
+        let offset = store::work(db, work_id)?.eps.unwrap_or(1).saturating_sub(1);
+        episode_start.max(1).checked_add(offset).context("起始集數太大，請重新輸入")?;
+    }
     let old = store::mapping(db, work_id)?;
     let mut reasons = vec![CONFIRMED.to_string()];
     if let Some(o) = &old {
@@ -326,13 +341,18 @@ fn compute_ops(db: &Db, trakt: &Trakt, work_id: i64) -> Result<std::result::Resu
     if !row.status.can_write() {
         return Ok(Err(format!("對照狀態是 {}，要先在作品頁確認對照才會產生差異", row.status.as_str())));
     }
-    if !trakt.logged_in() {
+    // Session pins the token. Keep that pin local to this batch of reads.
+    let reader = Trakt::new(trakt.http.clone(), trakt.secrets.clone(), &trakt.client_id, &trakt.redirect_uri).with_pacer(trakt.pacer().clone());
+    if !reader.logged_in() {
         return Ok(Err("還沒登入 Trakt：登入後才能讀回 Trakt 現況、產生差異".into()));
     }
-    let Some(account) = store::account_id(db)? else {
+    if store::account_id(db)?.is_none() {
         return Ok(Err("不知道登入的是哪個 Trakt 帳號：請到設定頁登出再登入一次（差異要綁定帳號）".into()));
+    }
+    let Some(session) = crate::stats::Session::open(db, &reader)? else {
+        return Ok(Err("Trakt 登入已變更，請重新讀取".into()));
     };
-    let row = refresh_season(db, trakt, work_id)?.unwrap_or(row);
+    let row = refresh_season(db, &reader, work_id)?.unwrap_or(row);
     if !row.status.can_write() {
         return Ok(Err(format!(
             "自動對照有疑問，要先在作品頁確認對照：{}",
@@ -341,11 +361,11 @@ fn compute_ops(db: &Db, trakt: &Trakt, work_id: i64) -> Result<std::result::Resu
     }
     let Some(m) = store::model_mapping(&w, &row) else { return Ok(Err("對照缺 Trakt 條目".into())) };
     // what this read-back can speak for: the state right before it is taken (5H4)
-    let before = store::before_read(db, &account, m.kind, m.trakt_id)?;
-    let t = trakt.trakt_state(&m)?;
-    let p = plan_for(db, &account, work_id, &m, &t, &before)?;
+    let before = store::before_read(db, &session.account, m.kind, m.trakt_id)?;
+    let t = reader.trakt_state(&m)?;
+    let p = session.write(db, || plan_for(db, &session.account, work_id, &m, &t, &before))?;
     let title = if row.trakt_title.is_empty() { format!("trakt {}", m.trakt_id) } else { row.trakt_title.clone() };
-    Ok(Ok(Computed { target: Target { kind: m.kind, trakt_id: m.trakt_id, title }, plan: p, mapping_version: row.version, mapping: m, account }))
+    Ok(Ok(Computed { target: Target { kind: m.kind, trakt_id: m.trakt_id, title }, plan: p, mapping_version: row.version, mapping: m, account: session.account }))
 }
 
 /// Read Trakt, plan, and save a pending plan for review. Sends nothing.
@@ -405,11 +425,79 @@ pub fn refresh_work_info(db: &Db, http: &dyn crate::http::Http, work_id: i64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::{json_response, Recorder};
     use crate::mapping::Episode;
+    use crate::secrets::{MemoryStore, SecretStore};
     use chrono::TimeZone;
+    use std::sync::Arc;
 
     fn season(n: u32, eps: &[(u32, Option<&str>)]) -> Season {
         Season { number: n, episodes: eps.iter().map(|(e, a)| Episode { number: *e, first_aired: a.map(String::from) }).collect() }
+    }
+
+    #[test]
+    fn manual_episode_range_cannot_wrap_or_overwrite_a_mapping() -> Result<()> {
+        let db = Db::open_in_memory()?;
+        let work = store::upsert_work(&db, &store::NewWork { eps: Some(12), ..Default::default() })?;
+        let http = Arc::new(Recorder::new(|_| panic!("invalid mapping should not fetch a season")));
+        let trakt = Trakt::new(http, Arc::new(MemoryStore::default()), "cid", "");
+        let original = set_manual_mapping(&db, &trakt, work, Kind::Movie, 1, "movie", 1, 1)?;
+        assert!(set_manual_mapping(&db, &trakt, work, Kind::Show, 2, "show", 1, u32::MAX).is_err());
+        assert_eq!(store::mapping_version(&db, work)?, Some(original.version));
+        let f = season_facts(&[season(1, &[(12, None)])], Some("ended"), 1, u32::MAX, Some(12), Utc::now());
+        assert_eq!(f.status, AirStatus::Unknown);
+        assert!(!doubts(&f, 1, u32::MAX, Some(12)).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_match_cannot_land_on_a_reused_work_id() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("library");
+        let db = Db::open(&path)?;
+        let id = store::upsert_work(&db, &store::NewWork { name: "Original".into(), ..Default::default() })?;
+        let http = Arc::new(Recorder::new(move |_| {
+            let other = Db::open(&path).unwrap();
+            store::delete_work(&other, id).unwrap();
+            let replacement = store::upsert_work(&other, &store::NewWork { name: "Replacement".into(), ..Default::default() }).unwrap();
+            assert_eq!(replacement, id);
+            json_response(200, json!([]))
+        }));
+        let trakt = Trakt::new(http, Arc::new(MemoryStore::default()), "cid", "").unpaced();
+        assert!(compute_mapping(&db, &trakt, &Tables::default(), id, false).is_err());
+        assert_eq!(store::work(&db, id)?.name, "Replacement");
+        assert!(store::mapping(&db, id)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn login_change_during_read_leaves_the_hold_unresolved() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("library");
+        let db = Db::open(&path)?;
+        let id = store::upsert_work(&db, &store::NewWork::default())?;
+        store::set_account(&db, Some(("a", "Alice")))?;
+        let secrets = Arc::new(MemoryStore::default());
+        let token = json!({"access_token":"AT", "refresh_token":"RT", "created_at":Utc::now().timestamp(), "expires_in":7776000});
+        secrets.set(crate::trakt::TOKEN_KEY, &token.to_string())?;
+        let http = Arc::new(Recorder::new(move |r| {
+            if r.url.contains("/history/movies/") {
+                store::set_account(&Db::open(&path).unwrap(), Some(("b", "Bob"))).unwrap();
+                return json_response(200, json!([{}]));
+            }
+            json_response(200, json!([]))
+        }));
+        let trakt = Trakt::new(http, secrets, "cid", "").unpaced();
+        let mapping = set_manual_mapping(&db, &trakt, id, Kind::Movie, 1, "movie", 1, 1)?;
+        let target = Target { kind: Kind::Movie, trakt_id: 1, title: "movie".into() };
+        let plan = store::insert_plan(&db, id, &target, &Plan::default(), mapping.version, "a")?;
+        let atom = crate::model::Atom::MovieHistory { watched_at: None };
+        store::add_hold(&db, "a", &target, &atom, "unknown", plan, id, "request")?;
+        let err = prepare_plan(&db, &trakt, id).unwrap_err();
+        assert!(err.is::<crate::stats::SessionChanged>(), "{err:#}");
+        assert_eq!(store::holds_of(&db, "a", Kind::Movie, 1)?.len(), 1);
+        assert!(trakt.pinned_token().is_none());
+        Ok(())
     }
 
     #[test]
@@ -481,7 +569,6 @@ mod tests {
 
     #[test]
     fn stale_bangumi_info_is_refreshed_once_a_day() {
-        use crate::http::{json_response, Recorder};
         let db = Db::open_in_memory().unwrap();
         let id = store::upsert_work(&db, &store::NewWork { bgm_id: Some(77), name: "新番".into(), ..Default::default() }).unwrap();
         let http = Recorder::new(|_| {

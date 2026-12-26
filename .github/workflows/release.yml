@@ -75,7 +75,7 @@ jobs:
           $cargo = Get-Content Cargo.toml -Raw
           if ($cargo -notmatch '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([0-9A-Za-z.+-]+)"') { throw "no version in Cargo.toml" }
           $version = $Matches[1]
-          if ($tag -ne "v$version") { throw "tag $tag is not v$version (Cargo.toml [workspace.package] version)" }
+          if ($tag -cne "v$version") { throw "tag $tag is not v$version (Cargo.toml [workspace.package] version)" }
           $notes = "docs/release-notes/$version.md"
           if (-not (Test-Path $notes)) { throw "no release notes: $notes" }
           "version=$version" >> $env:GITHUB_OUTPUT

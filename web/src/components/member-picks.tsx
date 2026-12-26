@@ -13,6 +13,7 @@ type Props = {
   card: PickCard | null;
   error: string | null;
   busy: boolean;
+  sending?: boolean;
   onDraw: (filters: DrawFilters) => void;
   onRefresh: () => void;
 };
@@ -77,7 +78,7 @@ function PickRow({ p }: { p: PickItem }) {
 }
 
 /** 推薦 and 抽推薦: the website's anime recommendation, its shared daily quota and owo rules. */
-export function MemberPicks({ view, quota, card, error, busy, onDraw, onRefresh }: Props) {
+export function MemberPicks({ view, quota, card, error, busy, sending, onDraw, onRefresh }: Props) {
   const [genre, setGenre] = useState("");
   const [decade, setDecade] = useState("");
   const [format, setFormat] = useState("");
@@ -171,11 +172,11 @@ export function MemberPicks({ view, quota, card, error, busy, onDraw, onRefresh 
             </label>
           </div>
           <div className="flex items-center gap-2">
-            <Button disabled={busy || exhausted} onClick={() => onDraw(filters())}>
+            <Button disabled={busy || sending || exhausted} onClick={() => onDraw(filters())}>
               {busy ? "抽卡中…（最多 3 分多鐘）" : "抽一張"}
             </Button>
             {card && (
-              <Button variant="outline" disabled={busy || exhausted} onClick={() => onDraw(filters(card.pick_id))}>
+              <Button variant="outline" disabled={busy || sending || exhausted} onClick={() => onDraw(filters(card.pick_id))}>
                 換一張（跳過這張）
               </Button>
             )}

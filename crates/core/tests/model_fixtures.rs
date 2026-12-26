@@ -29,6 +29,9 @@ fn prototype_30_conflict_fixtures() {
 #[test]
 fn exception_fixtures() {
     let cases = load("model/exceptions.json");
+    let mut ids: Vec<_> = cases.iter().map(|c| c.id.as_u64().unwrap()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (101..=108).chain(201..=210).collect::<Vec<u64>>());
     let s = run(&cases);
     assert!(s.mismatches.is_empty(), "{}", s.mismatches.join("\n"));
     assert_eq!(s.matched, s.cases);

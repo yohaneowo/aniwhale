@@ -148,6 +148,12 @@ impl<B: Backend> Bt<B> {
         self.lock().engine.clone()
     }
 
+    /// Stop the current engine before launching the installer. The caller
+    /// holds media admission until launch fails or the process exits.
+    pub fn stop_for_update(&self) {
+        Self::revoke(&mut self.lock());
+    }
+
     /// The app closes: everything stops now, and no BT work starts again.
     pub fn exit(&self) {
         let mut st = self.lock();
@@ -249,6 +255,21 @@ mod tests {
             })),
             made,
         )
+    }
+
+    #[test]
+    fn preparing_an_update_revokes_permits_without_reopening_an_exiting_app() {
+        let (bt, made) = counted();
+        let old = bt.admit(|| Ok(true)).unwrap();
+        bt.stop_for_update();
+        assert!(!bt.valid(&old));
+        assert!(old.engine().closed.load(Ordering::SeqCst));
+        let new = bt.admit(|| Ok(true)).unwrap();
+        assert!(bt.valid(&new));
+        assert_eq!(made.load(Ordering::SeqCst), 2);
+        bt.exit();
+        bt.stop_for_update();
+        assert_eq!(bt.admit(|| Ok(true)).err().unwrap().to_string(), EXITING);
     }
 
     #[test]

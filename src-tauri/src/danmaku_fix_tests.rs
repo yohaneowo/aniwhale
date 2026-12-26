@@ -23,7 +23,8 @@ use anime_core::sources::rss;
 use anime_core::store::{self, NewWork};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 
 /// What the stand-in proxy was asked: each request's first line and JSON body.
 type Asked = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
@@ -66,53 +67,123 @@ fn cached(st: &AppState, db: &Db, w: i64, ep: u32) -> (i64, PathBuf) {
     (it.id, dir.join(name))
 }
 
-/// The website's danmaku proxy on 127.0.0.1: one exact match, one comment.
-/// Its base, and the requests it answered (first line, JSON body).
-fn proxy() -> (String, Asked) {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
-    let n: Asked = Arc::new(Mutex::new(vec![]));
-    let count = n.clone();
-    std::thread::spawn(move || {
-        for s in l.incoming().flatten() {
-            let mut r = BufReader::new(s);
-            let mut first = String::new();
-            let _ = r.read_line(&mut first);
-            let mut len = 0usize;
-            loop {
-                let mut h = String::new();
-                if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
-                    break;
-                }
-                if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
-                    len = v.trim().parse().unwrap_or(0);
-                }
-            }
-            let mut body = vec![0u8; len];
-            let _ = r.read_exact(&mut body);
-            count.lock().unwrap().push((first.trim().to_string(), serde_json::from_slice(&body).unwrap_or_default()));
-            let answer = if first.starts_with("POST /api/danmaku/match") {
-                serde_json::json!({"provider": "dandanplay", "isMatched": true, "matches": [{"episodeId": "123450005", "animeTitle": "テスト", "episodeTitle": "テスト", "shift": 0}]})
-            } else if first.starts_with("GET /api/danmaku/comment/123450005") {
-                serde_json::json!({"comments": [{"id": 1, "time": 1.5, "mode": "scroll", "color": 16777215, "text": "hi"}]})
-            } else {
-                serde_json::json!({"error": "notFound"})
-            };
-            let b = answer.to_string();
-            let status = if answer.get("error").is_some() { "404 Not Found" } else { "200 OK" };
-            let mut s = r.into_inner();
-            let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
-        }
-    });
-    (base, n)
+/// Both danmaku fixtures serve one comment, with a configurable match.
+#[must_use = "keep the proxy alive until the app finishes its requests"]
+pub(crate) struct Proxy {
+    requests: Asked,
+    found: Arc<AtomicBool>,
+    stop: mpsc::Sender<()>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
-/// The app talks to the stand-in proxy with a test token.
-pub(crate) fn use_proxy(st: &AppState, db: &Db) -> Asked {
-    let (base, n) = proxy();
+impl Proxy {
+    pub(crate) fn asked(&self) -> usize {
+        matches_asked(&self.requests).len()
+    }
+
+    pub(crate) fn last(&self) -> serde_json::Value {
+        matches_asked(&self.requests).pop().unwrap()
+    }
+
+    pub(crate) fn finds(&self, yes: bool) {
+        self.found.store(yes, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        let result = self.worker.take().unwrap().join();
+        if !std::thread::panicking() {
+            result.unwrap();
+        }
+    }
+}
+
+fn serve(s: std::net::TcpStream, requests: &Asked, found: &AtomicBool, episode_id: &str) -> std::io::Result<()> {
+    s.set_nonblocking(false)?;
+    s.set_read_timeout(Some(Duration::from_secs(2)))?;
+    s.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let mut r = BufReader::new(s.take(64 * 1024));
+    let mut first = String::new();
+    r.read_line(&mut first)?;
+    let mut len = 0usize;
+    loop {
+        let mut h = String::new();
+        if r.read_line(&mut h)? == 0 {
+            return Ok(());
+        }
+        if h.trim().is_empty() {
+            break;
+        }
+        if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+            len = v.trim().parse().unwrap();
+        }
+    }
+    assert!(len <= 64 * 1024);
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body)?;
+    requests.lock().unwrap().push((first.trim().to_string(), serde_json::from_slice(&body).unwrap_or_default()));
+    let answer = if first.starts_with("POST /api/danmaku/match") {
+        if found.load(Ordering::SeqCst) {
+            serde_json::json!({"provider": "dandanplay", "isMatched": true, "matches": [{"episodeId": episode_id, "animeTitle": "テスト", "episodeTitle": "テスト", "shift": 0}]})
+        } else {
+            serde_json::json!({"provider": "dandanplay", "isMatched": false, "matches": []})
+        }
+    } else if first.starts_with(&format!("GET /api/danmaku/comment/{episode_id}")) {
+        serde_json::json!({"comments": [{"id": 1, "time": 1.5, "mode": "scroll", "color": 16777215, "text": "hi"}]})
+    } else {
+        serde_json::json!({"error": "notFound"})
+    };
+    let b = answer.to_string();
+    let status = if answer.get("error").is_some() { "404 Not Found" } else { "200 OK" };
+    let mut s = r.into_inner().into_inner();
+    write!(s, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len())
+}
+
+pub(crate) fn start_proxy(st: &AppState, db: &Db, episode_id: &'static str, matched: bool) -> Proxy {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
     db.set_setting(site::S_SITE_BASE, &base).unwrap();
     site::store_token(st.secrets.as_ref(), &base, TEST_TOKEN).unwrap();
-    n
+    let requests = Asked::default();
+    let found = Arc::new(AtomicBool::new(matched));
+    let (log, matches) = (requests.clone(), found.clone());
+    let (stop, shutdown) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        while shutdown.try_recv().is_err() {
+            match listener.accept() {
+                Ok((s, _)) => {
+                    let _ = serve(s, &log, &matches, episode_id);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if shutdown.recv_timeout(Duration::from_millis(10)).is_ok() {
+                        break;
+                    }
+                }
+                Err(e) => panic!("danmaku proxy accept failed: {e}"),
+            }
+        }
+    });
+    Proxy { requests, found, stop, worker: Some(worker) }
+}
+
+pub(crate) fn use_proxy(st: &AppState, db: &Db) -> Proxy {
+    start_proxy(st, db, "123450005", true)
+}
+
+/// Without an embedded host, app exit leaves local players running.
+pub(crate) struct LocalPlayer(pub testkit::FakeMpv);
+
+impl Drop for LocalPlayer {
+    fn drop(&mut self) {
+        self.0.hang_up();
+        let closed = self.0.player.close(Duration::ZERO);
+        if !std::thread::panicking() {
+            assert!(closed, "the local stand-in was still running");
+        }
+    }
 }
 
 fn episode_danmaku(st: &AppState, db: &Db, w: i64, ep: u32) -> serde_json::Value {
@@ -137,7 +208,7 @@ fn bug1_a_cached_play_writes_its_danmaku_key_to_the_item() {
     let db = st.db().unwrap();
     let w = work(&db);
     let (item, file) = cached(&st, &db, w, 5);
-    let asked = use_proxy(&st, &db);
+    let proxy = use_proxy(&st, &db);
     {
         let _adm = gate::admit_media(&db, Duration::from_secs(5)).unwrap();
         assert_eq!(media_cmds::play_cache_item(&st, &db, item).unwrap().source(), "cache");
@@ -145,7 +216,7 @@ fn bug1_a_cached_play_writes_its_danmaku_key_to_the_item() {
     wait("the danmaku were looked up", 20.0, || st.now.lock().unwrap().as_ref().is_some_and(|n| n.danmaku != "loading"));
     let now = st.now.lock().unwrap().clone().unwrap();
     assert_eq!(now.danmaku, "matched", "{:?}", now.danmaku_note);
-    assert!(asked.lock().unwrap().len() >= 2, "match and comments asked");
+    assert!(proxy.requests.lock().unwrap().len() >= 2, "match and comments asked");
     let key = now.media_key.clone().unwrap();
     assert_eq!(media::cached_media_key(&db, &file.to_string_lossy()).unwrap().as_deref(), Some(key.as_str()), "the file's key");
     let on_item = media::bt_item(&db, item).unwrap().media_key;
@@ -298,7 +369,8 @@ fn bangumi_id_and_episode_go_with_every_match() {
     let st = testkit::app(tmp.path());
     let db = st.db().unwrap();
     let w = work(&db); // Bangumi subject 7
-    let asked = use_proxy(&st, &db);
+    let proxy = use_proxy(&st, &db);
+    let asked = &proxy.requests;
     let base = saved_base(&db);
     let press = |f: &dyn Fn() -> anyhow::Result<media_cmds::PlayStarted>| {
         let _adm = gate::admit_media(&db, Duration::from_secs(5)).unwrap();
@@ -314,21 +386,22 @@ fn bangumi_id_and_episode_go_with_every_match() {
     let folder = store::add_folder(&db, &dir.to_string_lossy(), Some(w)).unwrap();
     let file = store::upsert_file(&db, folder, &path.to_string_lossy(), 4096, Some(4), &serde_json::json!({})).unwrap();
     assert_eq!(press(&|| media_cmds::play_local(&st, &db, file)).source(), "file");
+    let _local = LocalPlayer(testkit::mpv_for(&path.to_string_lossy()));
     n += 1;
-    let local = wait_for_match(&asked, n);
+    let local = wait_for_match(asked, n);
 
     // a cached episode 5
     let (item, _) = cached(&st, &db, w, 5);
     assert_eq!(press(&|| media_cmds::play_cache_item(&st, &db, item)).source(), "cache");
     n += 1;
-    let cache = wait_for_match(&asked, n);
+    let cache = wait_for_match(asked, n);
 
     // BT, episode 3 (the data is already in the cache folder: nothing leaves the machine)
     media::set_flag(&db, media::S_BT_ENABLED, true).unwrap();
     let rel = release_with_data(&st, &tmp.path().join("src"), "[G] テスト - 03 [1080p].mkv", "[G] テスト - 03 [1080p]");
     assert_eq!(press(&|| media_cmds::play_release(&st, &db, w, 3, &rel)).source(), "bt");
     n += 1;
-    let bt = wait_for_match(&asked, n);
+    let bt = wait_for_match(asked, n);
 
     println!("{{\"file\":{local},\"cache\":{cache},\"bt\":{bt}}}");
     for (what, body, ep) in [("file", &local, 4), ("cache", &cache, 5), ("bt", &bt, 3)] {
@@ -343,11 +416,11 @@ fn bangumi_id_and_episode_go_with_every_match() {
     std::fs::write(&f2, vec![6u8; 8192]).unwrap();
     assert_eq!(press(&|| media_cmds::play_cache_item(&st, &db, item2)).source(), "cache");
     n += 1;
-    let none = wait_for_match(&asked, n);
+    let none = wait_for_match(asked, n);
     assert_eq!(keys_of(&none), ["fileHash", "fileName", "fileSize"], "{none}");
     // every request went to the proxy set in 設定 (the stand-in counts only its own)
     assert!(base.starts_with("http://127.0.0.1:"));
-    assert_eq!(matches_asked(&asked).len(), 4);
+    assert_eq!(matches_asked(asked).len(), 4);
     plays::end_all_at_exit(&st);
 }
 
