@@ -948,14 +948,9 @@ pub fn cache_list(state: State<AppState>) -> R<Vec<CacheRow>> {
     let playing: Vec<i64> = state.plays.all().iter().filter_map(|a| a.item_id).collect();
     let mut out = vec![];
     let mut dir_size = cache_dir_sizes();
-    for item in media::bt_items(&db).map_err(err)? {
-        out.push(CacheRow {
-            bytes: dir_size(&item.dir),
-            running: playing.contains(&item.id),
-            finished: finished_file(&state.cache_root, &item).is_some(),
-            work_name: work_name(&db, item.work_id),
-            item,
-        });
+    for row in media::bt_display(&state.cache_root, media::bt_items(&db).map_err(err)?) {
+        let item = &row.item;
+        out.push(CacheRow { bytes: dir_size(&item.dir), running: playing.contains(&item.id), finished: row.finished(), work_name: work_name(&db, item.work_id), item: row.item });
     }
     Ok(out)
 }
@@ -1653,19 +1648,6 @@ pub struct WorkMedia {
     danmaku_source: SourceStatus,
 }
 
-/// The danmaku key of a cached item: the one its plays wrote to it, else
-/// (a finished file played before the cache wrote it to the item) the one
-/// kept for the finished file's path (`media_keys`, while size and time agree).
-fn item_media_key(st: &AppState, db: &Db, it: &BtItem) -> anyhow::Result<Option<String>> {
-    if let Some(k) = &it.media_key {
-        return Ok(Some(k.clone()));
-    }
-    match finished_file(&st.cache_root, it) {
-        Some(p) => media::cached_media_key(db, &p.to_string_lossy()),
-        None => Ok(None),
-    }
-}
-
 #[tauri::command(async)]
 pub fn work_media(state: State<AppState>, work_id: i64) -> R<WorkMedia> {
     let db = db!(state);
@@ -1675,24 +1657,18 @@ pub fn work_media(state: State<AppState>, work_id: i64) -> R<WorkMedia> {
 /// [`work_media`].
 pub fn work_media_of(state: &AppState, db: &Db, work_id: i64) -> anyhow::Result<WorkMedia> {
     let mut episodes: BTreeMap<u32, EpisodeMedia> = BTreeMap::new();
-    for it in media::bt_items_of_work(db, work_id)? {
+    let items = media::bt_items_of_work(db, work_id)?.into_iter().filter(|it| it.episode.is_some());
+    for row in media::bt_display(&state.cache_root, items) {
+        let it = &row.item;
         let Some(ep) = it.episode else { continue };
         let e = episodes.entry(ep).or_default();
         if e.danmaku.is_none() {
-            if let Some(k) = item_media_key(state, db, &it)? {
+            if let Some(k) = row.media_key(db)? {
                 e.danmaku = media::danmaku(db, &k)?.map(danmaku_view);
             }
         }
         let pct = it.file_len.filter(|l| *l > 0).map(|l| (it.have_bytes as f64 / l as f64 * 100.0).min(100.0));
-        e.bt.push(BtView {
-            id: it.id,
-            title: it.title.clone(),
-            state: it.state,
-            finished: finished_file(&state.cache_root, &it).is_some(),
-            percent: pct,
-            have_bytes: it.have_bytes,
-            file_len: it.file_len,
-        });
+        e.bt.push(BtView { id: it.id, title: it.title.clone(), state: it.state, finished: row.finished(), percent: pct, have_bytes: it.have_bytes, file_len: it.file_len });
     }
     for f in store::files_of_work(db, work_id)? {
         let Some(ep) = f.episode else { continue };
@@ -1732,12 +1708,14 @@ pub fn shelf_media_of(state: &AppState, db: &Db) -> anyhow::Result<BTreeMap<i64,
     }
 
     let mut seen: BTreeMap<(i64, u32), Episode> = BTreeMap::new();
-    for it in media::bt_items(db)? {
+    let items = media::bt_items(db)?.into_iter().filter(|it| it.work_id.is_some() && it.episode.is_some());
+    for row in media::bt_display(&state.cache_root, items) {
+        let it = &row.item;
         let (Some(w), Some(ep)) = (it.work_id, it.episode) else { continue };
         let e = seen.entry((w, ep)).or_default();
         e.bt = true;
-        e.cached |= finished_file(&state.cache_root, &it).is_some();
-        e.danmaku |= item_media_key(state, db, &it).ok().flatten().and_then(|k| media::danmaku(db, &k).ok().flatten()).is_some_and(|r| r.state == media::DanmakuState::Matched);
+        e.cached |= row.finished();
+        e.danmaku |= row.media_key(db).ok().flatten().and_then(|k| media::danmaku(db, &k).ok().flatten()).is_some_and(|r| r.state == media::DanmakuState::Matched);
     }
     for episode in media::local_danmaku_episodes(db)? {
         seen.entry(episode).or_default().danmaku = true;
