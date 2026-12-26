@@ -5,7 +5,7 @@ use anime_core::{
     http::{Http, Method, Request, Response},
     model::Mapping,
     secrets::{MemoryStore, SecretStore},
-    trakt::{Trakt, TOKEN_KEY},
+    trakt::{Trakt, MAX_PAGES, TOKEN_KEY},
 };
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -81,7 +81,7 @@ fn peak_bytes(count: usize) -> usize {
 #[test]
 fn more_pages_do_not_accumulate_json() {
     let one = peak_bytes(1);
-    let many = peak_bytes(20);
-    eprintln!("peak incremental allocation in bytes for 1 vs 20 pages per endpoint: {one} vs {many}");
+    let many = peak_bytes(MAX_PAGES as usize);
+    eprintln!("peak incremental allocation in bytes for 1 vs {MAX_PAGES} pages per endpoint: {one} vs {many}");
     assert!(many < 2 * one, "retained multiple pages of JSON");
 }
