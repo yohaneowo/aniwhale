@@ -1,5 +1,6 @@
 import type {
   AppInfo,
+  AppStatus,
   Calendar,
   Candidate,
   FolderView,
@@ -57,6 +58,7 @@ export function invokeCommand<T>(cmd: string, args?: Record<string, unknown>) {
 }
 
 export const api = {
+  appStatus: () => call<AppStatus>("app_status"),
   appInfo: () => call<AppInfo>("app_info"),
   // fix 4: removes every Credential Manager entry of the app (Trakt, device and test tokens); returns how many
   settings: () => call<Settings>("settings_get"),

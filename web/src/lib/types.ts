@@ -151,6 +151,8 @@ export type AppInfo = {
   trakt_account: string | null;
 };
 
+export type AppStatus = Pick<AppInfo, "live_write" | "pending_plans" | "sending">;
+
 export type Settings = {
   /** the owner's own Client ID (設定 → 進階); empty = the built-in one */
   trakt_client_id: string;

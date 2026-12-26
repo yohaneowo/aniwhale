@@ -8,7 +8,7 @@ import { api } from "@/lib/api";
 import { listenWhileMounted } from "@/lib/events";
 import { type Page, useNav } from "@/lib/nav";
 import { setRemoteSending, useSending } from "@/lib/sending";
-import type { AppInfo, PlaybackEnded } from "@/lib/types";
+import type { AppStatus, PlaybackEnded } from "@/lib/types";
 import { CachePage } from "@/pages/cache";
 import { CalendarPage } from "@/pages/calendar";
 import { MiniPlayer } from "@/components/mini-player";
@@ -45,7 +45,7 @@ const NAV: { page: Page; label: string; icon: typeof BookMarkedIcon }[] = [
 
 export function App() {
   const { route, go } = useNav();
-  const [info, setInfo] = useState<AppInfo | null>(null);
+  const [info, setInfo] = useState<AppStatus | null>(null);
   // review 3 A1: a 放映廳 play's notice goes with the identity it is about
   const [toast, setToast] = useNotice();
   const [tick, setTick] = useState(0);
@@ -64,7 +64,7 @@ export function App() {
   const sending = useSending();
   const refreshInfo = useCallback(() => {
     api
-      .appInfo()
+      .appStatus()
       .then((i) => {
         setInfo(i);
         setRemoteSending(i.sending);

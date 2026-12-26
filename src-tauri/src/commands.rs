@@ -48,6 +48,29 @@ macro_rules! idle {
 // ------------------------------------------------------------ app & settings
 
 #[derive(Serialize)]
+pub struct AppStatus {
+    live_write: bool,
+    pending_plans: usize,
+    sending: bool,
+}
+
+/// Header refreshes also run during a send. Keep Settings-only work off this path.
+#[tauri::command(async)]
+pub fn app_status(state: State<AppState>) -> R<AppStatus> {
+    read_app_status(&state)
+}
+
+fn read_app_status(state: &AppState) -> R<AppStatus> {
+    let db = db!(state);
+    Ok(AppStatus {
+        live_write: gate::live_write_enabled(&db).map_err(err)?,
+        pending_plans: store::count_plans(&db, "pending").map_err(err)?,
+        // Checks the session lock and recovers abandoned sends, just like app_info.
+        sending: gate::sending(&db).map_err(err)?,
+    })
+}
+
+#[derive(Serialize)]
 pub struct AppInfo {
     version: &'static str,
     data_dir: String,
@@ -69,6 +92,10 @@ pub struct AppInfo {
 
 #[tauri::command(async)]
 pub fn app_info(state: State<AppState>) -> R<AppInfo> {
+    read_app_info(&state)
+}
+
+fn read_app_info(state: &AppState) -> R<AppInfo> {
     let db = db!(state);
     let trakt = state.trakt(&db).map_err(err)?;
     let mpv = player::find_mpv(db.setting(S_MPV).map_err(err)?.as_deref());
@@ -660,3 +687,6 @@ pub fn write_log(state: State<AppState>, plan_id: Option<i64>) -> R<Vec<WriteLog
     let db = db!(state);
     store::write_log(&db, plan_id).map_err(err)
 }
+
+#[cfg(test)]
+mod status_tests;

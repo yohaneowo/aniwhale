@@ -81,27 +81,14 @@ import { App } from "@/App";
 import { MiniPlayer } from "@/components/mini-player";
 import { setInvoker } from "@/lib/api";
 import type { NowPlaying, NowSnapshot } from "@/lib/media-types";
-import type { AppInfo, PlaybackEnded } from "@/lib/types";
+import { isSending, setRemoteSending } from "@/lib/sending";
+import type { AppStatus, PlaybackEnded } from "@/lib/types";
 
 // ---- the IPC stand-in: every now_playing answer is held until the test releases it
 type Held = { resolve: (s: NowSnapshot) => void };
 let nowRequests: Held[] = [];
 let calls: string[] = [];
-const info: AppInfo = {
-  version: "t",
-  data_dir: "",
-  live_write: false,
-  trakt_client_id_set: false,
-  trakt_logged_in: false,
-  mpv_path: null,
-  tables_loaded: true,
-  pending_plans: 0,
-  sending: false,
-  interrupted_plans: 0,
-  holds: 0,
-  show_rating_write: false,
-  trakt_account: null,
-};
+let status: AppStatus;
 
 const play = (id: number, title: string): NowPlaying => ({
   id,
@@ -169,12 +156,13 @@ beforeEach(() => {
   effects = [];
   nowRequests = [];
   calls = [];
+  status = { live_write: false, pending_plans: 0, sending: false };
   listeners.clear();
   pendingListen = undefined;
   failedListen = undefined;
   setInvoker(<T,>(cmd: string) => {
     calls.push(cmd);
-    if (cmd === "app_info") return Promise.resolve(info as T);
+    if (cmd === "app_status") return Promise.resolve(status as T);
     if (cmd === "now_playing") return new Promise<T>((resolve) => nowRequests.push({ resolve: resolve as Held["resolve"] }));
     return Promise.reject(new Error(`unexpected command ${cmd}`));
   });
@@ -185,7 +173,26 @@ function unmount() {
 }
 afterEach(() => {
   unmount();
+  vi.useRealTimers();
+  setRemoteSending(false);
   setInvoker(async () => Promise.reject(new Error("no invoker")));
+});
+
+it("refreshes only header status until a remote send ends", async () => {
+  vi.useFakeTimers();
+  status = { live_write: true, pending_plans: 2, sending: true };
+  render();
+  await vi.advanceTimersByTimeAsync(0);
+  render();
+  expect(isSending()).toBe(true);
+  expect(calls).toEqual(["app_status"]);
+
+  status = { ...status, sending: false };
+  await vi.advanceTimersByTimeAsync(1500);
+  render();
+  expect(isSending()).toBe(false);
+  await vi.advanceTimersByTimeAsync(1500);
+  expect(calls).toEqual(["app_status", "app_status"]);
 });
 
 describe("App event subscriptions", () => {
