@@ -72,7 +72,7 @@ export const api = {
   traktLoginCancel: () => call<boolean>("trakt_login_cancel"),
   traktLoginReopen: () => call<boolean>("trakt_login_reopen"),
   traktLogout: () => call<void>("trakt_logout"),
-  calendar: (refresh = false) => call<Calendar>("calendar", { refresh }),
+  calendar: (mode: "load" | "revalidate" | "refresh") => call<Calendar>("calendar", { mode }),
   addWork: (bgmId: number, shelf: string | null) => call<Work>("add_work", { bgmId, shelf }),
   shelf: () => call<ShelfItem[]>("shelf"),
   workDetail: (id: number) => call<WorkDetail>("work_detail", { id }),
