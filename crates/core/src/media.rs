@@ -236,6 +236,12 @@ pub fn bt_items_of_work(db: &Db, work_id: i64) -> Result<Vec<BtItem>> {
     Ok(rows)
 }
 
+pub fn bt_items_for_episode(db: &Db, work_id: i64, episode: u32) -> Result<Vec<BtItem>> {
+    let mut st = db.conn.prepare("SELECT * FROM bt_items WHERE work_id = ?1 AND episode = ?2 ORDER BY id")?;
+    let rows = st.query_map(params![work_id, episode], bt_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 /// The engine resolved the torrent and the file to play. Another file than
 /// the one stored (not expected for one link and episode, but checked): its
 /// download and resume point start over.
