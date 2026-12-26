@@ -50,7 +50,7 @@ use anime_core::player;
 use anime_core::store;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -174,22 +174,24 @@ pub struct OscState {
 /// The episodes of a work for the bar: 1 … the work's count (or the highest
 /// episode anything knows), each with whether it was watched, plays now,
 /// and has a source (a local file, or a cache item — finished or not).
-pub fn episodes_of(st: &AppState, db: &anime_core::db::Db, work_id: i64, playing: Option<u32>) -> Result<Vec<Episode>> {
+/// Only numbers in the selectable range 1 … [`MAX_EPISODE`] extend the bar.
+pub fn episodes_of(_st: &AppState, db: &anime_core::db::Db, work_id: i64, playing: Option<u32>) -> Result<Vec<Episode>> {
     let work = store::work(db, work_id)?;
-    let files = store::files_of_work(db, work_id)?;
-    let items = media::bt_items_of_work(db, work_id)?;
+    // The bar needs only membership. Leave source ordering and selection to play_episode.
+    let mut query = db.conn.prepare(
+        "SELECT f.episode FROM files f JOIN folders d ON d.id = f.folder_id
+         WHERE d.work_id = ?1 AND f.episode BETWEEN 1 AND ?2
+         UNION ALL
+         SELECT episode FROM bt_items WHERE work_id = ?1 AND episode BETWEEN 1 AND ?2",
+    )?;
+    let mut sources = HashSet::new();
+    for episode in query.query_map((work_id, MAX_EPISODE), |row| row.get::<_, u32>(0))? {
+        sources.insert(episode?);
+    }
     let watched = store::watched_episodes(db, work_id)?;
-    let _ = st;
-    let max_known = files.iter().filter_map(|f| f.episode).chain(items.iter().filter_map(|i| i.episode)).chain(watched.iter().copied()).chain(playing).max().unwrap_or(0);
-    let n = work.eps.unwrap_or(0).max(max_known);
-    Ok((1..=n)
-        .map(|ep| Episode {
-            ep,
-            watched: watched.contains(&ep),
-            playing: playing == Some(ep),
-            source: files.iter().any(|f| f.episode == Some(ep)) || items.iter().any(|i| i.episode == Some(ep)),
-        })
-        .collect())
+    // An out-of-range count or event must not size the whole menu.
+    let n = sources.iter().chain(&watched).copied().chain(playing).chain(work.eps).filter(|&ep| ep <= MAX_EPISODE).max().unwrap_or(0);
+    Ok((1..=n).map(|ep| Episode { ep, watched: watched.contains(&ep), playing: playing == Some(ep), source: sources.contains(&ep) }).collect())
 }
 
 /// The episode 下一集 plays: the one right after `current`, if it has a source.
@@ -705,5 +707,64 @@ mod tests {
         assert_eq!(next_of(&eps, Some(3)), None, "episode 4 has no source");
         assert_eq!(next_of(&eps, Some(4)), None, "the last one");
         assert_eq!(next_of(&eps, None), None, "a file whose episode is unknown");
+    }
+}
+
+#[cfg(test)]
+mod episode_bar_tests {
+    use super::*;
+    use anime_core::model::EpisodeEvent;
+
+    #[test]
+    fn sources_are_per_work_and_duplicates_share_one_slot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = crate::testkit::app(dir.path());
+        let db = st.db()?;
+        db.conn.execute_batch(
+            "INSERT INTO works(id,uid,name,eps,added_at,updated_at) VALUES (1,'local:1','One',2,'n','n'), (2,'local:2','Two',NULL,'n','n');
+             INSERT INTO folders(id,path,work_id,added_at) VALUES (1,'a',1,'n'), (2,'b',2,'n'), (3,'c',1,'n');
+             INSERT INTO files(folder_id,path,size,episode,seen_at) VALUES
+                (1,'a/1',1,1,'n'), (3,'c/1',1,1,'n'), (3,'c/3',1,3,'n'), (1,'a/unknown',1,NULL,'n'), (2,'b/2',1,2,'n');
+             INSERT INTO bt_items(work_id,episode,site,title,source_url,dir,state,added_at,updated_at) VALUES
+                (1,1,'s','one','u1','d1','complete','n','n'), (1,4,'s','four','u2','d2','stopped','n','n'),
+                (1,4,'s','four','u3','d3','running','n','n'), (1,NULL,'s','unknown','u4','d4','new','n','n'),
+                (2,2,'s','two','u5','d5','complete','n','n');",
+        )?;
+        store::add_event(&db, 1, 1, EpisodeEvent::MarkWatched, None)?;
+        store::add_event(&db, 2, 7, EpisodeEvent::MarkWatched, None)?;
+        let mut expected = vec![
+            Episode { ep: 1, watched: true, playing: false, source: true },
+            Episode { ep: 2, watched: false, playing: false, source: false },
+            Episode { ep: 3, watched: false, playing: true, source: true },
+            Episode { ep: 4, watched: false, playing: false, source: true },
+        ];
+        assert_eq!(episodes_of(&st, &db, 1, Some(3))?, expected);
+        store::add_event(&db, 1, 5, EpisodeEvent::MarkWatched, None)?;
+        expected[2].playing = false;
+        expected.push(Episode { ep: 5, watched: true, playing: false, source: false });
+        assert_eq!(episodes_of(&st, &db, 1, None)?, expected);
+        expected.push(Episode { ep: 6, watched: false, playing: true, source: false });
+        assert_eq!(episodes_of(&st, &db, 1, Some(6))?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_declared_and_out_of_range_episodes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let st = crate::testkit::app(dir.path());
+        let db = st.db()?;
+        let work = store::upsert_work(&db, &store::NewWork { name: "One".into(), ..Default::default() })?;
+        assert!(episodes_of(&st, &db, work, None)?.is_empty());
+        db.conn.execute("UPDATE works SET eps = ?1 WHERE id = ?2", (MAX_EPISODE, work))?;
+        let episodes = episodes_of(&st, &db, work, None)?;
+        assert_eq!(episodes.len(), MAX_EPISODE as usize);
+        assert_eq!(episodes.last(), Some(&Episode { ep: MAX_EPISODE, watched: false, playing: false, source: false }));
+
+        db.conn.execute("UPDATE works SET eps = ?1 WHERE id = ?2", (u32::MAX, work))?;
+        let folder = store::add_folder(&db, "a", Some(work))?;
+        db.conn.execute("INSERT INTO files(folder_id,path,size,episode,seen_at) VALUES (?1,'a/1',1,1,'n'), (?1,'a/bad',1,-1,'n')", [folder])?;
+        store::add_event(&db, work, u32::MAX, EpisodeEvent::MarkWatched, None)?;
+        assert_eq!(episodes_of(&st, &db, work, Some(u32::MAX))?, [Episode { ep: 1, watched: false, playing: false, source: true }]);
+        Ok(())
     }
 }
