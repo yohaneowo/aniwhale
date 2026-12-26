@@ -13,15 +13,19 @@ it("skips grid work on parent refreshes but applies late badges, navigation and 
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const item: ShelfItem = {
     work: { id: 7, bgm_id: null, name: "First", name_cn: "", air_date: null, platform: "TV", eps: 12, image_url: "", shelf: "watching" },
-    mapping_status: null,
+    mapping_status: "uncertain",
     files: 1,
     watched: 0,
-    pending_plan: false,
+    pending_plan: true,
   };
   const go = vi.fn();
   vi.spyOn(nav, "useNav").mockReturnValue({ route: { page: "shelf" }, go, back: vi.fn() });
   const title = vi.spyOn(format, "workTitle");
-  const shelf = vi.spyOn(api, "shelf").mockResolvedValueOnce([item]).mockResolvedValue([{ ...item, watched: 1 }]);
+  const items = Array.from({ length: 50 }, (_, i) => ({
+    ...item,
+    work: { ...item.work, id: 7 + i, name: i === 0 ? "First" : `Work ${i + 1}` },
+  }));
+  const shelf = vi.spyOn(api, "shelf").mockResolvedValueOnce(items).mockResolvedValue([{ ...item, watched: 1 }]);
   let loadMedia!: (media: Record<string, ShelfMedia>) => void;
   const media = new Promise<Record<string, ShelfMedia>>((resolve) => (loadMedia = resolve));
   vi.spyOn(api, "shelfMedia").mockReturnValueOnce(media).mockResolvedValue({});
@@ -33,14 +37,21 @@ it("skips grid work on parent refreshes but applies late badges, navigation and 
   try {
     await render(0);
     expect(box.textContent).toContain("First");
+    const buttons = box.querySelectorAll<HTMLButtonElement>("li button");
+    expect(buttons).toHaveLength(items.length);
+    const button = buttons[0];
+    button.focus();
+    expect(button.getAttribute("aria-label")).toBe("First 0/12 集 本機 1 對照待確認 待確認寫入");
     expect(title).toHaveBeenCalled();
     title.mockClear();
     await render(0);
     expect(title).not.toHaveBeenCalled();
 
-    await act(async () => loadMedia({ 7: { cached: 2, bt: 2, danmaku: 0 } }));
+    await act(async () => loadMedia({ 7: { cached: 2, bt: 3, danmaku: 4 } }));
+    expect(document.activeElement).toBe(button);
     expect(box.textContent).toContain("快取 2");
-    await act(async () => box.querySelector<HTMLButtonElement>("li button")!.click());
+    expect(button.getAttribute("aria-label")).toBe("First 0/12 集 本機 1 快取 2 BT 1 彈幕 4 對照待確認 待確認寫入");
+    await act(async () => button.click());
     expect(go).toHaveBeenCalledWith({ page: "work", workId: 7 });
 
     await render(1);
