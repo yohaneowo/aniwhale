@@ -9,7 +9,7 @@ AniWhale 本身是 AGPL-3.0。下面是隨 app 一起散布、或複製進這個
 | [librqbit](https://github.com/ikatson/rqbit) 9.1.0 | Apache-2.0 | `third_party/librqbit-9.1.0`，**有修改**，改了什麼寫在該資料夾的 `ANIME-DESKTOP-PATCH.md` |
 | [Tauri](https://tauri.app) 的 NSIS 安裝程式樣板 | MIT 或 Apache-2.0 | `src-tauri/nsis/installer.nsi`，有修改 |
 | Microsoft Edge WebView2 bootstrapper | Microsoft 的散布條款 | 打包時從微軟下載並驗證簽章後放進安裝包，不在這個 repo 裡 |
-| [shadcn/ui](https://ui.shadcn.com) | MIT | `web/src/components/ui` |
+| [shadcn/ui](https://ui.shadcn.com) | MIT | `web/src/components/ui`、`web/src/shadcn/variants.css` |
 | Rust 與 npm 套件 | 多為 MIT、Apache-2.0、BSD、ISC、MPL-2.0 | 完整清單和授權全文在 [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt)，安裝包裡也有一份 |
 
 MPL-2.0 的套件（`cssparser`、`selectors`、`dtoa-short`、`option-ext` 等）沒有修改，原始碼在 crates.io。

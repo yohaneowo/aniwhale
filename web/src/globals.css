@@ -1,12 +1,12 @@
 /* The look of yohaneowo.com: shadcn "base-nova", neutral base color, the same light and dark palettes
    and radius. Fonts are bundled; nothing loads remotely. */
-@import "tailwindcss";
+@import "tailwindcss" source("./");
 @import "tw-animate-css";
-@import "shadcn/tailwind.css";
+@import "./shadcn/variants.css";
 @import "@fontsource-variable/geist";
 @import "@fontsource-variable/geist-mono";
 
-@source not "../dist";
+@source "../index.html";
 
 @custom-variant dark (&:is(.dark *));
 
