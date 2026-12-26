@@ -196,7 +196,7 @@ mod os {
 
     /// Does the installer or the uninstaller run (it holds its mark)?
     pub fn installing() -> bool {
-        user_sid().is_ok_and(|sid| exists(&super::installer_mark_name(&sid)))
+        user_sid().is_ok_and(|sid| super::exists(&super::installer_mark_name(&sid)))
     }
 
     fn exe_path(pid: u32) -> Option<String> {
@@ -331,10 +331,8 @@ mod os {
     }
 }
 
-#[cfg(all(windows, test))]
-pub use os::exists;
 #[cfg(windows)]
-pub use os::{acquire, acquire_for, focus, installing, message, others, running_from, user_sid};
+pub use os::{acquire, acquire_for, exists, focus, installing, message, others, running_from, user_sid};
 
 /// Is the program `path` in `dir` or a folder in it (Windows paths: any
 /// case, either slash)?

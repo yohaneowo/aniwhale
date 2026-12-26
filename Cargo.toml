@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/bt", "src-tauri"]
+members = ["crates/core", "crates/bt", "src-tauri", "checks"]
 # the vendored librqbit (patched upload limiter, see third_party/librqbit-9.1.0/ANIME-DESKTOP-PATCH.md)
 # is a dependency, not a member: its own tests are not ours to run
 exclude = ["third_party/librqbit-9.1.0"]
