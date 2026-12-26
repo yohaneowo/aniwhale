@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { api, errorText } from "@/lib/api";
+import { listenWhileMounted } from "@/lib/events";
 import { promptNote, shouldPrompt, type UpdateStatus } from "@/lib/update";
 
 /// What the prompt shows (kept apart so it can be rendered in tests).
@@ -35,12 +36,7 @@ export function useUpdateStatus() {
   }, []);
   useEffect(() => {
     refresh();
-    let unlisten: (() => void) | undefined;
-    import("@tauri-apps/api/event")
-      .then(({ listen }) => listen<UpdateStatus>("update-status", (e) => setS(e.payload)))
-      .then((u) => (unlisten = u))
-      .catch(() => undefined);
-    return () => unlisten?.();
+    return listenWhileMounted((on) => on<UpdateStatus>("update-status", (e) => setS(e.payload)));
   }, [refresh]);
   return { s, refresh };
 }

@@ -5,6 +5,7 @@ import { ModeToggle } from "@/components/mode-toggle";
 import { SendingBanner } from "@/components/sending-banner";
 import { UpdatePrompt } from "@/components/update-prompt";
 import { api } from "@/lib/api";
+import { listenWhileMounted } from "@/lib/events";
 import { type Page, useNav } from "@/lib/nav";
 import { setRemoteSending, useSending } from "@/lib/sending";
 import type { AppInfo, PlaybackEnded } from "@/lib/types";
@@ -80,47 +81,40 @@ export function App() {
   }, [sending, refreshInfo]);
 
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    import("@tauri-apps/api/event")
-      .then(({ listen }) =>
-        Promise.all([
-          listen<PlaybackEnded>("playback-ended", (event) => {
-            // review 3 A1: a 放映廳 play's end of an identity that is not the one now shows nothing of it
-            const n = endedNotice(event.payload);
-            if (n) setToast(n);
-            setTick((t) => t + 1);
-            // phase 3a fix 1 (H3): only the end of the play shown clears the video area; the late end of
-            // an earlier play (its Trakt diff preview took long) leaves the one playing now alone.
-            // fix 2 / phase 3b: the end is a point in the backend's version order (every snapshot older
-            // than it is dropped) and always asks for the newest record, whichever play it named
-            if (sync.ended(event.payload.play_id, event.payload.version)) setFullscreen(false);
-            refreshNow();
-          }),
-          // the danmaku state of what plays changed (loaded, picked, failed)
-          listen("now-playing", () => refreshNow()),
-          // phase 3a: the app's window went full-screen for the video (or back): the video area follows
-          listen<boolean>("player-fullscreen", (event) => {
-            setFullscreen(event.payload);
-            if (event.payload) go({ page: "playing" });
-            refreshNow();
-          }),
-          // phase 3d (review H4): the 放映廳's identity changed: everything of the one before goes
-          listen<number>("theater-identity", (event) => identityChanged(event.payload)),
-          // phase 3a: 播放 pressed again for what plays: the page is 正在播放
-          listen("show-now-playing", () => {
-            go({ page: "playing" });
-            refreshNow();
-          }),
-          // phase 3 OSC: 小窗 on the control bar: the shelf, with the video in the corner box
-          listen("show-mini", () => {
-            go({ page: "shelf" });
-            refreshNow();
-          }),
-        ]),
-      )
-      .then((us) => (unlisten = () => us.forEach((u) => u())))
-      .catch(() => undefined);
-    return () => unlisten?.();
+    return listenWhileMounted((listen) => {
+      listen<PlaybackEnded>("playback-ended", (event) => {
+        // review 3 A1: a 放映廳 play's end of an identity that is not the one now shows nothing of it
+        const n = endedNotice(event.payload);
+        if (n) setToast(n);
+        setTick((t) => t + 1);
+        // phase 3a fix 1 (H3): only the end of the play shown clears the video area; the late end of
+        // an earlier play (its Trakt diff preview took long) leaves the one playing now alone.
+        // fix 2 / phase 3b: the end is a point in the backend's version order (every snapshot older
+        // than it is dropped) and always asks for the newest record, whichever play it named
+        if (sync.ended(event.payload.play_id, event.payload.version)) setFullscreen(false);
+        refreshNow();
+      });
+      // the danmaku state of what plays changed (loaded, picked, failed)
+      listen("now-playing", () => refreshNow());
+      // phase 3a: the app's window went full-screen for the video (or back): the video area follows
+      listen<boolean>("player-fullscreen", (event) => {
+        setFullscreen(event.payload);
+        if (event.payload) go({ page: "playing" });
+        refreshNow();
+      });
+      // phase 3d (review H4): the 放映廳's identity changed: everything of the one before goes
+      listen<number>("theater-identity", (event) => identityChanged(event.payload));
+      // phase 3a: 播放 pressed again for what plays: the page is 正在播放
+      listen("show-now-playing", () => {
+        go({ page: "playing" });
+        refreshNow();
+      });
+      // phase 3 OSC: 小窗 on the control bar: the shelf, with the video in the corner box
+      listen("show-mini", () => {
+        go({ page: "shelf" });
+        refreshNow();
+      });
+    });
   }, [sync, refreshNow, go]);
   // phase 3a: Esc in the page leaves full screen (Esc in mpv does too)
   useEffect(() => {
