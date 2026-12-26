@@ -564,14 +564,37 @@ pub fn prepare_plan(state: State<AppState>, work_id: i64) -> R<Prepared> {
     sync::prepare_plan(&db, &trakt, work_id).map_err(err)
 }
 
+fn plan_limit(statuses: &[&str], history_limit: Option<usize>) -> usize {
+    const DEFAULT: usize = 200;
+    // Pending is uncapped (review 2M2). Empty statuses means all plans.
+    if statuses == ["pending"] {
+        usize::MAX
+    } else if statuses.is_empty() || statuses.iter().any(|s| matches!(*s, "pending" | "sending" | "interrupted")) {
+        DEFAULT
+    } else {
+        history_limit.unwrap_or(DEFAULT).min(DEFAULT)
+    }
+}
+
+#[test]
+fn history_limit_only_reduces_completed_lists() {
+    assert_eq!(plan_limit(&["written", "failed"], Some(20)), 20);
+    assert_eq!(plan_limit(&["written"], None), 200);
+    assert_eq!(plan_limit(&["written"], Some(500)), 200);
+    for limit in [None, Some(20)] {
+        assert_eq!(plan_limit(&["pending"], limit), usize::MAX);
+        assert_eq!(plan_limit(&["sending", "interrupted"], limit), 200);
+        assert_eq!(plan_limit(&["written", "interrupted"], limit), 200);
+        assert_eq!(plan_limit(&[], limit), 200);
+    }
+}
+
 #[tauri::command(async)]
-pub fn plans(state: State<AppState>, statuses: Vec<String>) -> R<Vec<PlanView>> {
+pub fn plans(state: State<AppState>, statuses: Vec<String>, history_limit: Option<usize>) -> R<Vec<PlanView>> {
     let db = db!(state);
     let s: Vec<&str> = statuses.iter().map(String::as_str).collect();
-    // at most one pending plan per work: that list is never cut (review 2M2)
-    let limit = if s == ["pending"] { usize::MAX } else { 200 };
     let mut out = vec![];
-    for p in store::plans(&db, &s, limit).map_err(err)? {
+    for p in store::plans(&db, &s, plan_limit(&s, history_limit)).map_err(err)? {
         let w = store::work(&db, p.work_id).map_err(err)?;
         out.push(plan_view(&w, p));
     }

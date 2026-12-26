@@ -44,6 +44,7 @@ describe("api", () => {
       () => api.traktSearch("x"),
       () => api.preparePlan(1),
       () => api.plans(["pending"]),
+      () => api.recentPlans(),
       () => api.discardPlan(1),
       () => api.writeLog(null),
       () => api.confirmPlanDryRun(1, "h"),
@@ -91,6 +92,24 @@ describe("api", () => {
     await api.setManualMapping(1, "show", 42, "T", 1, 13);
     expect(calls[0].args).toEqual({ path: "D:\\anime", workId: 5 });
     expect(calls[1].args).toEqual({ workId: 1, kind: "show", traktId: 42, title: "T", season: 1, episodeStart: 13 });
+  });
+
+  it("requests only the latest 20 completed plans without limiting the active lists", async () => {
+    const calls = record([]);
+    await api.plans(["pending"]);
+    await api.plans(["sending", "interrupted"]);
+    await api.recentPlans();
+    expect(calls).toStrictEqual([
+      { cmd: "plans", args: { statuses: ["pending"] } },
+      { cmd: "plans", args: { statuses: ["sending", "interrupted"] } },
+      {
+        cmd: "plans",
+        args: {
+          statuses: ["dry_run_confirmed", "written", "partial", "failed", "stale", "discarded", "cancelled"],
+          historyLimit: 20,
+        },
+      },
+    ]);
   });
 
   it("phase 2A commands and their argument names", async () => {

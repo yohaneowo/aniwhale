@@ -24,10 +24,7 @@ export function PlansPage({ onChange }: { onChange: () => void }) {
     api.plans(["pending"]).then(setPending).catch((e) => setMsg(errorText(e)));
     api.plans(["sending", "interrupted"]).then(setOpen).catch(() => undefined);
     api.holds().then(setHolds).catch(() => undefined);
-    api
-      .plans(["dry_run_confirmed", "written", "partial", "failed", "stale", "discarded", "cancelled"])
-      .then((h) => setHistory(h.slice(0, 20)))
-      .catch(() => undefined);
+    api.recentPlans().then(setHistory).catch(() => undefined);
     api
       .settings()
       .then((s) => setLive(s.live_write))

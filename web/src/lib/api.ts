@@ -94,6 +94,11 @@ export const api = {
   refreshTables: () => call<boolean>("refresh_tables"),
   preparePlan: (workId: number) => call<Prepared>("prepare_plan", { workId }),
   plans: (statuses: string[]) => call<PlanView[]>("plans", { statuses }),
+  recentPlans: () =>
+    call<PlanView[]>("plans", {
+      statuses: ["dry_run_confirmed", "written", "partial", "failed", "stale", "discarded", "cancelled"],
+      historyLimit: 20,
+    }),
   // The owner confirms the plan they were shown: its id and the hash of exactly what it would send.
   // Two commands, one per button (see lib/confirm.ts): the dry-run one never sends anything.
   confirmPlanDryRun: (planId: number, hash: string) => call<Outcome>("confirm_plan_dry_run", { planId, hash }),
