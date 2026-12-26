@@ -1048,9 +1048,11 @@ pub struct ShelfItem {
 }
 
 fn file_counts_by_work(db: &Db) -> Result<HashMap<i64, usize>> {
+    // Count only links that the single-work query could reach, even if a
+    // previous writer left a dangling or malformed work_id.
     let mut st = db.conn.prepare(
-        "SELECT d.work_id, COUNT(*) FROM files f JOIN folders d ON d.id = f.folder_id
-         WHERE d.work_id IS NOT NULL GROUP BY d.work_id",
+        "SELECT w.id, COUNT(*) FROM files f JOIN folders d ON d.id = f.folder_id
+         JOIN works w ON w.id = d.work_id GROUP BY w.id",
     )?;
     let counts = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     Ok(counts)
@@ -1084,7 +1086,8 @@ pub struct FolderView {
 }
 
 fn files_by_folder(db: &Db) -> Result<HashMap<i64, Vec<FileRow>>> {
-    let mut st = db.conn.prepare(&format!("{FILE_SELECT} ORDER BY f.folder_id, {FILE_ORDER}"))?;
+    // Filter orphan files before sorting or decoding. Unassigned folders still count.
+    let mut st = db.conn.prepare(&format!("{FILE_SELECT} JOIN folders d ON d.id = f.folder_id ORDER BY f.folder_id, {FILE_ORDER}"))?;
     let mut files = HashMap::new();
     for row in st.query_map([], file_row)? {
         let file = row?;
@@ -1440,28 +1443,81 @@ mod tests {
     }
 
     #[test]
-    fn library_reads_keep_one_snapshot_during_a_rename() -> Result<()> {
+    fn folder_views_skip_orphan_files_before_decoding() -> Result<()> {
+        let (db, work) = db_with_work();
+        let loose = add_folder(&db, "loose", None)?;
+        upsert_file(&db, loose, "loose/1", 1, Some(1), &serde_json::Value::Null)?;
+        // Simulate rows left by a writer without foreign key enforcement. A
+        // missing work still leaves a real folder, a missing folder does not.
+        db.conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO folders(id, path, work_id, added_at) VALUES (42, 'detached', 99, 'now');
+             INSERT INTO files(folder_id, path, size, seen_at) VALUES (42, 'detached/file', 1, 'now'), (99, X'FF', 1, 'now');
+             PRAGMA foreign_keys = ON;",
+        )?;
+        let views = folder_views(&db)?;
+        assert_eq!(views.len(), 2);
+        for (view, folder) in views.into_iter().zip(folders(&db)?) {
+            assert_eq!(view.work_name, None);
+            assert_eq!(view.folder, folder);
+            assert_eq!(view.files, files_of_folder(&db, folder.id)?);
+        }
+        assert_eq!(shelf_items(&db)?[0].files, files_of_work(&db, work)?.len());
+        Ok(())
+    }
+
+    #[test]
+    fn shelf_skips_files_with_invalid_work_links() -> Result<()> {
+        let (db, work) = db_with_work();
+        db.conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO folders(id, path, work_id, added_at) VALUES (42, 'broken', 'missing', 'now');
+             INSERT INTO files(folder_id, path, size, seen_at) VALUES (42, 'broken/file', 1, 'now');
+             PRAGMA foreign_keys = ON;",
+        )?;
+        assert_eq!(shelf_items(&db)?[0].files, files_of_work(&db, work)?.len());
+        Ok(())
+    }
+
+    #[test]
+    fn library_reads_keep_one_snapshot_during_id_reuse() -> Result<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
-        let tmp = tempfile::tempdir()?;
-        let path = tmp.path().join("library.db");
-        let reader = Db::open(&path)?;
-        let writer = Db::open(&path)?;
-        let id = upsert_work(&reader, &NewWork { name: "start".into(), ..Default::default() })?;
-        add_folder(&reader, "folder", Some(id))?;
-        // Commit from a second connection as each command prepares its work
-        // lookup, after it has already read the files.
-        reader.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
-            if matches!(ctx.action, AuthAction::Read { table_name: "works", column_name: "name" }) {
-                writer.conn.execute("UPDATE works SET name = name || '+'", []).unwrap();
-            }
-            Authorization::Allow
-        }));
-        assert_eq!(shelf_items(&reader)?[0].work.name, "start");
-        assert_eq!(folder_views(&reader)?[0].work_name.as_deref(), Some("start+"));
-        reader.conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
-        assert_eq!(work(&reader, id)?.name, "start++");
-        Ok(())
+        fn check<T: PartialEq + std::fmt::Debug>(read: fn(&Db) -> Result<T>, table: &'static str, column: &'static str) -> Result<()> {
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("library.db");
+            let reader = Db::open(&path)?;
+            let writer = Db::open(&path)?;
+            let id = upsert_work(&reader, &NewWork { name: "old".into(), ..Default::default() })?;
+            let folder = add_folder(&reader, "old", Some(id))?;
+            upsert_file(&reader, folder, "old/1", 1, Some(1), &serde_json::Value::Null)?;
+            let before = read(&reader)?;
+            // Reuse both IDs between the file query and the parent lookup.
+            reader.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                if matches!(ctx.action, AuthAction::Read { table_name, column_name } if table_name == table && column_name == column) {
+                    writer
+                        .immediate(|| {
+                            remove_folder(&writer, folder)?;
+                            delete_work(&writer, id)?;
+                            let new = upsert_work(&writer, &NewWork { name: "new".into(), ..Default::default() })?;
+                            assert_eq!(new, id);
+                            assert_eq!(add_folder(&writer, "new", Some(new))?, folder);
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+                Authorization::Allow
+            }));
+            assert_eq!(read(&reader)?, before);
+            reader.conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            assert_eq!(work(&reader, id)?.name, "new");
+            assert_eq!(folder_path(&reader, folder)?.as_deref(), Some("new"));
+            assert!(files_of_folder(&reader, folder)?.is_empty());
+            assert_ne!(read(&reader)?, before);
+            Ok(())
+        }
+        check(shelf_items, "works", "name")?;
+        check(folder_views, "folders", "path")
     }
 
     #[test]
