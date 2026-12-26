@@ -354,10 +354,17 @@ impl Trakt {
     /// page count or more pages than the cap is an error: a partial list
     /// would make the planner think something is missing (review M1/H7).
     pub fn get_all(&self, path: &str, auth: bool) -> Result<Vec<Value>> {
-        match self.get_pages(path, auth, None, MAX_PAGES)? {
-            Pages::Complete(items) => Ok(items),
-            Pages::TooMany { pages, .. } => bail!("GET {} 有 {pages} 頁，超過上限 {MAX_PAGES}，停止規劃", strip_query(path)),
+        let mut items = Vec::new();
+        self.for_each_page(path, auth, |rows| items.extend(rows))?;
+        Ok(items)
+    }
+
+    /// Planner reads must validate every page, even after a match.
+    fn for_each_page(&self, path: &str, auth: bool, visit: impl FnMut(Vec<Value>)) -> Result<()> {
+        if let Some(PageLimit { pages, .. }) = self.visit_pages(path, auth, None, MAX_PAGES, visit)? {
+            bail!("GET {} 有 {pages} 頁，超過上限 {MAX_PAGES}，停止規劃", strip_query(path));
         }
+        Ok(())
     }
 
     /// [`Trakt::get_all`] that tells the caller when the list has more than
@@ -365,27 +372,40 @@ impl Trakt {
     /// `guard` run before every request (phase 3b fix 1, H7 / H1): the
     /// statistics then read the history by date windows.
     pub fn get_pages(&self, path: &str, auth: bool, guard: Guard<'_>, cap: u32) -> Result<Pages> {
-        let mut items = vec![];
+        let mut items = Vec::new();
+        match self.visit_pages(path, auth, guard, cap, |rows| items.extend(rows))? {
+            Some(PageLimit { pages, items }) => Ok(Pages::TooMany { pages, items }),
+            None => Ok(Pages::Complete(items)),
+        }
+    }
+
+    /// Discard any partial result if a later page fails or exceeds the cap.
+    fn visit_pages(&self, path: &str, auth: bool, guard: Guard<'_>, cap: u32, mut visit: impl FnMut(Vec<Value>)) -> Result<Option<PageLimit>> {
         let sep = if path.contains('?') { '&' } else { '?' };
         let mut page = 1;
         loop {
             let (v, resp) = self.get_guarded(&format!("{path}{sep}page={page}&limit=100"), auth, guard)?;
-            let Some(a) = v.as_array() else { bail!("GET {} 第 {page} 頁不是清單，停止規劃", strip_query(path)) };
+            let Value::Array(rows) = v else { bail!("GET {} 第 {page} 頁不是清單，停止規劃", strip_query(path)) };
             let pages: u32 = match resp.header("X-Pagination-Page-Count") {
                 None => 1,
                 Some(p) => p.trim().parse().with_context(|| format!("GET {} 的頁數看不懂：{p}", strip_query(path)))?,
             };
             if pages > cap {
                 let count = resp.header("X-Pagination-Item-Count").and_then(|c| c.trim().parse().ok());
-                return Ok(Pages::TooMany { pages, items: count });
+                return Ok(Some(PageLimit { pages, items: count }));
             }
-            items.extend(a.iter().cloned());
+            visit(rows);
             if page >= pages {
-                return Ok(Pages::Complete(items));
+                return Ok(None);
             }
             page += 1;
         }
     }
+}
+
+struct PageLimit {
+    pages: u32,
+    items: Option<u64>,
 }
 
 /// How many pages one list may have ([`Trakt::get_all`]).

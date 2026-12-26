@@ -6,7 +6,7 @@ use crate::model::{Kind, Mapping, TraktState};
 use anyhow::{bail, Result};
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 
 /// Phase 3b fix 1 (H7): the first date window of a history too long for one
 /// list, in days; halved while a window still has too many pages.
@@ -91,20 +91,30 @@ impl Trakt {
     /// hidden seasons and undated episodes (review H7).
     pub fn show_history(&self, show_id: u64) -> Result<BTreeSet<(u32, u32)>> {
         let mut out = BTreeSet::new();
-        for it in self.get_all(&format!("/sync/history/shows/{show_id}"), true)? {
-            let e = &it["episode"];
-            match (e["season"].as_u64(), e["number"].as_u64()) {
-                (Some(s), Some(n)) => {
-                    out.insert((s as u32, n as u32));
-                }
-                _ => anyhow::bail!("Trakt 觀看紀錄有一筆看不懂（沒有季或集數），停止規劃"),
-            }
-        }
+        self.history_episodes(show_id, |s, n| {
+            out.insert((s, n));
+        })?;
         Ok(out)
     }
 
+    fn history_episodes(&self, show_id: u64, mut record: impl FnMut(u32, u32)) -> Result<()> {
+        // As with get_all, report page errors before malformed history entries.
+        let mut malformed = false;
+        self.list(&format!("/sync/history/shows/{show_id}"), |it| {
+            let e = &it["episode"];
+            match (e["season"].as_u64(), e["number"].as_u64()) {
+                (Some(s), Some(n)) => record(s as u32, n as u32),
+                _ => malformed = true,
+            }
+        })?;
+        if malformed {
+            bail!("Trakt 觀看紀錄有一筆看不懂（沒有季或集數），停止規劃");
+        }
+        Ok(())
+    }
+
     /// The owner's watched episodes of one show as the progress endpoint shows
-    /// them (for display only; the planner uses [`Trakt::show_history`]).
+    /// them (for display only; the planner reads full history).
     pub fn show_progress(&self, show_id: u64) -> Result<BTreeSet<(u32, u32)>> {
         let v = self.get(&format!("/shows/{show_id}/progress/watched?hidden=false&specials=true&count_specials=false"), true)?;
         let mut out = BTreeSet::new();
@@ -125,8 +135,8 @@ impl Trakt {
     }
 
     /// A list endpoint, every page (the watchlist is paginated, review M1).
-    fn list(&self, path: &str) -> Result<Vec<Value>> {
-        self.get_all(path, true)
+    fn list(&self, path: &str, mut visit: impl FnMut(&Value)) -> Result<()> {
+        self.for_each_page(path, true, |rows| rows.iter().for_each(&mut visit))
     }
 
     // ---- phase 3b: what the statistics read (crate::stats), all GETs of the owner's own data
@@ -217,30 +227,41 @@ impl Trakt {
         let mut t = TraktState::default();
         let id = m.trakt_id;
         let is = |v: &Value, key: &str| v[key]["ids"]["trakt"].as_u64() == Some(id);
+        // A movie or show uses the first matching row, even if its rating is missing.
+        let mut matched = false;
+        let mut first_rating = |r: &Value, key: &str, dest: &mut Option<u8>| {
+            if !matched && is(r, key) {
+                matched = true;
+                *dest = r["rating"].as_u64().map(|v| v as u8);
+            }
+        };
         match m.kind {
             Kind::Movie => {
                 if self.movie_watched(id)? {
                     t.watched.insert(1);
                 }
-                t.watchlist = self.list("/sync/watchlist/movies")?.iter().any(|r| is(r, "movie"));
-                t.rating = self.list("/sync/ratings/movies")?.iter().find(|r| is(r, "movie")).and_then(|r| r["rating"].as_u64()).map(|r| r as u8);
+                self.list("/sync/watchlist/movies", |r| t.watchlist |= is(r, "movie"))?;
+                self.list("/sync/ratings/movies", |r| first_rating(r, "movie", &mut t.rating))?;
             }
             Kind::Show => {
-                t.watched = self.show_history(id)?.into_iter().filter(|(s, _)| *s == m.season).map(|(_, e)| e).collect();
-                let shows = self.list("/sync/watchlist/shows")?;
-                let seasons = self.list("/sync/watchlist/seasons")?;
-                t.watchlist = shows.iter().any(|r| is(r, "show")) || seasons.iter().any(|r| is(r, "show") && r["season"]["number"].as_u64() == Some(m.season as u64));
-                let mut season_ratings = BTreeMap::new();
-                for r in self.list("/sync/ratings/seasons")? {
-                    if is(&r, "show") {
+                self.history_episodes(id, |s, n| {
+                    if s == m.season {
+                        t.watched.insert(n);
+                    }
+                })?;
+                self.list("/sync/watchlist/shows", |r| t.watchlist |= is(r, "show"))?;
+                self.list("/sync/watchlist/seasons", |r| {
+                    t.watchlist |= is(r, "show") && r["season"]["number"].as_u64() == Some(m.season as u64);
+                })?;
+                self.list("/sync/ratings/seasons", |r| {
+                    if is(r, "show") {
                         if let (Some(n), Some(v)) = (r["season"]["number"].as_u64(), r["rating"].as_u64()) {
-                            season_ratings.insert(n as u32, v as u8);
+                            t.other_season_ratings.insert(n as u32, v as u8);
                         }
                     }
-                }
-                t.rating = season_ratings.remove(&m.season);
-                t.other_season_ratings = season_ratings;
-                t.show_rating = self.list("/sync/ratings/shows")?.iter().find(|r| is(r, "show")).and_then(|r| r["rating"].as_u64()).map(|r| r as u8);
+                })?;
+                t.rating = t.other_season_ratings.remove(&m.season);
+                self.list("/sync/ratings/shows", |r| first_rating(r, "show", &mut t.show_rating))?;
             }
         }
         Ok(t)
@@ -263,6 +284,7 @@ mod tests {
     use crate::model::MapStatus;
     use crate::secrets::{MemoryStore, SecretStore};
     use serde_json::json;
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     fn logged_in(http: Arc<Recorder>) -> Trakt {
@@ -353,6 +375,110 @@ mod tests {
             r
         }));
         assert!(logged_in(bad).trakt_state(&m).is_err());
+    }
+
+    #[test]
+    fn collecting_pages_preserves_order_and_reports_a_late_count_change() {
+        let http = Arc::new(Recorder::new(|r| {
+            assert!(!r.headers.iter().any(|(k, _)| k == "Authorization"));
+            let mut resp = if r.url.ends_with("?sort=rank&page=1&limit=100") {
+                json_response(200, json!([3, 1]))
+            } else {
+                assert!(r.url.ends_with("?sort=rank&page=2&limit=100"));
+                json_response(200, json!([2]))
+            };
+            let pages = if r.url.contains("/growing?") && r.url.contains("page=2") { "3" } else { "2" };
+            resp.headers.push(("X-Pagination-Page-Count".into(), pages.into()));
+            resp.headers.push(("X-Pagination-Item-Count".into(), " 212 ".into()));
+            resp
+        }));
+        let t = logged_in(http.clone());
+        assert_eq!(t.get_all("/list?sort=rank", false).unwrap(), vec![json!(3), json!(1), json!(2)]);
+        assert_eq!(t.get_pages("/growing?sort=rank", false, None, 2).unwrap(), Pages::TooMany { pages: 3, items: Some(212) });
+        assert_eq!(http.count(Method::Get), 4);
+    }
+
+    #[test]
+    fn paginated_state_keeps_first_show_rating_and_last_valid_season_ratings() {
+        let http = Arc::new(Recorder::new(|r| {
+            let (path, query) = r.url.strip_prefix(super::super::API).unwrap().split_once('?').unwrap();
+            let second = query == "page=2&limit=100";
+            let body = match (path, second) {
+                ("/sync/history/shows/42", false) => json!([
+                    {"episode":{"season":0,"number":3}}, {"episode":{"season":1,"number":1}}
+                ]),
+                ("/sync/history/shows/42", true) => json!([
+                    {"episode":{"season":1,"number":1}}, {"episode":{"season":1,"number":2}}
+                ]),
+                ("/sync/watchlist/shows", false) => json!([{"show":{"ids":{"trakt":42}}}]),
+                ("/sync/ratings/shows", _) => json!([{"show":{"ids":{"trakt":42}}, "rating":if second { 4 } else { 7 }}]),
+                ("/sync/ratings/seasons", _) => json!([
+                    {"show":{"ids":{"trakt":42}}, "season":{"number":1}, "rating":if second { 8 } else { 5 }},
+                    {"show":{"ids":{"trakt":42}}, "season":{"number":2}, "rating":if second { 6 } else { 9 }},
+                    {"show":{"ids":{"trakt":42}}, "season":{"number":1}, "rating":null}
+                ]),
+                _ => json!([]),
+            };
+            let mut resp = json_response(200, body);
+            resp.headers.push(("X-Pagination-Page-Count".into(), "2".into()));
+            resp
+        }));
+        let t = logged_in(http.clone());
+        let m: Mapping = serde_json::from_value(json!({"status":"auto","kind":"show","trakt_id":42,"season":1})).unwrap();
+        let s = t.trakt_state(&m).unwrap();
+        assert_eq!(http.count(Method::Get), 10);
+        assert_eq!(s.watched, BTreeSet::from([1, 2]));
+        assert!(s.watchlist);
+        assert_eq!(s.show_rating, Some(7));
+        assert_eq!(s.rating, Some(8));
+        assert_eq!(s.other_season_ratings, BTreeMap::from([(2, 6)]));
+        assert_eq!(t.show_history(42).unwrap(), BTreeSet::from([(0, 3), (1, 1), (1, 2)]));
+    }
+
+    #[test]
+    fn movie_first_match_without_rating_still_requires_a_valid_last_page() {
+        let m: Mapping = serde_json::from_value(json!({"status":"auto","kind":"movie","trakt_id":42})).unwrap();
+        for count in ["2", "invalid", "201"] {
+            let http = Arc::new(Recorder::new(move |r| {
+                if r.url.ends_with("/sync/history/movies/42?limit=1") {
+                    return json_response(200, json!([{}]));
+                }
+                let second = r.url.contains("page=2");
+                let mut resp = json_response(200, if second { json!([{"movie":{"ids":{"trakt":42}}, "rating":8}]) } else { json!([{"movie":{"ids":{"trakt":42}}}]) });
+                let pages = if second && r.url.contains("/ratings/") { count } else { "2" };
+                resp.headers.push(("X-Pagination-Page-Count".into(), pages.into()));
+                resp
+            }));
+            let result = logged_in(http.clone()).trakt_state(&m);
+            assert_eq!(http.count(Method::Get), 5);
+            if count == "2" {
+                let s = result.unwrap();
+                assert!(s.watchlist);
+                assert_eq!(s.watched, BTreeSet::from([1]));
+                assert_eq!(s.rating, None);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn bad_history_outside_mapped_season_still_checks_remaining_pages() {
+        let m: Mapping = serde_json::from_value(json!({"status":"auto","kind":"show","trakt_id":42,"season":1})).unwrap();
+        for last in [json!([]), json!({})] {
+            let bad_page = !last.is_array();
+            let http = Arc::new(Recorder::new(move |r| {
+                if r.url.contains("page=2") {
+                    return json_response(200, last.clone());
+                }
+                let mut resp = json_response(200, json!([{"episode":{"season":2}}]));
+                resp.headers.push(("X-Pagination-Page-Count".into(), "2".into()));
+                resp
+            }));
+            let err = logged_in(http.clone()).trakt_state(&m).unwrap_err();
+            assert_eq!(http.count(Method::Get), 2);
+            assert!(err.to_string().contains(if bad_page { "不是清單" } else { "觀看紀錄" }));
+        }
     }
 
     #[test]
