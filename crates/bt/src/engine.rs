@@ -30,7 +30,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
+
+mod prefix;
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -280,20 +281,16 @@ impl Engine {
         Ok(self.server.url(id, file, name.rsplit(['/', '\\']).next().unwrap_or("")))
     }
 
-    /// The first `n` bytes of a file (waits for those pieces): for the
-    /// danmaku hash of a file still downloading.
+    /// The first `n` bytes of a file (waits for those pieces).
     pub fn read_prefix(&self, id: usize, file: usize, n: u64, timeout: Duration) -> Result<Vec<u8>> {
         let h = self.session.get(TorrentIdOrHash::Id(id)).context("這個種子已經不在了")?;
-        self.run(async move {
-            tokio::time::timeout(timeout, async move {
-                let s = h.stream(file).await?;
-                let mut buf = vec![];
-                s.take(n).read_to_end(&mut buf).await?;
-                Ok::<_, anyhow::Error>(buf)
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("{} 秒內沒下載到檔頭", timeout.as_secs()))?
-        })?
+        self.run(prefix::read_into(h.stream(file), n, timeout, Vec::new(), Vec::extend_from_slice))?
+    }
+
+    /// Hash a file still downloading without retaining the entire prefix.
+    pub fn danmaku_hash(&self, id: usize, file: usize, timeout: Duration) -> Result<String> {
+        let h = self.session.get(TorrentIdOrHash::Id(id)).context("這個種子已經不在了")?;
+        self.run(prefix::danmaku_hash(h.stream(file), timeout))?
     }
 
     pub fn stats(&self, id: usize) -> Option<Stats> {
