@@ -77,6 +77,9 @@ pub struct Active {
     /// tests: a player that cannot be closed
     #[cfg(test)]
     pub(crate) unclosable: AtomicBool,
+    /// Shorten both disk waits for a single play in the shutdown regression test.
+    #[cfg(test)]
+    pub(crate) finish_wait_override: Option<Duration>,
 }
 
 enum Seeding {
@@ -106,6 +109,8 @@ impl Active {
             finished: (Mutex::new(false), Condvar::new()),
             #[cfg(test)]
             unclosable: AtomicBool::new(false),
+            #[cfg(test)]
+            finish_wait_override: None,
         }
     }
 
@@ -173,6 +178,14 @@ impl Active {
     fn set_finished(&self) {
         *self.finished.0.lock().unwrap_or_else(|p| p.into_inner()) = true;
         self.finished.1.notify_all();
+    }
+
+    fn finish_wait(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(wait) = self.finish_wait_override {
+            return wait;
+        }
+        journal::FINISH_WAIT
     }
 
     /// Wait (at most `wait`) until this play's end is done, whoever runs it.
@@ -543,7 +556,7 @@ fn finish(st: &AppState, a: &Arc<Active>, cause: Cause, seeding: Option<(Option<
     let entry = Entry { token: a.token.clone(), kind: a.kind, sample, ended: true, item, until_restart: keep_lease };
     // the end is on disk before anything that may wait (H06), written after
     // anything of this play the writer had (R3-06)
-    if let Err(e) = st.writer.finish(entry.clone(), journal::FINISH_WAIT) {
+    if let Err(e) = st.writer.finish(entry.clone(), a.finish_wait()) {
         add_note(&mut ev, err(e));
     }
     ev.percent = sample.percent;
@@ -665,7 +678,7 @@ pub fn end_all_at_exit(st: &AppState) {
                 // ended here: its end waits for its file itself (`finish`, FINISH_WAIT)
                 let _ = end_with(st, a, Cause::AppExit);
                 // the follow thread may be ending it: its final progress first
-                a.wait_finished(journal::FINISH_WAIT.saturating_sub(started.elapsed()));
+                a.wait_finished(a.finish_wait().saturating_sub(started.elapsed()));
             });
         }
     });

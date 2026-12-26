@@ -755,7 +755,8 @@ impl Sim {
     /// Perform `a` (no checks). Returns an error message for a refusal the
     /// model requires (a stale release that went through).
     fn run(&mut self, a: Action) -> Result<(), String> {
-        let o = self.obs();
+        // Only releases need the full database observation here. In particular,
+        // probing a sync need not read every hold, origin, mark and pending plan.
         match a {
             Action::Rate(slot, r) => {
                 let e = r.map_or(EpisodeEvent::Unrate, EpisodeEvent::Rate);
@@ -798,10 +799,10 @@ impl Sim {
                 self.fake.st.lock().unwrap().season_ratings.remove(&(SHOW, n));
             }
             Action::Release(i) => {
-                gate::release_hold(&self.db, o.holds[i].0).map_err(|e| format!("the owner's release was refused: {e:#}"))?;
+                gate::release_hold(&self.db, self.obs().holds[i].0).map_err(|e| format!("the owner's release was refused: {e:#}"))?;
             }
             Action::StaleRelease(i) => {
-                let id = self.gone_ids(&o)[i];
+                let id = self.gone_ids(&self.obs())[i];
                 if gate::release_hold(&self.db, id).is_ok() {
                     return Err(format!("a stale window released hold {id}, which is gone"));
                 }
@@ -1087,9 +1088,9 @@ impl Sim {
 }
 
 fn normalize(s: &str) -> String {
-    let re = regex::Regex::new(r"[0-9a-f]{32}").unwrap();
+    static ID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"[0-9a-f]{32}").unwrap());
     let mut seen: HashMap<String, usize> = HashMap::new();
-    re.replace_all(s, |c: &regex::Captures| {
+    ID.replace_all(s, |c: &regex::Captures| {
         let n = seen.len();
         format!("#{}", *seen.entry(c[0].to_string()).or_insert(n))
     })

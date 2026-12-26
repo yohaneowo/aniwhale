@@ -1,8 +1,7 @@
 //! Phase 2A fix 5 (the last change, owner 2026-11-29): the three things it
 //! does, through the app's own code with the stand-in mpv
-//! (`crate::testkit`). Only what f5719db already had is used here, so this
-//! same file runs on f5719db too (docs/phase2a-fix5.md §4: there, every
-//! test fails).
+//! (`crate::testkit`). The original tests failed on f5719db
+//! (docs/phase2a-fix5.md §4). The shutdown test now shortens the disk timeout.
 
 use crate::media_cmds;
 use crate::plays::{self, Active, Cause};
@@ -232,16 +231,13 @@ fn fix5_2_a_local_file_has_one_play_at_a_time() {
 
 // ------------------------------------------------------------------ 3. each play's own wait when the app closes
 
-/// Fix 5, 3: when the app closes, each play waits for its own disk,
-/// counted from when it starts waiting — no one 60 s for all. A cached
-/// episode plays (40 % on disk); its journal file stops answering; the app
-/// closes: its player is being closed (about 1.5 s) when the play's own end
-/// (the thread that follows mpv) starts writing its 90 % at 0.8 s. The disk
-/// answers again at 60.4 s, inside that play's own wait (from 0.8 s, or
-/// from about 1.5 s for the closing): closing the app waits for it, and the
-/// 90 % is on disk when the app goes.
+/// Fix 5, 3: use a 3 s disk timeout for this play. The follow thread starts
+/// writing at 0.8 s while the player is closing (about 1.5 s). The disk
+/// responds at 3.4 s, past a shared deadline measured from shutdown but
+/// inside both waits measured from when each thread starts waiting.
 #[test]
 fn fix5_3_closing_the_app_gives_each_play_its_own_wait() {
+    const DISK_WAIT: Duration = Duration::from_secs(3);
     let tmp = tempfile::tempdir().unwrap();
     let st = testkit::app(tmp.path());
     let db = st.db().unwrap();
@@ -251,6 +247,7 @@ fn fix5_3_closing_the_app_gives_each_play_its_own_wait() {
     let token = media::bt_begin_play(&db, &it, PlaySource::Cache).unwrap();
     // a cache player (in its job object) that does not quit when asked
     let mut a = Active::new(media_cmds::next_play_id(), token.clone(), PlayKind::Cache, r"\\.\pipe\anime-desktop-fix5-none".into()).with_player(testkit::lingering(true));
+    a.finish_wait_override = Some(DISK_WAIT);
     a.item_id = Some(item);
     a.work_id = Some(w);
     a.episode = Some(5);
@@ -268,7 +265,7 @@ fn fix5_3_closing_the_app_gives_each_play_its_own_wait() {
         })
     };
     let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(60_400).saturating_sub(t0.elapsed()));
+        std::thread::sleep((DISK_WAIT + Duration::from_millis(400)).saturating_sub(t0.elapsed()));
         drop(disk);
     });
     plays::end_all_at_exit(&st);
@@ -279,5 +276,5 @@ fn fix5_3_closing_the_app_gives_each_play_its_own_wait() {
     println!("{{\"exit_took_s\":{:.3},\"final_on_disk_when_the_app_went\":{on_disk},\"ended_by_the_follow_thread\":{ended_by_follow}}}", took.as_secs_f64());
     assert!(ended_by_follow, "the test's order: the follow thread ends the play while its player is being closed");
     assert!(on_disk, "the app went after {took:?}, before the play's own wait was over and its 90 % on disk");
-    assert!(took < Duration::from_secs(63), "{took:?}");
+    assert!(took < DISK_WAIT + Duration::from_secs(3), "{took:?}");
 }
