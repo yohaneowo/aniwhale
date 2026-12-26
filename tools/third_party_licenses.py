@@ -58,6 +58,8 @@ def rust():
 
 
 def npm():
+    # The app keeps its shadcn components and CSS variants without the CLI.
+    yield "shadcn/ui (vendored)", "MIT", ROOT / "web" / "src" / "shadcn"
     out = subprocess.run("pnpm licenses list --prod --json", cwd=ROOT / "web", check=True, capture_output=True, shell=True).stdout
     for licence, packages in json.loads(out).items():
         for p in packages:
