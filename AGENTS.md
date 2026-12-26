@@ -13,6 +13,10 @@ target directory within each checkout. Run the affected test first and share its
 working on the same revision. Under memory pressure use `-j 2` for Cargo and `--maxWorkers=1` for Vitest.
 The installer script queues overlapping builds in one Windows session. Other Cargo commands do not join that queue.
 
+For a quick first pass on Tauri configuration, command guards, NSIS or release workflow changes,
+run `cargo test --locked -p desktop-checks`. It runs the app's `config_tests` and `installer_tests`
+without building Tauri. Keep the full desktop checks for app behavior and embedded resources.
+
 Stage new Rust files first. Set `$crate` to each affected crate (`anime-core`, `anime-bt` or `anime-desktop`).
 
 ```powershell
