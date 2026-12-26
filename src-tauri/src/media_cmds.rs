@@ -415,7 +415,7 @@ fn start_play(st: &AppState, key: Key) -> Result<Starting<'_>, anyhow::Result<Pl
 /// The cache item a release already is for this episode, if any (the same
 /// row [`media::upsert_bt_item`] would give).
 fn item_of_release(db: &Db, work_id: i64, episode: u32, release: &rss::Release) -> anyhow::Result<Option<i64>> {
-    Ok(media::bt_items(db)?.into_iter().find(|i| i.source_url == release.torrent && i.work_id == Some(work_id) && i.episode == Some(episode)).map(|i| i.id))
+    media::bt_item_id_for_release(db, &release.torrent, Some(work_id), Some(episode))
 }
 
 fn mpv_path(db: &Db) -> anyhow::Result<PathBuf> {
@@ -611,9 +611,43 @@ pub fn play_cache_item(st: &AppState, db: &Db, item_id: i64) -> anyhow::Result<P
 
 /// The item's file when it is completely on disk, inside the cache (H04).
 pub(crate) fn finished_file(cache_root: &Path, item: &BtItem) -> Option<PathBuf> {
+    // cached_file checks the entire cache tree. Only finished items need that walk.
+    if !item.complete() {
+        return None;
+    }
     let p = media::cached_file(cache_root, item).ok()?;
     let md = std::fs::symlink_metadata(&p).ok()?;
-    (md.is_file() && item.complete() && Some(md.len()) == item.file_len).then_some(p)
+    (md.is_file() && Some(md.len()) == item.file_len).then_some(p)
+}
+
+#[test]
+fn finished_file_requires_completion_and_rechecks_the_file() -> anyhow::Result<()> {
+    let cache = tempfile::tempdir()?;
+    let root = cache.path();
+    let dir = root.join("torrent");
+    std::fs::create_dir(&dir)?;
+    let path = dir.join("video.mkv");
+    std::fs::write(&path, b"ab")?;
+
+    let db = Db::open_in_memory()?;
+    db.conn.execute(
+        "INSERT INTO bt_items(site, title, source_url, dir, state, added_at, updated_at, file_name, file_len, have_bytes)
+         VALUES ('site', 'title', 'url', ?1, 'stopped', 'now', 'now', 'video.mkv', 2, 2)",
+        [dir.to_string_lossy().as_ref()],
+    )?;
+    let mut item = media::bt_item(&db, db.conn.last_insert_rowid())?;
+    assert_eq!(finished_file(root, &item), None);
+    item.state = BtState::Complete;
+    item.have_bytes = 1;
+    assert_eq!(finished_file(root, &item), None);
+    item.have_bytes = 2;
+    assert_eq!(finished_file(root, &item).as_ref(), Some(&path));
+
+    std::fs::write(&path, b"a")?;
+    assert_eq!(finished_file(root, &item), None);
+    std::fs::remove_file(&path)?;
+    assert_eq!(finished_file(root, &item), None);
+    Ok(())
 }
 
 /// What 播放 says when the torrent of the new play is still in the BT
@@ -844,19 +878,22 @@ pub struct CacheRow {
     finished: bool,
 }
 
+// Episodes from one torrent can share a directory. Take one size reading per
+// exact directory string for this list, then refresh it on the next request.
+fn cache_dir_sizes() -> impl FnMut(&str) -> u64 {
+    let mut sizes = BTreeMap::new();
+    move |dir| *sizes.entry(dir.to_owned()).or_insert_with(|| media::dir_size(Path::new(dir)))
+}
+
 #[tauri::command(async)]
 pub fn cache_list(state: State<AppState>) -> R<Vec<CacheRow>> {
     let db = db!(state);
     let playing: Vec<i64> = state.plays.all().iter().filter_map(|a| a.item_id).collect();
     let mut out = vec![];
-    for item in media::bt_items(&db).map_err(err)? {
-        out.push(CacheRow {
-            bytes: media::dir_size(Path::new(&item.dir)),
-            running: playing.contains(&item.id),
-            finished: finished_file(&state.cache_root, &item).is_some(),
-            work_name: work_name(&db, item.work_id),
-            item,
-        });
+    let mut dir_size = cache_dir_sizes();
+    for row in media::bt_display(&state.cache_root, media::bt_items(&db).map_err(err)?) {
+        let item = &row.item;
+        out.push(CacheRow { bytes: dir_size(&item.dir), running: playing.contains(&item.id), finished: row.finished(), work_name: work_name(&db, item.work_id), item: row.item });
     }
     Ok(out)
 }
@@ -1530,19 +1567,6 @@ pub struct WorkMedia {
     danmaku_source: SourceStatus,
 }
 
-/// The danmaku key of a cached item: the one its plays wrote to it, else
-/// (a finished file played before the cache wrote it to the item) the one
-/// kept for the finished file's path (`media_keys`, while size and time agree).
-fn item_media_key(st: &AppState, db: &Db, it: &BtItem) -> anyhow::Result<Option<String>> {
-    if let Some(k) = &it.media_key {
-        return Ok(Some(k.clone()));
-    }
-    match finished_file(&st.cache_root, it) {
-        Some(p) => media::cached_media_key(db, &p.to_string_lossy()),
-        None => Ok(None),
-    }
-}
-
 #[tauri::command(async)]
 pub fn work_media(state: State<AppState>, work_id: i64) -> R<WorkMedia> {
     let db = db!(state);
@@ -1552,24 +1576,18 @@ pub fn work_media(state: State<AppState>, work_id: i64) -> R<WorkMedia> {
 /// [`work_media`].
 pub fn work_media_of(state: &AppState, db: &Db, work_id: i64) -> anyhow::Result<WorkMedia> {
     let mut episodes: BTreeMap<u32, EpisodeMedia> = BTreeMap::new();
-    for it in media::bt_items_of_work(db, work_id)? {
+    let items = media::bt_items_of_work(db, work_id)?.into_iter().filter(|it| it.episode.is_some());
+    for row in media::bt_display(&state.cache_root, items) {
+        let it = &row.item;
         let Some(ep) = it.episode else { continue };
         let e = episodes.entry(ep).or_default();
         if e.danmaku.is_none() {
-            if let Some(k) = item_media_key(state, db, &it)? {
+            if let Some(k) = row.media_key(db)? {
                 e.danmaku = media::danmaku(db, &k)?.map(danmaku_view);
             }
         }
         let pct = it.file_len.filter(|l| *l > 0).map(|l| (it.have_bytes as f64 / l as f64 * 100.0).min(100.0));
-        e.bt.push(BtView {
-            id: it.id,
-            title: it.title.clone(),
-            state: it.state,
-            finished: finished_file(&state.cache_root, &it).is_some(),
-            percent: pct,
-            have_bytes: it.have_bytes,
-            file_len: it.file_len,
-        });
+        e.bt.push(BtView { id: it.id, title: it.title.clone(), state: it.state, finished: row.finished(), percent: pct, have_bytes: it.have_bytes, file_len: it.file_len });
     }
     for f in store::files_of_work(db, work_id)? {
         let Some(ep) = f.episode else { continue };
@@ -1603,36 +1621,30 @@ pub fn shelf_media(state: State<AppState>) -> R<BTreeMap<i64, ShelfMedia>> {
 pub fn shelf_media_of(state: &AppState, db: &Db) -> anyhow::Result<BTreeMap<i64, ShelfMedia>> {
     #[derive(Default)]
     struct Episode {
-        has_bt: bool,
+        bt: bool,
         cached: bool,
-        matched: bool,
+        danmaku: bool,
+    }
+
+    let mut seen: BTreeMap<(i64, u32), Episode> = BTreeMap::new();
+    let items = media::bt_items(db)?.into_iter().filter(|it| it.work_id.is_some() && it.episode.is_some());
+    for row in media::bt_display(&state.cache_root, items) {
+        let it = &row.item;
+        let (Some(w), Some(ep)) = (it.work_id, it.episode) else { continue };
+        let e = seen.entry((w, ep)).or_default();
+        e.bt = true;
+        e.cached |= row.finished();
+        e.danmaku |= row.media_key(db).ok().flatten().and_then(|k| media::danmaku(db, &k).ok().flatten()).is_some_and(|r| r.state == media::DanmakuState::Matched);
+    }
+    for episode in media::local_danmaku_episodes(db)? {
+        seen.entry(episode).or_default().danmaku = true;
     }
     let mut out: BTreeMap<i64, ShelfMedia> = BTreeMap::new();
-    let mut seen: BTreeMap<(i64, u32), Episode> = BTreeMap::new();
-    for it in media::bt_items(db)? {
-        let (Some(w), Some(ep)) = (it.work_id, it.episode) else { continue };
-        let matched = item_media_key(state, db, &it).ok().flatten().and_then(|k| media::danmaku(db, &k).ok().flatten()).is_some_and(|r| r.state == media::DanmakuState::Matched);
-        let e = seen.entry((w, ep)).or_default();
-        e.cached |= finished_file(&state.cache_root, &it).is_some();
-        e.matched |= matched;
-        e.has_bt = true;
-    }
-    // local files whose danmaku were matched when they played
-    for w in store::works(db)? {
-        for f in store::files_of_work(db, w.id)? {
-            let Some(ep) = f.episode else { continue };
-            let matched =
-                media::cached_media_key(db, &f.path).ok().flatten().and_then(|k| media::danmaku(db, &k).ok().flatten()).is_some_and(|r| r.state == media::DanmakuState::Matched);
-            if matched {
-                seen.entry((w.id, ep)).or_default().matched = true;
-            }
-        }
-    }
-    for ((w, _), episode) in seen {
+    for ((w, _), e) in seen {
         let s = out.entry(w).or_default();
-        s.bt += episode.has_bt as usize;
-        s.cached += episode.cached as usize;
-        s.danmaku += episode.matched as usize;
+        s.bt += e.bt as usize;
+        s.cached += e.cached as usize;
+        s.danmaku += e.danmaku as usize;
     }
     Ok(out)
 }
@@ -1640,6 +1652,28 @@ pub fn shelf_media_of(state: &AppState, db: &Db) -> anyhow::Result<BTreeMap<i64,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_list_reuses_sizes_only_for_the_same_directory_and_request() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = root.path().join("shared");
+        let other = root.path().join("other");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(shared.join("ep1"), b"123").unwrap();
+        std::fs::write(other.join("ep1"), b"12").unwrap();
+
+        let mut size = cache_dir_sizes();
+        assert_eq!(size(shared.to_str().unwrap()), 3);
+        std::fs::write(shared.join("ep2"), b"4567").unwrap();
+        assert_eq!(size(other.to_str().unwrap()), 2);
+        assert_eq!(size(root.path().join("missing").to_str().unwrap()), 0);
+        assert_eq!(size(shared.to_str().unwrap()), 3);
+        assert_eq!(size(shared.join(".").to_str().unwrap()), 7);
+
+        let mut next = cache_dir_sizes();
+        assert_eq!(next(shared.to_str().unwrap()), 7);
+    }
 
     fn f(index: usize, path: &str) -> TorrentFile {
         TorrentFile { index, path: path.into(), len: 1 }

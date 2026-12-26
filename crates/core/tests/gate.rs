@@ -8,7 +8,7 @@ mod common;
 
 use anime_core::db::Db;
 use anime_core::gate::{self, Outcome};
-use anime_core::http::{Method, Recorder, Request};
+use anime_core::http::{json_response, Http, Method, Recorder, Request, Response};
 use anime_core::model::{EpisodeEvent, MapStatus, WriteOp};
 use anime_core::secrets::{MemoryStore, SecretStore};
 use anime_core::store::{self, MappingRow, NewWork};
@@ -87,6 +87,41 @@ fn finishing_an_episode_only_creates_a_pending_plan() {
     assert!(matches!(&p.ops[..], [WriteOp::AddHistory { season: 1, episodes, .. }] if episodes == &vec![1]));
     assert_eq!(posts(&w), 0);
     assert!(!gate::live_write_enabled(&w.db).unwrap(), "live writing is off by default");
+}
+
+#[test]
+fn a_reset_after_a_rating_match_neither_saves_a_plan_nor_sends_a_confirmed_one() {
+    struct Reset(Arc<Recorder>);
+    impl Http for Reset {
+        fn send(&self, req: &Request) -> anyhow::Result<Response> {
+            let resp = self.0.send(req)?;
+            if req.url.ends_with("/sync/ratings/shows?page=1&limit=100") {
+                let mut first = json_response(200, json!([{"show":{"ids":{"trakt":SHOW}}, "rating":7}]));
+                first.headers.push(("X-Pagination-Page-Count".into(), "3".into()));
+                return Ok(first);
+            }
+            // Page two has no count header. The client must still request page three.
+            if req.url.ends_with("/sync/ratings/shows?page=3&limit=100") {
+                return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into());
+            }
+            Ok(resp)
+        }
+    }
+
+    let w = world(MapStatus::Auto, true);
+    finish_episode(&w, 1);
+    let interrupted = Trakt::new(Arc::new(Reset(w.http.clone())), w.trakt.secrets.clone(), "cid", "").unpaced();
+    let err = sync::prepare_plan(&w.db, &interrupted, w.work).unwrap_err();
+    assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::ConnectionReset);
+    assert!(store::plans_of_work(&w.db, w.work, 1).unwrap().is_empty());
+
+    // A complete read makes a plan. A reset during the mandatory re-read must leave it pending.
+    gate::set_live_write(&w.db, true).unwrap();
+    let p = pending(&w);
+    let err = gate::confirm_live(&w.db, &interrupted, p.id, &p.hash).unwrap_err();
+    assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::ConnectionReset);
+    assert_eq!(store::get_plan(&w.db, p.id).unwrap().status, "pending");
+    assert_eq!(posts(&w), 0);
 }
 
 #[test]

@@ -6,7 +6,7 @@ import { api, errorText } from "@/lib/api";
 import { formatTime, scanMessage, workTitle } from "@/lib/format";
 import { useSending } from "@/lib/sending";
 import type { PlayStarted } from "@/lib/media-types";
-import type { FolderView, ShelfItem } from "@/lib/types";
+import type { FolderView, WorkTitle } from "@/lib/types";
 
 type FolderWorkSelectProps = {
   titles: ReadonlyMap<number, string>;
@@ -41,9 +41,9 @@ function FolderWorkSelect({ titles, workId, disabled, onChange }: FolderWorkSele
 
 export function LibraryPage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted) => void }) {
   const [folders, setFolders] = useState<FolderView[] | null>(null);
-  const [works, setWorks] = useState<ShelfItem[] | null>(null);
+  const [works, setWorks] = useState<WorkTitle[] | null>(null);
   const [shelfError, setShelfError] = useState<string | null>(null);
-  const titles = useMemo(() => new Map(works?.map(({ work }) => [work.id, workTitle(work)])), [works]);
+  const titles = useMemo(() => new Map(works?.map((work) => [work.id, workTitle(work)])), [works]);
   const [msg, setMsg] = useState<string | null>(null);
   // folders and playback cannot change while Trakt is being written to
   const sending = useSending();
@@ -51,10 +51,7 @@ export function LibraryPage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted)
   const load = () => {
     api.folders().then(setFolders).catch((e) => setMsg(errorText(e)));
     setShelfError(null);
-    api.shelf().then(setWorks).catch((e) => {
-      setWorks(null);
-      setShelfError(errorText(e));
-    });
+    api.workTitles().then(setWorks).catch((e) => setShelfError(errorText(e)));
   };
   useEffect(load, []);
 
@@ -91,7 +88,7 @@ export function LibraryPage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted)
       </div>
       <p className="text-xs text-muted-foreground">一個資料夾對應書架上的一部作品；檔名用原型的解析器認集數。播放在上方的「正在播放」分頁裡（mpv 嵌在 app 視窗內），停止時記住看到哪裡。</p>
       {msg && <p className="text-sm">{msg}</p>}
-      {shelfError !== null && (
+      {works === null && shelfError !== null && (
         <div role="alert" className="flex items-center gap-3 text-sm">
           讀不到書架：{shelfError}
           <Button variant="outline" size="sm" onClick={load}>再試一次</Button>

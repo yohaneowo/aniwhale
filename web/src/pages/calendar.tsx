@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { RefreshCwIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { api, errorText } from "@/lib/api";
@@ -10,22 +10,43 @@ import type { Calendar, CalendarItem } from "@/lib/types";
 export function CalendarPage() {
   const [cal, setCal] = useState<Calendar | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(true);
+  const [reload, setReload] = useState(0);
   const [added, setAdded] = useState<Record<number, string>>({});
   const [failures, setFailures] = useState<Record<number, string>>({});
   // the shelf cannot change while Trakt is being written to
   const sending = useSending();
 
-  const load = (refresh: boolean) => {
+  // Invalidate pending answers synchronously on unmount, before they can start another IPC.
+  useLayoutEffect(() => {
+    let active = true;
+    // Skip the discarded mount in Strict Mode, including its initial IPC.
+    queueMicrotask(async () => {
+      if (!active) return;
+      try {
+        const first = await api.calendar(reload ? "refresh" : "load");
+        if (!active) return;
+        setCal(first);
+        if (!reload && first.stale) {
+          const updated = await api.calendar("revalidate");
+          if (active) setCal(updated);
+        }
+      } catch (e) {
+        if (active) setError(errorText(e));
+      } finally {
+        if (active) setBusy(false);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [reload]);
+
+  const refresh = () => {
     setBusy(true);
     setError(null);
-    api
-      .calendar(refresh)
-      .then(setCal)
-      .catch((e) => setError(errorText(e)))
-      .finally(() => setBusy(false));
+    setReload((n) => n + 1);
   };
-  useEffect(() => load(false), []);
 
   const add = async (it: CalendarItem, shelf: "want" | "watching") => {
     setFailures((a) => ({ ...a, [it.id]: "" }));
@@ -42,11 +63,13 @@ export function CalendarPage() {
     <div className="flex flex-col gap-4">
       <div className="flex items-center gap-3">
         <h1 className="text-xl font-semibold">新番時間表</h1>
-        <span className="text-xs text-muted-foreground">
+        <span role="status" className="text-xs text-muted-foreground">
           來源 Bangumi（唯讀）{cal && ` · ${new Date(cal.fetched_at).toLocaleString()}`}
-          {cal?.stale && " · 連不上 Bangumi，顯示上次的資料"}
+          {cal && busy && " · 正在更新，顯示上次的資料"}
+          {cal && error && " · 更新失敗，顯示上次的資料"}
+          {cal?.stale && !busy && !error && " · 連不上 Bangumi，顯示上次的資料"}
         </span>
-        <Button variant="outline" size="sm" className="ml-auto" disabled={busy} onClick={() => load(true)}>
+        <Button variant="outline" size="sm" className="ml-auto" disabled={busy} onClick={refresh}>
           <RefreshCwIcon /> 重新整理
         </Button>
       </div>

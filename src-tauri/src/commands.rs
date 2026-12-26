@@ -10,7 +10,7 @@
 use crate::media_cmds::{self, PlayStarted};
 use crate::plays;
 use crate::state::{AppState, S_CLIENT_ID, S_MPV, S_REDIRECT};
-use anime_core::bangumi::{self, CalendarDay};
+use anime_core::bangumi::{self, Calendar, CalendarLoad};
 use anime_core::gate::{self, Outcome};
 use anime_core::library::{self, ScanReport};
 use anime_core::mapping::Candidate;
@@ -295,36 +295,9 @@ pub fn trakt_logout(state: State<AppState>) -> R<()> {
 
 // ------------------------------------------------------------ Bangumi
 
-const CALENDAR_KEY: &str = "bangumi_calendar";
-const CALENDAR_TTL_HOURS: i64 = 6;
-
-#[derive(Serialize)]
-pub struct Calendar {
-    fetched_at: String,
-    days: Vec<CalendarDay>,
-    stale: bool,
-}
-
 #[tauri::command(async)]
-pub fn calendar(state: State<AppState>, refresh: bool) -> R<Calendar> {
-    let db = db!(state);
-    let cached = db.cache_get(CALENDAR_KEY).map_err(err)?;
-    let fresh_enough =
-        cached.as_ref().is_some_and(|(_, at)| chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|t| chrono::Utc::now().signed_duration_since(t).num_hours() < CALENDAR_TTL_HOURS));
-    if !refresh && fresh_enough {
-        let (v, at) = cached.unwrap();
-        return Ok(Calendar { fetched_at: at, days: serde_json::from_str(&v).map_err(|e| e.to_string())?, stale: false });
-    }
-    match bangumi::calendar(state.http.as_ref()) {
-        Ok(days) => {
-            db.cache_put(CALENDAR_KEY, &serde_json::to_string(&days).map_err(|e| e.to_string())?).map_err(err)?;
-            Ok(Calendar { fetched_at: anime_core::db::now(), days, stale: false })
-        }
-        Err(e) => match cached {
-            Some((v, at)) => Ok(Calendar { fetched_at: at, days: serde_json::from_str(&v).map_err(|e| e.to_string())?, stale: true }),
-            None => Err(err(e)),
-        },
-    }
+pub fn calendar(state: State<AppState>, mode: CalendarLoad) -> R<Calendar> {
+    state.calendar.load(&db!(state), state.http.as_ref(), mode)
 }
 
 #[tauri::command(async)]
@@ -498,6 +471,11 @@ pub fn add_folder(state: State<AppState>, path: String, work_id: Option<i64>) ->
 #[tauri::command(async)]
 pub fn folders(state: State<AppState>) -> R<Vec<FolderView>> {
     store::folder_views(&db!(state)).map_err(err)
+}
+
+#[tauri::command(async)]
+pub fn work_titles(state: State<AppState>) -> R<Vec<store::WorkTitle>> {
+    store::work_titles(&db!(state)).map_err(err)
 }
 
 #[tauri::command(async)]

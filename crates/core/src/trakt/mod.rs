@@ -388,8 +388,8 @@ impl Trakt {
             let (v, resp) = self.get_guarded(&format!("{path}{sep}page={page}&limit=100"), auth, guard)?;
             let Value::Array(rows) = v else { bail!("GET {} 第 {page} 頁不是清單，停止規劃", strip_query(path)) };
             let pages: u32 = match resp.header("X-Pagination-Page-Count") {
-                None if page == 1 => 1,
-                None => bail!("GET {} 第 {page} 頁缺少總頁數，停止規劃", strip_query(path)),
+                // A missing count cannot shorten a list the server already advertised.
+                None => expected.unwrap_or(1),
                 Some(p) => p.trim().parse().with_context(|| format!("GET {} 的頁數看不懂：{p}", strip_query(path)))?,
             };
             if pages > cap {

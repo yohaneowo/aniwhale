@@ -5,10 +5,12 @@
 
 use crate::db::{now, Db};
 use crate::fs_safe;
-use crate::store::{fingerprint, PlayEnd};
+use crate::store::{fingerprint, metadata_fingerprint, PlayEnd};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 
 // ------------------------------------------------------------ switches
@@ -174,6 +176,12 @@ pub fn is_info_hash(h: &str) -> bool {
     h.len() == 40 && h.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// Find the row that [`upsert_bt_item`] would reuse, even when work or episode is NULL.
+pub fn bt_item_id_for_release(db: &Db, source_url: &str, work_id: Option<i64>, episode: Option<u32>) -> Result<Option<i64>> {
+    let sql = "SELECT id FROM bt_items WHERE source_url = ?1 AND work_id IS ?2 AND episode IS ?3";
+    Ok(db.conn.query_row(sql, params![source_url, work_id, episode], |r| r.get(0)).optional()?)
+}
+
 /// Insert (or find) the item for a release picked for one episode of one
 /// work. An item is never rebound to another episode or work (review H11,
 /// migration 9): the same link picked for another episode (a batch) is
@@ -183,11 +191,7 @@ pub fn upsert_bt_item(db: &Db, cache_root: &Path, n: &NewBtItem) -> Result<BtIte
     let dir = item_dir(cache_root, n.info_hash.as_deref());
     let t = now();
     db.immediate(|| {
-        let id: Option<i64> = db
-            .conn
-            .query_row("SELECT id FROM bt_items WHERE source_url = ?1 AND work_id IS ?2 AND episode IS ?3", params![n.source_url, n.work_id, n.episode], |r| r.get(0))
-            .optional()?;
-        let id = match id {
+        let id = match bt_item_id_for_release(db, &n.source_url, n.work_id, n.episode)? {
             Some(id) => {
                 db.conn.execute("UPDATE bt_items SET title = ?2, parsed_json = ?3, updated_at = ?4 WHERE id = ?1", params![id, n.title, n.parsed.to_string(), t])?;
                 id
@@ -356,12 +360,98 @@ pub fn remove_cache_file(cache_root: &Path, dir: &Path, rel: &str) -> Result<()>
 /// path, its folder is inside the cache root, and the cache holds no link
 /// at any level (H04).
 pub fn cached_file(cache_root: &Path, item: &BtItem) -> Result<PathBuf> {
+    let p = cache_file_path(cache_root, item)?;
+    fs_safe::check_tree(cache_root)?;
+    Ok(p)
+}
+
+fn cache_file_path(cache_root: &Path, item: &BtItem) -> Result<PathBuf> {
     let name = item.file_name.as_deref().context("這一集還沒有檔案")?;
     let dir = Path::new(&item.dir);
     cache_dir(cache_root, dir)?;
-    let p = fs_safe::join_checked(dir, name)?;
-    fs_safe::check_tree(cache_root)?;
-    Ok(p)
+    fs_safe::join_checked(dir, name)
+}
+
+/// A single display request's observations. Never authorizes opening a file.
+pub struct BtDisplay {
+    pub item: BtItem,
+    file: Option<(PathBuf, Metadata)>,
+}
+
+impl BtDisplay {
+    pub fn finished(&self) -> bool {
+        self.file.is_some()
+    }
+
+    /// Older plays only wrote media_keys. Look up the exact stored path and
+    /// fingerprint without touching the file again after the tree check.
+    pub fn media_key(&self, db: &Db) -> Result<Option<String>> {
+        if let Some(key) = &self.item.media_key {
+            return Ok(Some(key.clone()));
+        }
+        let Some((path, md)) = &self.file else { return Ok(None) };
+        key_for_metadata(db, &path.to_string_lossy(), md)
+    }
+}
+
+fn display_path(root: &Path, item: &BtItem) -> Option<PathBuf> {
+    if !item.complete() {
+        return None;
+    }
+    let path = cache_file_path(root, item).ok()?;
+    // Reject Windows aliases such as trailing dots in a stored folder too.
+    for part in Path::new(&item.dir).strip_prefix(root).ok()?.iter() {
+        fs_safe::check_component(part.to_str()?).ok()?;
+    }
+    Some(path)
+}
+
+/// Collect only requested regular files, but validate every entry (H04).
+fn display_files<'a>(root: &Path, paths: impl Iterator<Item = &'a PathBuf>) -> HashMap<PathBuf, Metadata> {
+    let mut wanted: HashMap<_, _> = paths.map(|p| (p.clone(), None)).collect();
+    if wanted.is_empty() {
+        return HashMap::new();
+    }
+    #[cfg(windows)]
+    let folded = |p: &Path| PathBuf::from(p.to_string_lossy().to_uppercase());
+    #[cfg(windows)]
+    let mut possible: HashMap<_, _> = wanted.keys().map(|p| (folded(p), false)).collect();
+    let checked = fs_safe::check_tree_files(root, |p, md| {
+        if let Some(slot) = wanted.get_mut(p) {
+            *slot = Some(md);
+        }
+        #[cfg(windows)]
+        if let Some(seen) = possible.get_mut(&folded(p)) {
+            *seen = true;
+        }
+    });
+    if checked.is_err() {
+        return HashMap::new();
+    }
+    // A case variant can refer to a different file on a case-sensitive
+    // volume. Only the original spelling with a fresh full check may count.
+    #[cfg(windows)]
+    for (path, md) in &mut wanted {
+        if md.is_none() && possible[&folded(path)] {
+            if fs_safe::check_tree(root).is_err() {
+                return HashMap::new();
+            }
+            *md = std::fs::symlink_metadata(path).ok().filter(Metadata::is_file);
+        }
+    }
+    wanted.into_iter().filter_map(|(path, md)| Some((path, md?))).collect()
+}
+
+pub fn bt_display(root: &Path, items: impl IntoIterator<Item = BtItem>) -> impl Iterator<Item = BtDisplay> {
+    let rows: Vec<_> = items.into_iter().map(|item| (display_path(root, &item), item)).collect();
+    let files = display_files(root, rows.iter().filter_map(|(path, _)| path.as_ref()));
+    rows.into_iter().map(move |(path, item)| {
+        let file = path.and_then(|p| {
+            let md = files.get(&p)?;
+            (Some(md.len()) == item.file_len).then(|| (p, md.clone()))
+        });
+        BtDisplay { item, file }
+    })
 }
 
 // ------------------------------------------------------------ deleting from the cache (H07, H08)
@@ -588,7 +678,12 @@ pub fn bt_cancel_play(db: &Db, token: &str) -> Result<()> {
 /// The danmaku key of a file: dandanplay's hash (MD5 of the first 16 MiB)
 /// and the size. Cached per path while size and modification time agree.
 pub fn cached_media_key(db: &Db, path: &str) -> Result<Option<String>> {
-    let Some((size, mtime)) = fingerprint(path) else { return Ok(None) };
+    let Ok(md) = std::fs::metadata(path) else { return Ok(None) };
+    key_for_metadata(db, path, &md)
+}
+
+fn key_for_metadata(db: &Db, path: &str, md: &Metadata) -> Result<Option<String>> {
+    let Some((size, mtime)) = metadata_fingerprint(md) else { return Ok(None) };
     Ok(db.conn.query_row("SELECT media_key FROM media_keys WHERE path = ?1 AND size = ?2 AND mtime = ?3", params![path, size, mtime], |r| r.get(0)).optional()?)
 }
 
@@ -684,6 +779,33 @@ pub fn danmaku(db: &Db, key: &str) -> Result<Option<DanmakuRow>> {
     Ok(db.conn.query_row("SELECT * FROM danmaku WHERE media_key = ?1", [key], danmaku_row).optional()?)
 }
 
+/// One (work, episode) per local file whose matched danmaku still belongs to it.
+pub fn local_danmaku_episodes(db: &Db) -> Result<Vec<(i64, u32)>> {
+    // Finish the read before touching the filesystem. The scanner's files.size
+    // can predate the play, so compare against the key's own fingerprint.
+    let mut candidates = Vec::new();
+    {
+        let mut st = db.conn.prepare(
+            "SELECT w.id, f.episode, f.path, k.size, k.mtime, d.*
+             FROM media_keys k JOIN files f ON f.path = k.path
+             JOIN folders s ON s.id = f.folder_id JOIN works w ON w.id = s.work_id
+             JOIN danmaku d ON d.media_key = k.media_key
+             WHERE f.episode IS NOT NULL AND d.state = 'matched'",
+        )?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let episode = (r.get::<_, i64>(0)?, r.get::<_, i64>(1)? as u32);
+            let path: String = r.get(2)?;
+            // As on the shelf's BT path, an unreadable key or match is a miss.
+            let (Ok(size), Ok(mtime)) = (r.get::<_, i64>(3), r.get::<_, String>(4)) else { continue };
+            if danmaku_row(r).is_ok() {
+                candidates.push((episode, path, (size, mtime)));
+            }
+        }
+    }
+    Ok(candidates.into_iter().filter_map(|(episode, path, expected)| (fingerprint(&path) == Some(expected)).then_some(episode)).collect())
+}
+
 /// Store what the source said about a file. The owner's offset and on/off
 /// switch survive a new match of the same file.
 pub fn save_danmaku_match(
@@ -766,6 +888,54 @@ mod tests {
             source_url: url.into(),
             info_hash: hash.map(String::from),
         }
+    }
+
+    #[test]
+    fn release_lookup_matches_the_exact_link_work_and_episode() {
+        let (db, w) = db_with_work();
+        let other = upsert_work(&db, &NewWork { bgm_id: Some(8), name: "Other".into(), ..Default::default() }).unwrap();
+        let root = Path::new("C:/cache");
+        let url = "https://x/batch.torrent";
+        let keys = [
+            (url, Some(w), Some(1)),
+            ("https://x/Batch.torrent", Some(w), Some(1)),
+            (url, Some(other), Some(1)),
+            (url, Some(w), Some(2)),
+            (url, None, Some(1)),
+            (url, Some(w), Some(0)),
+            (url, Some(w), None),
+            (url, None, None),
+        ];
+        let mut items = Vec::new();
+        for (link, work, episode) in keys {
+            assert_eq!(bt_item_id_for_release(&db, link, work, episode).unwrap(), None);
+            let new = NewBtItem { episode, ..release(work, episode.unwrap_or_default(), link, None) };
+            let id = upsert_bt_item(&db, root, &new).unwrap().id;
+            items.push((new, id));
+        }
+        for (new, id) in items {
+            assert_eq!(bt_item_id_for_release(&db, &new.source_url, new.work_id, new.episode).unwrap(), Some(id));
+            assert_eq!(upsert_bt_item(&db, root, &new).unwrap().id, id);
+        }
+        assert_eq!(bt_item_id_for_release(&db, url, Some(other), Some(2)).unwrap(), None);
+    }
+
+    #[test]
+    fn release_lookup_skips_unrelated_cache_metadata() {
+        let (db, w) = db_with_work();
+        let item = upsert_bt_item(&db, Path::new("C:/cache"), &release(Some(w), 1, "target", None)).unwrap();
+        // A full cache read would fail on the unrelated row with invalid UTF-8.
+        db.conn
+            .execute(
+                "WITH RECURSIVE nums(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM nums WHERE i < 5000)
+                 INSERT INTO bt_items(work_id, episode, site, title, parsed_json, source_url, dir, state, added_at, updated_at)
+                 SELECT ?1, 1, 'feed', 'other', CASE WHEN i = 1 THEN CAST(X'FF' AS TEXT) ELSE '{}' END,
+                        'other-' || i, 'cache', 'new', 't', 't' FROM nums",
+                [w],
+            )
+            .unwrap();
+        assert_eq!(bt_item_id_for_release(&db, "target", Some(w), Some(1)).unwrap(), Some(item.id));
+        assert_eq!(bt_item_id_for_release(&db, "missing", Some(w), Some(1)).unwrap(), None);
     }
 
     #[test]
@@ -948,6 +1118,99 @@ mod tests {
         std::fs::write(&torrent, b"torrent").unwrap();
         assert_eq!(empty_trash(&db, &root).unwrap(), (1, 0));
         assert!(!torrent.exists() && !Path::new(&item.dir).exists());
+    }
+
+    #[test]
+    fn bt_display_shares_only_the_file_observation_and_refreshes_next_request() -> Result<()> {
+        let (_tmp, db, w, root) = cache_world();
+        let mut item = cached(&db, &root, w, 1, "url", H, 0, "Show/video.mkv");
+        item.state = BtState::Complete;
+        item.have_bytes = 5;
+        let path = cached_file(&root, &item)?;
+        save_media_key(&db, path.to_str().unwrap(), "old")?;
+        std::fs::write(root.join("unrequested"), b"video")?;
+        assert_eq!(display_files(&root, [&path, &path].into_iter()).len(), 1);
+        let mut stopped = item.clone();
+        stopped.state = BtState::Stopped;
+        stopped.media_key = Some("direct".into());
+        let mut short = item.clone();
+        short.have_bytes = 4;
+        let mut wrong = item.clone();
+        wrong.file_len = Some(4);
+        let rows: Vec<_> = bt_display(&root, [item.clone(), stopped, short, wrong, item.clone()]).collect();
+        assert_eq!(rows.iter().map(BtDisplay::finished).collect::<Vec<_>>(), [true, false, false, false, true]);
+        assert_eq!(rows[1].media_key(&db)?.as_deref(), Some("direct"));
+        assert_eq!(rows[3].media_key(&db)?, None);
+
+        let refresh = || bt_display(&root, [item.clone()]).next().unwrap();
+        std::fs::File::options().write(true).open(&path)?.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(100))?;
+        assert_eq!(rows[0].media_key(&db)?.as_deref(), Some("old"));
+        assert!(refresh().finished());
+        assert_eq!(refresh().media_key(&db)?, None);
+        std::fs::write(&path, b"tiny")?;
+        assert!(!refresh().finished());
+        std::fs::remove_file(&path)?;
+        assert!(!refresh().finished());
+        std::fs::create_dir(&path)?;
+        assert!(!refresh().finished());
+        Ok(())
+    }
+
+    #[test]
+    fn bt_display_refuses_bad_paths_and_links_anywhere() -> Result<()> {
+        let (tmp, db, w, root) = cache_world();
+        let mut item = cached(&db, &root, w, 1, "url", H, 0, "video.mkv");
+        item.state = BtState::Complete;
+        item.have_bytes = 5;
+        let outside = tmp.path().join("video.mkv");
+        std::fs::write(&outside, b"video")?;
+        for bad in ["../video.mkv", r"C:video.mkv", "video.mkv:stream", "video.mkv.", "NUL", "a//b", outside.to_str().unwrap()] {
+            let mut other = item.clone();
+            other.file_name = Some(bad.into());
+            assert!(display_path(&root, &other).is_none(), "{bad}");
+        }
+        for dir in [root.clone(), tmp.path().to_owned(), root.join(".."), root.join("alias."), root.join("NUL")] {
+            let mut other = item.clone();
+            other.dir = dir.to_string_lossy().into_owned();
+            assert!(display_path(&root, &other).is_none(), "{dir:?}");
+        }
+        let refresh = || bt_display(&root, [item.clone()]).next().unwrap();
+        save_media_key(&db, cached_file(&root, &item)?.to_str().unwrap(), "old")?;
+        let link = root.join("unrelated");
+        std::fs::hard_link(&outside, &link)?;
+        assert!(!refresh().finished());
+        assert_eq!(refresh().media_key(&db)?, None);
+        std::fs::remove_file(&link)?;
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other)?;
+        assert!(fs_safe::tests::junction(&link, &other));
+        assert!(!refresh().finished());
+        #[cfg(windows)]
+        std::fs::remove_dir(&link)?;
+        #[cfg(not(windows))]
+        std::fs::remove_file(&link)?;
+        assert!(refresh().finished());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bt_display_windows_case_follows_the_filesystem_but_keys_are_exact() -> Result<()> {
+        let (_tmp, db, w, root) = cache_world();
+        let mut item = cached(&db, &root, w, 1, "url", H, 0, "Video.mkv");
+        item.state = BtState::Complete;
+        item.have_bytes = 5;
+        save_media_key(&db, cached_file(&root, &item)?.to_str().unwrap(), "original")?;
+        item.file_name = Some("VIDEO.MKV".into());
+        let path = cached_file(&root, &item)?;
+        let row = bt_display(&root, [item]).next().unwrap();
+        assert_eq!(row.finished(), path.is_file());
+        assert_eq!(row.media_key(&db)?, None);
+        if path.is_file() {
+            save_media_key(&db, path.to_str().unwrap(), "variant")?;
+            assert_eq!(row.media_key(&db)?.as_deref(), Some("variant"));
+        }
+        Ok(())
     }
 
     /// H07: the same torrent from two links is one folder. Deleting one item

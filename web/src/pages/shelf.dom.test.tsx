@@ -1,0 +1,56 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { expect, it, vi } from "vitest";
+import { api } from "@/lib/api";
+import * as format from "@/lib/format";
+import type { ShelfMedia } from "@/lib/media-types";
+import * as nav from "@/lib/nav";
+import type { ShelfItem } from "@/lib/types";
+import { ShelfPage } from "./shelf";
+
+it("skips grid work on parent refreshes but applies late badges, navigation and playback-end reloads", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const item: ShelfItem = {
+    work: { id: 7, bgm_id: null, name: "First", name_cn: "", air_date: null, platform: "TV", eps: 12, image_url: "", shelf: "watching" },
+    mapping_status: null,
+    files: 1,
+    watched: 0,
+    pending_plan: false,
+  };
+  const go = vi.fn();
+  vi.spyOn(nav, "useNav").mockReturnValue({ route: { page: "shelf" }, go, back: vi.fn() });
+  const title = vi.spyOn(format, "workTitle");
+  const shelf = vi.spyOn(api, "shelf").mockResolvedValueOnce([item]).mockResolvedValue([{ ...item, watched: 1 }]);
+  let loadMedia!: (media: Record<string, ShelfMedia>) => void;
+  const media = new Promise<Record<string, ShelfMedia>>((resolve) => (loadMedia = resolve));
+  vi.spyOn(api, "shelfMedia").mockReturnValueOnce(media).mockResolvedValue({});
+
+  const box = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(box);
+  // App keeps the same key during mini-player updates and increments it on playback-ended.
+  const render = (tick: number) => act(async () => root.render(<ShelfPage key={tick} />));
+  try {
+    await render(0);
+    expect(box.textContent).toContain("First");
+    expect(title).toHaveBeenCalled();
+    title.mockClear();
+    await render(0);
+    expect(title).not.toHaveBeenCalled();
+
+    await act(async () => loadMedia({ 7: { cached: 2, bt: 2, danmaku: 0 } }));
+    expect(box.textContent).toContain("快取 2");
+    await act(async () => box.querySelector<HTMLButtonElement>("li button")!.click());
+    expect(go).toHaveBeenCalledWith({ page: "work", workId: 7 });
+
+    await render(1);
+    expect(shelf).toHaveBeenCalledTimes(2);
+    expect(box.textContent).toContain("1/12 集");
+    expect(box.textContent).not.toContain("快取 2");
+  } finally {
+    await act(async () => root.unmount());
+    box.remove();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});

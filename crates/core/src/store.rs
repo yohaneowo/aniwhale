@@ -919,6 +919,20 @@ pub fn add_folder(db: &Db, path: &str, work_id: Option<i64>) -> Result<i64> {
     Ok(db.conn.query_row("SELECT id FROM folders WHERE path = ?1", [path], |r| r.get(0))?)
 }
 
+#[derive(Debug, Serialize, PartialEq)]
+pub struct WorkTitle {
+    pub id: i64,
+    pub name: String,
+    pub name_cn: String,
+}
+
+/// All choices for folder assignment, in the same order as the shelf.
+pub fn work_titles(db: &Db) -> Result<Vec<WorkTitle>> {
+    let mut st = db.conn.prepare("SELECT id, name, name_cn FROM works ORDER BY updated_at DESC, id DESC")?;
+    let rows = st.query_map([], |r| Ok(WorkTitle { id: r.get(0)?, name: r.get(1)?, name_cn: r.get(2)? }))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 pub fn folders(db: &Db) -> Result<Vec<Folder>> {
     let mut st = db.conn.prepare("SELECT id, path, work_id FROM folders ORDER BY id")?;
     let rows = st.query_map([], |r| Ok(Folder { id: r.get(0)?, path: r.get(1)?, work_id: r.get(2)? }))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1017,9 +1031,11 @@ pub struct ShelfItem {
 }
 
 fn file_counts_by_work(db: &Db) -> Result<HashMap<i64, usize>> {
+    // Count only links that the single-work query could reach, even if a
+    // previous writer left a dangling or malformed work_id.
     let mut st = db.conn.prepare(
-        "SELECT d.work_id, COUNT(*) FROM files f JOIN folders d ON d.id = f.folder_id
-         WHERE d.work_id IS NOT NULL GROUP BY d.work_id",
+        "SELECT w.id, COUNT(*) FROM files f JOIN folders d ON d.id = f.folder_id
+         JOIN works w ON w.id = d.work_id GROUP BY w.id",
     )?;
     let counts = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     Ok(counts)
@@ -1031,12 +1047,20 @@ pub fn shelf_items(db: &Db) -> Result<Vec<ShelfItem>> {
     let tx = db.conn.unchecked_transaction()?;
     let pending: BTreeSet<i64> = tx.prepare("SELECT work_id FROM write_plans WHERE status = 'pending'")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     let counts = file_counts_by_work(db)?;
+    let mut st = db.conn.prepare(
+        "SELECT w.*, m.status AS mapping_status, EXISTS (SELECT 1 FROM events e WHERE e.work_id = w.id) AS has_events
+         FROM works w LEFT JOIN mappings m ON m.work_id = w.id
+         ORDER BY w.updated_at DESC, w.id DESC",
+    )?;
+    let mut rows = st.query([])?;
     let mut out = vec![];
-    for work in works(db)? {
+    while let Some(row) = rows.next()? {
+        let work = work_row(row)?;
+        let status: Option<String> = row.get("mapping_status")?;
         out.push(ShelfItem {
-            mapping_status: mapping(db, work.id)?.map(|m| m.status.as_str().to_string()),
+            mapping_status: status.map(|s| MapStatus::parse(&s).unwrap_or(MapStatus::Uncertain).as_str().to_string()),
             files: counts.get(&work.id).copied().unwrap_or_default(),
-            watched: watched_episodes(db, work.id)?.len(),
+            watched: if row.get("has_events")? { watched_episodes(db, work.id)?.len() } else { 0 },
             pending_plan: pending.contains(&work.id),
             work,
         });
@@ -1053,7 +1077,8 @@ pub struct FolderView {
 }
 
 fn files_by_folder(db: &Db) -> Result<HashMap<i64, Vec<FileRow>>> {
-    let mut st = db.conn.prepare(&format!("{FILE_SELECT} ORDER BY f.folder_id, {FILE_ORDER}"))?;
+    // Filter orphan files before sorting or decoding. Unassigned folders still count.
+    let mut st = db.conn.prepare(&format!("{FILE_SELECT} JOIN folders d ON d.id = f.folder_id ORDER BY f.folder_id, {FILE_ORDER}"))?;
     let mut files = HashMap::new();
     for row in st.query_map([], file_row)? {
         let file = row?;
@@ -1086,7 +1111,10 @@ pub struct PlayStart {
 }
 
 pub(crate) fn fingerprint(path: &str) -> Option<(i64, String)> {
-    let md = std::fs::metadata(path).ok()?;
+    metadata_fingerprint(&std::fs::metadata(path).ok()?)
+}
+
+pub(crate) fn metadata_fingerprint(md: &std::fs::Metadata) -> Option<(i64, String)> {
     let mtime = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos().to_string();
     Some((md.len() as i64, mtime))
 }
@@ -1400,6 +1428,27 @@ mod tests {
     }
 
     #[test]
+    fn work_titles_match_shelf_order_including_ties_and_unassigned_works() -> Result<()> {
+        let (db, first) = db_with_work();
+        let second = upsert_work(&db, &NewWork { name: "second".into(), name_cn: "translated".into(), ..Default::default() })?;
+        let third = upsert_work(&db, &NewWork { name: "third".into(), ..Default::default() })?;
+        add_folder(&db, "assigned", Some(second))?;
+        db.conn.execute("UPDATE works SET updated_at = CASE WHEN id = ?1 THEN '2026-02-01' ELSE '2026-01-01' END", [first])?;
+
+        let titles = work_titles(&db)?;
+        assert_eq!(titles.iter().map(|w| w.id).collect::<Vec<_>>(), [first, third, second]);
+        let expected = shelf_items(&db)?
+            .into_iter()
+            .map(|item| {
+                let work = item.work;
+                WorkTitle { id: work.id, name: work.name, name_cn: work.name_cn }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(titles, expected);
+        Ok(())
+    }
+
+    #[test]
     fn shelf_items_count_files_across_current_folder_links() -> Result<()> {
         let (db, first) = db_with_work();
         let second = upsert_work(&db, &NewWork { name: "second".into(), ..Default::default() })?;
@@ -1425,6 +1474,54 @@ mod tests {
         }
         delete_work(&db, first)?;
         assert_eq!(file_counts_by_work(&db)?, HashMap::from([(second, 2)]));
+        Ok(())
+    }
+
+    #[test]
+    fn shelf_items_preserve_order_status_and_episode_state() -> Result<()> {
+        let (db, first) = db_with_work();
+        let second = upsert_work(&db, &NewWork { name: "second".into(), ..Default::default() })?;
+        let third = upsert_work(&db, &NewWork { name: "third".into(), ..Default::default() })?;
+        map_show(&db, first, 9);
+        map_show(&db, second, 10);
+        db.conn.execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+             UPDATE mappings SET status = 'unknown';
+             PRAGMA ignore_check_constraints = OFF;",
+        )?;
+        db.conn.execute("UPDATE mappings SET status = 'not_found' WHERE work_id = ?1", [second])?;
+        add_event(&db, first, 1, EpisodeEvent::Progress(95.0), None)?;
+        add_event(&db, first, 1, EpisodeEvent::Progress(10.0), None)?;
+        add_event(&db, first, 2, EpisodeEvent::Progress(50.0), None)?;
+        add_event(&db, second, 1, EpisodeEvent::Rate(8), None)?;
+        db.conn.execute("UPDATE works SET updated_at = CASE WHEN id = ?1 THEN '2026-02-01' ELSE '2026-01-01' END", [first])?;
+
+        let items = shelf_items(&db)?;
+        assert_eq!(items.iter().map(|i| i.work.id).collect::<Vec<_>>(), [first, third, second]);
+        assert_eq!(items.iter().map(|i| i.mapping_status.as_deref()).collect::<Vec<_>>(), [Some("uncertain"), None, Some("not_found")]);
+        assert_eq!(items.iter().map(|i| i.watched).collect::<Vec<_>>(), [1, 0, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn shelf_items_skip_unused_payloads_for_works_without_events() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let (db, id) = db_with_work();
+        let version = map_show(&db, id, 9);
+        let target = Target { kind: Kind::Show, trakt_id: 9, title: "x".into() };
+        let plan = Plan { ops: vec![WriteOp::AddWatchlist { season: 1 }], ..Default::default() };
+        let pending = insert_plan(&db, id, &target, &plan, version, "uuid-me")?;
+        db.conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read { table_name: "mappings", column_name: "candidates_json" }
+            | AuthAction::Read { table_name: "write_plans", column_name: "ops_json" }
+            | AuthAction::Read { table_name: "events", column_name: "event" } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let items = shelf_items(&db)?;
+        assert_eq!((items[0].mapping_status.as_deref(), items[0].watched, items[0].pending_plan), (Some("manual"), 0, true));
+        assert!(transition_plan(&db, pending, "pending", "written", None)?);
+        assert!(!shelf_items(&db)?[0].pending_plan);
         Ok(())
     }
 
@@ -1455,28 +1552,81 @@ mod tests {
     }
 
     #[test]
-    fn library_reads_keep_one_snapshot_during_a_rename() -> Result<()> {
+    fn folder_views_skip_orphan_files_before_decoding() -> Result<()> {
+        let (db, work) = db_with_work();
+        let loose = add_folder(&db, "loose", None)?;
+        upsert_file(&db, loose, "loose/1", 1, Some(1), &serde_json::Value::Null)?;
+        // Simulate rows left by a writer without foreign key enforcement. A
+        // missing work still leaves a real folder, a missing folder does not.
+        db.conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO folders(id, path, work_id, added_at) VALUES (42, 'detached', 99, 'now');
+             INSERT INTO files(folder_id, path, size, seen_at) VALUES (42, 'detached/file', 1, 'now'), (99, X'FF', 1, 'now');
+             PRAGMA foreign_keys = ON;",
+        )?;
+        let views = folder_views(&db)?;
+        assert_eq!(views.len(), 2);
+        for (view, folder) in views.into_iter().zip(folders(&db)?) {
+            assert_eq!(view.work_name, None);
+            assert_eq!(view.folder, folder);
+            assert_eq!(view.files, files_of_folder(&db, folder.id)?);
+        }
+        assert_eq!(shelf_items(&db)?[0].files, files_of_work(&db, work)?.len());
+        Ok(())
+    }
+
+    #[test]
+    fn shelf_skips_files_with_invalid_work_links() -> Result<()> {
+        let (db, work) = db_with_work();
+        db.conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO folders(id, path, work_id, added_at) VALUES (42, 'broken', 'missing', 'now');
+             INSERT INTO files(folder_id, path, size, seen_at) VALUES (42, 'broken/file', 1, 'now');
+             PRAGMA foreign_keys = ON;",
+        )?;
+        assert_eq!(shelf_items(&db)?[0].files, files_of_work(&db, work)?.len());
+        Ok(())
+    }
+
+    #[test]
+    fn library_reads_keep_one_snapshot_during_id_reuse() -> Result<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
-        let tmp = tempfile::tempdir()?;
-        let path = tmp.path().join("library.db");
-        let reader = Db::open(&path)?;
-        let writer = Db::open(&path)?;
-        let id = upsert_work(&reader, &NewWork { name: "start".into(), ..Default::default() })?;
-        add_folder(&reader, "folder", Some(id))?;
-        // Commit from a second connection as each command prepares its work
-        // lookup, after it has already read the files.
-        reader.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
-            if matches!(ctx.action, AuthAction::Read { table_name: "works", column_name: "name" }) {
-                writer.conn.execute("UPDATE works SET name = name || '+'", []).unwrap();
-            }
-            Authorization::Allow
-        }));
-        assert_eq!(shelf_items(&reader)?[0].work.name, "start");
-        assert_eq!(folder_views(&reader)?[0].work_name.as_deref(), Some("start+"));
-        reader.conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
-        assert_eq!(work(&reader, id)?.name, "start++");
-        Ok(())
+        fn check<T: PartialEq + std::fmt::Debug>(read: fn(&Db) -> Result<T>, table: &'static str, column: &'static str) -> Result<()> {
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("library.db");
+            let reader = Db::open(&path)?;
+            let writer = Db::open(&path)?;
+            let id = upsert_work(&reader, &NewWork { name: "old".into(), ..Default::default() })?;
+            let folder = add_folder(&reader, "old", Some(id))?;
+            upsert_file(&reader, folder, "old/1", 1, Some(1), &serde_json::Value::Null)?;
+            let before = read(&reader)?;
+            // Reuse both IDs between the file query and the parent lookup.
+            reader.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                if matches!(ctx.action, AuthAction::Read { table_name, column_name } if table_name == table && column_name == column) {
+                    writer
+                        .immediate(|| {
+                            remove_folder(&writer, folder)?;
+                            delete_work(&writer, id)?;
+                            let new = upsert_work(&writer, &NewWork { name: "new".into(), ..Default::default() })?;
+                            assert_eq!(new, id);
+                            assert_eq!(add_folder(&writer, "new", Some(new))?, folder);
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+                Authorization::Allow
+            }));
+            assert_eq!(read(&reader)?, before);
+            reader.conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            assert_eq!(work(&reader, id)?.name, "new");
+            assert_eq!(folder_path(&reader, folder)?.as_deref(), Some("new"));
+            assert!(files_of_folder(&reader, folder)?.is_empty());
+            assert_ne!(read(&reader)?, before);
+            Ok(())
+        }
+        check(shelf_items, "works", "name")?;
+        check(folder_views, "folders", "path")
     }
 
     #[test]

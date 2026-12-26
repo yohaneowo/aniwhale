@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, errorText } from "@/lib/api";
@@ -9,7 +9,7 @@ import type { ShelfMedia } from "@/lib/media-types";
 
 const TABS: (Shelf | "none")[] = ["watching", "want", "watched", "none"];
 
-export function ShelfPage() {
+export const ShelfPage = memo(function ShelfPage() {
   const [items, setItems] = useState<ShelfItem[] | null>(null);
   const [media, setMedia] = useState<Record<string, ShelfMedia>>({});
   const [error, setError] = useState<string | null>(null);
@@ -42,7 +42,7 @@ export function ShelfPage() {
       </Tabs>
     </div>
   );
-}
+});
 
 /** Sources and danmaku of a work on the shelf, as badges. */
 export function shelfMediaBadges(m: ShelfMedia | undefined): string[] {

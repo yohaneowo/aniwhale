@@ -296,13 +296,12 @@ mod tests {
     }
 
     #[test]
-    fn a_partial_list_cannot_become_complete_when_page_counts_disappear_or_shrink() {
-        for later in [None, Some("2")] {
+    fn a_changed_page_count_cannot_make_a_partial_list_complete() {
+        for later in ["2", "4"] {
             let t = logged_in(Arc::new(Recorder::new(move |req| {
                 let mut resp = json_response(200, json!([]));
-                if let Some(n) = if req.url.contains("page=1&") { Some("3") } else { later } {
-                    resp.headers.push(("X-Pagination-Page-Count".into(), n.into()));
-                }
+                let count = if req.url.contains("page=1&") { "3" } else { later };
+                resp.headers.push(("X-Pagination-Page-Count".into(), count.into()));
                 resp
             })));
             assert!(t.get_all("/list", false).is_err());
@@ -393,6 +392,27 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_middle_header_does_not_hide_the_last_page() {
+        let http = Arc::new(Recorder::new(|r| {
+            let page = match r.url.strip_prefix(super::super::API).unwrap() {
+                "/list?page=1&limit=100" => 1,
+                "/list?page=2&limit=100" => 2,
+                "/list?page=3&limit=100" => 3,
+                other => panic!("unexpected request {other}"),
+            };
+            let mut resp = json_response(200, json!([page]));
+            if page == 1 {
+                resp.headers.push(("X-Pagination-Page-Count".into(), "3".into()));
+            }
+            resp
+        }));
+        let t = logged_in(http);
+        let expected = vec![json!(1), json!(2), json!(3)];
+        assert_eq!(t.get_all("/list", false).unwrap(), expected);
+        assert_eq!(t.get_pages("/list", false, None, 3).unwrap(), Pages::Complete(expected));
+    }
+
+    #[test]
     fn collecting_pages_preserves_order_and_reports_a_late_count_change() {
         let http = Arc::new(Recorder::new(|r| {
             assert!(!r.headers.iter().any(|(k, _)| k == "Authorization"));
@@ -415,10 +435,8 @@ mod tests {
 
     #[test]
     fn paginated_state_keeps_first_show_rating_and_last_valid_season_ratings() {
-        let http = Arc::new(Recorder::new(|r| {
-            let (path, query) = r.url.strip_prefix(super::super::API).unwrap().split_once('?').unwrap();
-            let second = query == "page=2&limit=100";
-            let body = match (path, second) {
+        fn rows(path: &str, second: bool) -> Value {
+            match (path, second) {
                 ("/sync/history/shows/42", false) => json!([
                     {"episode":{"season":0,"number":3}}, {"episode":{"season":1,"number":1}}
                 ]),
@@ -433,8 +451,12 @@ mod tests {
                     {"show":{"ids":{"trakt":42}}, "season":{"number":1}, "rating":null}
                 ]),
                 _ => json!([]),
-            };
-            let mut resp = json_response(200, body);
+            }
+        }
+
+        let http = Arc::new(Recorder::new(|r| {
+            let (path, query) = r.url.strip_prefix(super::super::API).unwrap().split_once('?').unwrap();
+            let mut resp = json_response(200, rows(path, query == "page=2&limit=100"));
             resp.headers.push(("X-Pagination-Page-Count".into(), "2".into()));
             resp
         }));
@@ -448,6 +470,15 @@ mod tests {
         assert_eq!(s.rating, Some(8));
         assert_eq!(s.other_season_ratings, BTreeMap::from([(2, 6)]));
         assert_eq!(t.show_history(42).unwrap(), BTreeSet::from([(0, 3), (1, 1), (1, 2)]));
+
+        // Concatenating the same rows in wire order must produce exactly the same state.
+        let single = logged_in(Arc::new(Recorder::new(|r| {
+            let path = r.url.strip_prefix(super::super::API).unwrap().strip_suffix("?page=1&limit=100").unwrap();
+            let mut all = rows(path, false);
+            all.as_array_mut().unwrap().append(rows(path, true).as_array_mut().unwrap());
+            json_response(200, all)
+        })));
+        assert_eq!(single.trakt_state(&m).unwrap(), s);
     }
 
     #[test]

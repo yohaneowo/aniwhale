@@ -242,6 +242,77 @@ fn bug1_a_cached_episode_played_before_shows_its_danmaku() {
     assert!(episode_danmaku(&st, &db, w, 5).is_null());
 }
 
+fn local_file(db: &Db, folder: i64, path: &Path, episode: Option<u32>, key: &str) {
+    std::fs::write(path, b"video").unwrap();
+    let path = path.to_string_lossy();
+    // The last scan can predate the play that saved the key.
+    store::upsert_file(db, folder, &path, 1, episode, &serde_json::json!({})).unwrap();
+    media::save_media_key(db, &path, key).unwrap();
+}
+
+#[test]
+fn shelf_media_counts_each_episode_once_across_releases_and_local_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = testkit::app(tmp.path());
+    let db = st.db().unwrap();
+    let w = work(&db);
+    let folder = store::add_folder(&db, "show", Some(w)).unwrap();
+    let (item, _) = cached(&st, &db, w, 1);
+    let (_, missing) = cached(&st, &db, w, 2);
+    std::fs::remove_file(missing).unwrap();
+    media::set_bt_media_key(&db, item, "match").unwrap();
+    db.conn
+        .execute_batch(
+            "INSERT INTO bt_items(work_id, episode, site, title, source_url, dir, state, added_at, updated_at, media_key)
+             SELECT work_id, episode, site, title, 'other', dir, 'stopped', added_at, updated_at, 'pending' FROM bt_items",
+        )
+        .unwrap();
+    media::save_danmaku_match(&db, "match", "video", "site", DanmakuState::Matched, None, &serde_json::json!([]), None).unwrap();
+    media::save_danmaku_match(&db, "pending", "video", "site", DanmakuState::Confirm, None, &serde_json::json!([]), None).unwrap();
+    for (name, ep, key) in [("one", 1, "match"), ("two", 2, "pending"), ("three", 3, "match"), ("three-alt", 3, "match"), ("three-other", 3, "pending")] {
+        local_file(&db, folder, &tmp.path().join(name), Some(ep), key);
+    }
+    let shelf = serde_json::to_value(media_cmds::shelf_media_of(&st, &db).unwrap()).unwrap();
+    assert_eq!(shelf, serde_json::json!({ (w.to_string()): { "bt": 2, "cached": 1, "danmaku": 2 } }));
+
+    let other = store::upsert_work(&db, &NewWork { name: "other".into(), ..Default::default() }).unwrap();
+    store::set_folder_work(&db, folder, Some(other)).unwrap();
+    let shelf = serde_json::to_value(media_cmds::shelf_media_of(&st, &db).unwrap()).unwrap();
+    assert_eq!(shelf[w.to_string()], serde_json::json!({ "bt": 2, "cached": 1, "danmaku": 1 }));
+    assert_eq!(shelf[other.to_string()], serde_json::json!({ "bt": 0, "cached": 0, "danmaku": 2 }));
+}
+
+#[test]
+fn shelf_media_rechecks_local_matches_and_skips_invalid_keys_and_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = testkit::app(tmp.path());
+    let db = st.db().unwrap();
+    let w = work(&db);
+    let folder = store::add_folder(&db, "show", Some(w)).unwrap();
+    let loose = store::add_folder(&db, "loose", None).unwrap();
+    media::save_danmaku_match(&db, "match", "video", "site", DanmakuState::Matched, None, &serde_json::json!([]), None).unwrap();
+    local_file(&db, loose, &tmp.path().join("unassigned"), Some(4), "match");
+    local_file(&db, folder, &tmp.path().join("extra"), None, "match");
+    for ep in 1..=3 {
+        local_file(&db, folder, &tmp.path().join(ep.to_string()), Some(ep), "match");
+    }
+    assert_eq!(shelf_danmaku(&st, &db, w), 3);
+    std::fs::remove_file(tmp.path().join("1")).unwrap();
+    std::fs::write(tmp.path().join("2"), b"longer").unwrap();
+    db.conn.execute("UPDATE media_keys SET mtime = '0' WHERE path = ?1", [tmp.path().join("3").to_string_lossy()]).unwrap();
+    local_file(&db, folder, &tmp.path().join("case.mkv"), Some(4), "match");
+    db.conn.execute_batch("UPDATE media_keys SET path = upper(path) WHERE path LIKE '%case.mkv'").unwrap();
+    assert!(media_cmds::shelf_media_of(&st, &db).unwrap().is_empty());
+
+    local_file(&db, folder, &tmp.path().join("replacement"), Some(2), "match");
+    assert_eq!(shelf_danmaku(&st, &db, w), 1);
+    db.conn.execute_batch("UPDATE danmaku SET offset_sec = 'bad'").unwrap();
+    assert!(media::danmaku(&db, "match").is_err());
+    assert!(media_cmds::shelf_media_of(&st, &db).unwrap().is_empty());
+    db.conn.execute_batch("UPDATE danmaku SET offset_sec = 0; UPDATE files SET episode = 'bad' WHERE episode = 2").unwrap();
+    assert!(media_cmds::shelf_media_of(&st, &db).is_err(), "file decoding errors still propagate");
+}
+
 // ------------------------------------------------------------------ 2. one 儲存 for the site and its token
 
 fn token_of(st: &AppState, base: &str) -> Option<String> {
