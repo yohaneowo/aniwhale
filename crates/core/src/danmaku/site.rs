@@ -459,14 +459,21 @@ mod tests {
             if req.url.ends_with("/match") {
                 json_response(200, json!({"provider":"b","isMatched":true,"matches":[{"episodeId":"2"}]}))
             } else {
-                json_response(200, json!({"provider":"b","comments":[]}))
+                json_response(200, json!({"provider":"b","comments":[{"id":"1","time":1.0,"mode":"scroll","color":255,"text":"from B"}]}))
             }
         }));
         let p = proxy(http.clone(), Some(TOKEN));
-        crate::danmaku::prepare(&db, &p, &q(), &Default::default(), std::path::Path::new(".")).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let before = media::danmaku(&db, &key).unwrap();
+        db.conn.execute("INSERT INTO write_session(id, plan_id, account_id, started_at) VALUES (1, 1, 'a', 'n')", []).unwrap();
+        let play = || crate::danmaku::prepare(&db, &p, &q(), &Default::default(), tmp.path()).unwrap();
+        assert!(play().ass_text.unwrap().contains("from B"));
+        assert_eq!(media::danmaku(&db, &key).unwrap(), before);
         assert_eq!(http.requests().len(), 3);
         assert!(db.cache_get("danmaku:site:a:1").unwrap().is_none());
         assert!(db.cache_get("danmaku:site:b:2").unwrap().is_some());
+        db.conn.execute("DELETE FROM write_session", []).unwrap();
+        assert_eq!(play().shown, 1);
         assert_eq!(media::danmaku(&db, &key).unwrap().unwrap().source, "site:b");
     }
 

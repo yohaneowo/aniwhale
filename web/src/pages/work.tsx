@@ -405,7 +405,7 @@ function MappingCard({ detail, busy, run }: { detail: WorkDetail; busy: boolean;
   const search = async () => {
     const id = ++searchId.current;
     setSearchError(null);
-    setResults([]);
+    setResults(null);
     try {
       const matches = await api.traktSearch(query);
       if (id === searchId.current) setResults(matches);
@@ -462,7 +462,7 @@ function MappingCard({ detail, busy, run }: { detail: WorkDetail; busy: boolean;
               <Input value={query} onChange={(e) => {
                 searchId.current++;
                 setQuery(e.target.value);
-                setResults([]);
+                setResults(null);
                 setSearchError(null);
               }} />
               <Button size="sm" variant="outline" disabled={busy || !query} onClick={search}>

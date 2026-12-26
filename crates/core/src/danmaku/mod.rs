@@ -355,6 +355,10 @@ pub fn still_known(r: &crate::media::DanmakuRow, last: Option<&Sent>, q: &MatchQ
 /// [`prepare`], or with [`Ask::Now`] 「重新比對」: the source is asked
 /// whatever is kept. A forced ask that fails leaves the kept row as it was.
 pub fn prepare_with(db: &crate::db::Db, src: &dyn DanmakuSource, q: &MatchQuery, style: &ass::Style, out_dir: &Path, ask: Ask) -> Result<Prepared> {
+    prepare_match(db, src, q, style, out_dir, ask, ask == Ask::IfNeeded)
+}
+
+fn prepare_match(db: &crate::db::Db, src: &dyn DanmakuSource, q: &MatchQuery, style: &ass::Style, out_dir: &Path, ask: Ask, playback: bool) -> Result<Prepared> {
     use crate::media::{self, DanmakuState};
     let key = media::media_key(&q.file_hash, q.file_size);
     let mut row = media::danmaku(db, &key)?;
@@ -400,7 +404,7 @@ pub fn prepare_with(db: &crate::db::Db, src: &dyn DanmakuSource, q: &MatchQuery,
         });
         row = match saved {
             Ok(r) => r,
-            Err(e) if ask == Ask::IfNeeded && crate::db::is_busy(&e) => {
+            Err(e) if playback && crate::db::is_busy(&e) => {
                 persisted = false;
                 Some(media::DanmakuRow {
                     media_key: key.clone(),
@@ -441,7 +445,7 @@ pub fn prepare_with(db: &crate::db::Db, src: &dyn DanmakuSource, q: &MatchQuery,
     let comments = match fetched {
         Some(c) => c,
         None => match comments_cached(db, src, &r.source, ep) {
-            Err(e) if known && e.is::<ProviderChanged>() => return prepare_with(db, src, q, style, out_dir, Ask::Now),
+            Err(e) if known && e.is::<ProviderChanged>() => return prepare_match(db, src, q, style, out_dir, Ask::Now, playback),
             result => result?,
         },
     };

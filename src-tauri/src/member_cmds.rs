@@ -1080,6 +1080,7 @@ pub fn member_draw(state: State<AppState>, filters: DrawFilters) -> R<PickCard> 
     client_of(&state, &db).map_err(err)?.draw(&filters).map_err(err)
 }
 
+// Keep the registered IPC contract for clients using the previous frontend adapters.
 #[tauri::command(async)]
 pub fn member_pick_progress(state: State<AppState>) -> R<PickProgress> {
     let db = db!(state);

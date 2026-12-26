@@ -169,18 +169,21 @@ impl Journal {
                 continue;
             }
             let Some(token) = path.file_stem().and_then(|s| s.to_str()).filter(|s| valid_token(s)) else { continue };
-            let entry = std::fs::read(&path).and_then(|bytes| serde_json::from_slice::<Entry>(&bytes).map_err(std::io::Error::other));
-            match entry {
-                Ok(e) if e.token == token => out.push(e),
-                bad => {
-                    // Only a live session can lose progress during orphan cleanup.
-                    let Some(db) = recovering else { continue };
-                    let active: bool =
-                        db.conn.query_row("SELECT EXISTS(SELECT 1 FROM play_sessions WHERE token=?1 UNION ALL SELECT 1 FROM bt_plays WHERE token=?1)", [token], |r| r.get(0))?;
-                    if active {
-                        bad.with_context(|| format!("讀取播放紀錄 {}", path.display()))?;
-                        anyhow::bail!("播放紀錄與檔名不符：{}", path.display());
-                    }
+            let bytes = std::fs::read(&path);
+            if let Some(entry) = bytes.as_ref().ok().and_then(|b| serde_json::from_slice::<Entry>(b).ok()).filter(|e| e.token == token) {
+                out.push(entry);
+                continue;
+            }
+            let Some(db) = recovering else { continue };
+            let active: bool =
+                db.conn.query_row("SELECT EXISTS(SELECT 1 FROM play_sessions WHERE token=?1 UNION ALL SELECT 1 FROM bt_plays WHERE token=?1)", [token], |r| r.get(0))?;
+            if active {
+                // An I/O failure can be retried. Isolate malformed bytes instead of
+                // blocking every startup or applying progress to a different play.
+                bytes.with_context(|| format!("讀取播放紀錄 {}", path.display()))?;
+                let bad = path.with_extension("json.bad");
+                if !bad.try_exists()? {
+                    std::fs::rename(&path, &bad).with_context(|| format!("隔離損壞的播放紀錄 {}", path.display()))?;
                 }
             }
         }
@@ -523,12 +526,25 @@ mod tests {
         assert!(recover(&db, &j).is_err());
         assert_eq!(db.conn.query_row("SELECT count(*) FROM bt_plays WHERE token='tok'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         std::fs::remove_dir(j.path("tok")).unwrap();
-        std::fs::write(j.path("tok"), b"{").unwrap();
-        assert!(recover(&db, &j).is_err());
         j.write(&entry("tok", 42.0)).unwrap();
         let recovered = recover(&db, &j).unwrap();
         assert_eq!(recovered[0].percent, Some(42.0));
         assert!(recover(&db, &j).unwrap().is_empty());
+    }
+
+    #[test]
+    fn mismatched_journal_token_cannot_transfer_progress() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let j = Journal::new(tmp.path());
+        db.conn.execute("INSERT INTO bt_plays(token,item_id,source,started_at) VALUES ('tok',1,'cache','now')", []).unwrap();
+        let bad = serde_json::to_vec(&entry("another", 96.0)).unwrap();
+        std::fs::write(j.path("tok"), &bad).unwrap();
+        let recovered = recover(&db, &j).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].token, "tok");
+        assert_eq!(recovered[0].percent, None);
+        assert_eq!(std::fs::read(tmp.path().join("tok.json.bad")).unwrap(), bad);
     }
 
     #[test]

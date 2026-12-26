@@ -432,8 +432,6 @@ pub enum Pages {
     },
 }
 
-/// Phase 1 read test L2: a 429 is waited out as Trakt asks, and the app's
-/// GETs slow down for the rest of the batch.
 #[cfg(test)]
 pub(crate) fn logged_in_client(http: Arc<crate::http::Recorder>) -> Trakt {
     let store = Arc::new(crate::secrets::MemoryStore::default());
@@ -442,6 +440,8 @@ pub(crate) fn logged_in_client(http: Arc<crate::http::Recorder>) -> Trakt {
     Trakt::new(http, store, "cid", "").unpaced()
 }
 
+/// Phase 1 read test L2: a 429 is waited out as Trakt asks, and the app's
+/// GETs slow down for the rest of the batch.
 #[cfg(test)]
 mod pacing_tests {
     use super::*;

@@ -94,6 +94,19 @@ it("allows retrying a failed calendar add on either shelf", async () => {
   expect(box.textContent).not.toContain("offline");
 });
 
+it("keeps automatic matches available after a failed Trakt search", async () => {
+  const checked = [{ trakt_id: 12, kind: "movie", title: "automatic match" }];
+  setInvoker(async <T,>(cmd: string) => {
+    if (cmd === "work_detail") return { work: { id: 1, name: "A" }, mapping: { status: "uncertain", candidates: { checked } }, plans: [], folders: [], episodes: [], other_files: [] } as T;
+    if (cmd === "trakt_search") throw new Error("search offline");
+    return null as T;
+  });
+  await show(<WorkPage workId={1} liveWrite={false} onPlayStarted={noop} onChange={noop} />);
+  await click("搜尋 Trakt");
+  expect(box.textContent).toContain("search offline");
+  expect(box.textContent).toContain("automatic match");
+});
+
 it("ignores reversed search replies and stays on the work after a failed removal", async () => {
   const searches: ((results: unknown[]) => void)[] = [];
   vi.stubGlobal("confirm", () => true);

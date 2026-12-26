@@ -1117,7 +1117,7 @@ Section Install
   ; anime-desktop: no CheckIfAppIsRunning (it closed the app through the Restart
   ; Manager): the app's lock was taken in Section -AnimePrepare, so no app runs
 
-  ; Remove main executable
+  ; Copy main executable
   File "${MAINBINARYSRCPATH}"
 
   ; Copy resources

@@ -662,6 +662,7 @@ pub fn status_of(st: &AppState, gen: u64) -> R<Status> {
     with_snapshot(st, gen, |_, s| s.client.status())
 }
 
+// Keep the registered IPC contract for clients using the previous frontend adapters.
 #[tauri::command(async)]
 pub fn theater_lookup(state: tauri::State<AppState>, gen: u64, tmdb_id: u64, season: Option<u32>, episode: Option<u32>) -> R<Vec<Item>> {
     lookup_of(&state, gen, tmdb_id, season, episode)
