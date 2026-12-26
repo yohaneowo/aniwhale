@@ -155,7 +155,8 @@ export function App() {
     return () => clearInterval(t);
   }, [now, refreshNow]);
 
-  const onPlayStarted = (r: PlayStarted) => {
+  // Library and work can skip rendering when only the mini player's snapshot changes.
+  const onPlayStarted = useCallback((r: PlayStarted) => {
     // review 2 H4: a 放映廳 play answered after the identity changed: nothing of it is shown
     if (!playStartedIsCurrent(r)) {
       refreshNow();
@@ -165,7 +166,7 @@ export function App() {
     refreshNow();
     // phase 3a: the video is on the 正在播放 page
     go({ page: "playing" });
-  };
+  }, [setToast, refreshNow, go]);
 
   const page = route.page;
   const layout = playerLayout(now, page, fullscreen);
