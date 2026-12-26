@@ -80,7 +80,25 @@ jobs:
       - name: Typecheck and build (tsc --noEmit && vite build)
         run: pnpm build
 
-  rust:
+  rust-suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: lint
+          # upload_cap uses timed loopback traffic. Keep BT serial.
+          - suite: bt
+            args: -p anime-bt -- --test-threads=1
+          # Includes desktop-checks and any future workspace members.
+          - suite: core
+            args: --workspace --exclude anime-bt --exclude anime-desktop --no-fail-fast
+          # Isolate the two slow modules. New modules fall into desktop.
+          - suite: member
+            args: '-p anime-desktop --no-fail-fast -- member_tests::'
+          - suite: theater
+            args: '-p anime-desktop --no-fail-fast -- theater_tests::'
+          - suite: desktop
+            args: '-p anime-desktop --no-fail-fast -- --skip member_tests:: --skip theater_tests::'
     needs: changes
     if: "!cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.skip_rust != 'true')"
     runs-on: windows-latest
@@ -94,12 +112,14 @@ jobs:
         run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ matrix.suite == 'lint' && '0' || '1' }}
           persist-credentials: false
       - name: Use rust-toolchain.toml
         run: rustup toolchain install --profile minimal --no-self-update
-      - run: rustup component add clippy rustfmt
+      - if: matrix.suite == 'lint'
+        run: rustup component add clippy rustfmt
       - name: Check formatting of changed Rust files
+        if: matrix.suite == 'lint'
         shell: bash
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -118,19 +138,41 @@ jobs:
               if [[ "$file" == third_party/librqbit-*/** ]]; then edition=2024; fi
               rustfmt --edition "$edition" --config skip_children=true --check -- "$file"
             done
+      # Keep the existing main cache. Only lint saves it, so a fast shard
+      # cannot win the race with a partial set of dependencies.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy --locked --workspace --all-targets
-      # The upload_cap tests use timed loopback traffic. Isolate them from other BT tests.
-      - run: cargo test --locked -p anime-bt -- --test-threads=1
-        env:
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
+        id: cache
+        with:
+          shared-key: rust
+          save-if: ${{ matrix.suite == 'lint' }}
+      - if: matrix.suite == 'lint'
+        run: cargo clippy --locked --workspace --all-targets
+      # Package selection changes Cargo feature unification. Populate each
+      # test dependency graph once when the toolchain or manifests change.
+      - name: Warm test dependencies on cache miss
+        if: matrix.suite == 'lint' && steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          cargo test --locked -p anime-bt --no-run
+          cargo test --locked --workspace --exclude anime-bt --exclude anime-desktop --no-run
+          cargo test --locked -p anime-desktop --no-run
+
       # Keep temp paths free of 8.3 aliases and let Windows PowerShell 5.1 find its own modules.
-      - name: Test core and desktop
+      - name: Run tests
+        if: matrix.suite != 'lint'
         shell: cmd
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
         run: |
           set "PSModulePath="
-          cargo test --locked --workspace --exclude anime-bt --no-fail-fast
+          cargo test --locked ${{ matrix.args }}
+
+  # Preserve the single rust check for branch protection.
+  rust:
+    needs: [changes, rust-suite]
+    if: "!cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.skip_rust != 'true')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: test "${{ needs.rust-suite.result }}" = success
