@@ -6,7 +6,7 @@ import { api, errorText } from "@/lib/api";
 import { formatTime, scanMessage, workTitle } from "@/lib/format";
 import { useSending } from "@/lib/sending";
 import type { PlayStarted } from "@/lib/media-types";
-import type { FolderView, ShelfItem } from "@/lib/types";
+import type { FolderView, WorkTitle } from "@/lib/types";
 
 type FolderWorkSelectProps = {
   titles: ReadonlyMap<number, string>;
@@ -41,15 +41,15 @@ function FolderWorkSelect({ titles, workId, disabled, onChange }: FolderWorkSele
 
 export function LibraryPage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted) => void }) {
   const [folders, setFolders] = useState<FolderView[] | null>(null);
-  const [works, setWorks] = useState<ShelfItem[]>([]);
-  const titles = useMemo(() => new Map(works.map(({ work }) => [work.id, workTitle(work)])), [works]);
+  const [works, setWorks] = useState<WorkTitle[]>([]);
+  const titles = useMemo(() => new Map(works.map((work) => [work.id, workTitle(work)])), [works]);
   const [msg, setMsg] = useState<string | null>(null);
   // folders and playback cannot change while Trakt is being written to
   const sending = useSending();
 
   const load = () => {
     api.folders().then(setFolders).catch((e) => setMsg(errorText(e)));
-    api.shelf().then(setWorks).catch(() => undefined);
+    api.workTitles().then(setWorks).catch(() => undefined);
   };
   useEffect(load, []);
 

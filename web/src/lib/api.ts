@@ -15,6 +15,7 @@ import type {
   TraktStatus,
   Work,
   WorkDetail,
+  WorkTitle,
   WriteLogRow,
 } from "@/lib/types";
 import type {
@@ -82,6 +83,7 @@ export const api = {
   pickFolder: () => call<string | null>("pick_folder"),
   addFolder: (path: string, workId: number | null) => call<ScanReport>("add_folder", { path, workId }),
   folders: () => call<FolderView[]>("folders"),
+  workTitles: () => call<WorkTitle[]>("work_titles"),
   rescanFolder: (folderId: number) => call<ScanReport>("rescan_folder", { folderId }),
   setFolderWork: (folderId: number, workId: number | null) => call<void>("set_folder_work", { folderId, workId }),
   removeFolder: (folderId: number) => call<void>("remove_folder", { folderId }),

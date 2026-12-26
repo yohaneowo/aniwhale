@@ -173,6 +173,7 @@ export type TraktStatus = {
 };
 export type Candidate = { kind: Kind; trakt_id: number; slug: string; title: string; year: number | null };
 export type ScanReport = { folder_id: number; files: number; with_episode: number; removed: number; unreadable: string[] };
+export type WorkTitle = Pick<Work, "id" | "name" | "name_cn">;
 export type FolderView = { folder: Folder; work_name: string | null; files: FileRow[] };
 export type WriteLogRow = {
   plan_id: number;

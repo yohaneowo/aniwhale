@@ -950,6 +950,20 @@ pub fn add_folder(db: &Db, path: &str, work_id: Option<i64>) -> Result<i64> {
     Ok(db.conn.query_row("SELECT id FROM folders WHERE path = ?1", [path], |r| r.get(0))?)
 }
 
+#[derive(Debug, Serialize, PartialEq)]
+pub struct WorkTitle {
+    pub id: i64,
+    pub name: String,
+    pub name_cn: String,
+}
+
+/// All choices for folder assignment, in the same order as the shelf.
+pub fn work_titles(db: &Db) -> Result<Vec<WorkTitle>> {
+    let mut st = db.conn.prepare("SELECT id, name, name_cn FROM works ORDER BY updated_at DESC, id DESC")?;
+    let rows = st.query_map([], |r| Ok(WorkTitle { id: r.get(0)?, name: r.get(1)?, name_cn: r.get(2)? }))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 pub fn folders(db: &Db) -> Result<Vec<Folder>> {
     let mut st = db.conn.prepare("SELECT id, path, work_id FROM folders ORDER BY id")?;
     let rows = st.query_map([], |r| Ok(Folder { id: r.get(0)?, path: r.get(1)?, work_id: r.get(2)? }))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1384,6 +1398,27 @@ mod tests {
         let all = plans(&db, &["pending"], usize::MAX).unwrap();
         assert_eq!(all.len(), 201);
         assert!(all.iter().any(|p| p.id == ids[0]), "the oldest one too");
+    }
+
+    #[test]
+    fn work_titles_match_shelf_order_including_ties_and_unassigned_works() -> Result<()> {
+        let (db, first) = db_with_work();
+        let second = upsert_work(&db, &NewWork { name: "second".into(), name_cn: "translated".into(), ..Default::default() })?;
+        let third = upsert_work(&db, &NewWork { name: "third".into(), ..Default::default() })?;
+        add_folder(&db, "assigned", Some(second))?;
+        db.conn.execute("UPDATE works SET updated_at = CASE WHEN id = ?1 THEN '2026-02-01' ELSE '2026-01-01' END", [first])?;
+
+        let titles = work_titles(&db)?;
+        assert_eq!(titles.iter().map(|w| w.id).collect::<Vec<_>>(), [first, third, second]);
+        let expected = shelf_items(&db)?
+            .into_iter()
+            .map(|item| {
+                let work = item.work;
+                WorkTitle { id: work.id, name: work.name, name_cn: work.name_cn }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(titles, expected);
+        Ok(())
     }
 
     #[test]
