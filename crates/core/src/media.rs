@@ -785,6 +785,24 @@ pub fn danmaku(db: &Db, key: &str) -> Result<Option<DanmakuRow>> {
     Ok(db.conn.query_row("SELECT * FROM danmaku WHERE media_key = ?1", [key], danmaku_row).optional()?)
 }
 
+/// Keep every numbered file in work-page order, but only return paths worth
+/// checking with [`cached_media_key`]. Finish the read before any filesystem I/O.
+pub fn local_danmaku_paths_of_work(db: &Db, work_id: i64) -> Result<Vec<(u32, Option<String>)>> {
+    let mut st = db.conn.prepare(
+        "SELECT f.episode, f.path, k.path IS NOT NULL
+         FROM files f JOIN folders d ON d.id = f.folder_id
+         LEFT JOIN media_keys k ON k.path = f.path
+         WHERE d.work_id = ?1 AND f.episode IS NOT NULL
+         ORDER BY f.episode, f.path",
+    )?;
+    let rows = st.query_map([work_id], |r| {
+        let episode = r.get::<_, i64>(0)? as u32;
+        let path: String = r.get(1)?;
+        Ok((episode, r.get::<_, bool>(2)?.then_some(path)))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// One (work, episode) per local file whose matched danmaku still belongs to it.
 pub fn local_danmaku_episodes(db: &Db) -> Result<Vec<(i64, u32)>> {
     // Finish the read before touching the filesystem. The scanner's files.size
@@ -1373,6 +1391,26 @@ mod tests {
         remove_cache_dir(&root, &inside).unwrap();
         assert!(!inside.exists());
         remove_cache_dir(&root, &inside).unwrap(); // already gone: fine
+    }
+
+    #[test]
+    fn local_danmaku_paths_keep_unkeyed_slots_without_returning_their_paths() -> Result<()> {
+        use crate::store::{add_folder, upsert_file};
+        let (db, w) = db_with_work();
+        let other = upsert_work(&db, &NewWork { name: "other".into(), ..Default::default() })?;
+        let a = add_folder(&db, "a", Some(w))?;
+        let b = add_folder(&db, "b", Some(w))?;
+        let c = add_folder(&db, "c", Some(other))?;
+        for (folder, path, ep) in [(b, "b/2", Some(2)), (a, "a/2", Some(2)), (a, "a/1", Some(1)), (a, "a/extra", None), (c, "c/3", Some(3))] {
+            upsert_file(&db, folder, path, 1, ep, &serde_json::json!({}))?;
+        }
+        db.conn.execute("INSERT INTO media_keys(path, size, mtime, media_key) SELECT path, 1, '0', 'key' FROM files WHERE path != 'a/1'", [])?;
+        assert_eq!(local_danmaku_paths_of_work(&db, w)?, [(1, None), (2, Some("a/2".into())), (2, Some("b/2".into()))]);
+        db.conn.execute("UPDATE files SET episode = 'bad' WHERE path = 'a/1'", [])?;
+        assert!(local_danmaku_paths_of_work(&db, w).is_err());
+        db.conn.execute("UPDATE files SET episode = 1, path = CAST(X'FF' AS TEXT) WHERE path = 'a/1'", [])?;
+        assert!(local_danmaku_paths_of_work(&db, w).is_err());
+        Ok(())
     }
 
     #[test]

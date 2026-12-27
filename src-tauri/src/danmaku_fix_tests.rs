@@ -251,6 +251,54 @@ fn local_file(db: &Db, folder: i64, path: &Path, episode: Option<u32>, key: &str
 }
 
 #[test]
+fn work_media_keeps_empty_episodes_and_prefers_bt_then_the_first_local_badge_by_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = testkit::app(tmp.path());
+    let db = st.db().unwrap();
+    let w = work(&db);
+    let folder = store::add_folder(&db, "show", Some(w)).unwrap();
+    let (item, _) = cached(&st, &db, w, 1);
+    media::set_bt_media_key(&db, item, "bt").unwrap();
+    for (key, state) in [("bt", DanmakuState::Matched), ("first", DanmakuState::Confirm), ("later", DanmakuState::Matched)] {
+        media::save_danmaku_match(&db, key, "video", "site", state, None, &serde_json::json!([]), None).unwrap();
+    }
+    for (name, ep, key) in [("one", 1, "first"), ("2-c", 2, "later"), ("2-b", 2, "first"), ("2-a", 2, "unknown"), ("three", 3, "unknown")] {
+        local_file(&db, folder, &tmp.path().join(name), Some(ep), key);
+    }
+    store::upsert_file(&db, folder, "unkeyed", 1, Some(4), &serde_json::json!({})).unwrap();
+    let m = serde_json::to_value(media_cmds::work_media_of(&st, &db, w).unwrap()).unwrap();
+    let episodes = &m["episodes"];
+    assert_eq!(episodes["1"]["danmaku"]["media_key"], "bt");
+    assert_eq!(episodes["2"]["danmaku"]["media_key"], "first");
+    for ep in ["3", "4"] {
+        assert_eq!(episodes[ep], serde_json::json!({"bt": [], "danmaku": null}));
+    }
+}
+
+#[test]
+fn work_media_validates_local_keys_against_disk_and_propagates_badge_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let st = testkit::app(tmp.path());
+    let db = st.db().unwrap();
+    let w = work(&db);
+    let folder = store::add_folder(&db, "show", Some(w)).unwrap();
+    media::save_danmaku_match(&db, "key", "video", "site", DanmakuState::Matched, None, &serde_json::json!([]), None).unwrap();
+    for ep in 1..=4 {
+        local_file(&db, folder, &tmp.path().join(ep.to_string()), Some(ep), "key");
+    }
+    std::fs::remove_file(tmp.path().join("1")).unwrap();
+    db.conn.execute("UPDATE media_keys SET size = 1 WHERE path = ?1", [tmp.path().join("2").to_string_lossy()]).unwrap();
+    db.conn.execute("UPDATE media_keys SET mtime = '0' WHERE path = ?1", [tmp.path().join("3").to_string_lossy()]).unwrap();
+    let m = serde_json::to_value(media_cmds::work_media_of(&st, &db, w).unwrap()).unwrap();
+    for ep in ["1", "2", "3"] {
+        assert_eq!(m["episodes"][ep], serde_json::json!({"bt": [], "danmaku": null}));
+    }
+    assert_eq!(m["episodes"]["4"]["danmaku"]["media_key"], "key");
+    db.conn.execute("UPDATE danmaku SET offset_sec = 'bad'", []).unwrap();
+    assert!(media_cmds::work_media_of(&st, &db, w).is_err());
+}
+
+#[test]
 fn shelf_media_counts_each_episode_once_across_releases_and_local_files() {
     let tmp = tempfile::tempdir().unwrap();
     let st = testkit::app(tmp.path());

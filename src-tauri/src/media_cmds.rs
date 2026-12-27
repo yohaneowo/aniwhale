@@ -1588,11 +1588,11 @@ pub fn work_media_of(state: &AppState, db: &Db, work_id: i64) -> anyhow::Result<
         let pct = it.file_len.filter(|l| *l > 0).map(|l| (it.have_bytes as f64 / l as f64 * 100.0).min(100.0));
         e.bt.push(BtView { id: it.id, title: it.title.clone(), state: it.state, finished: row.finished(), percent: pct, have_bytes: it.have_bytes, file_len: it.file_len });
     }
-    for f in store::files_of_work(db, work_id)? {
-        let Some(ep) = f.episode else { continue };
+    for (ep, path) in media::local_danmaku_paths_of_work(db, work_id)? {
         let e = episodes.entry(ep).or_default();
+        let Some(path) = path else { continue };
         if e.danmaku.is_none() {
-            if let Some(k) = media::cached_media_key(db, &f.path)? {
+            if let Some(k) = media::cached_media_key(db, &path)? {
                 e.danmaku = media::danmaku(db, &k)?.map(danmaku_view);
             }
         }
