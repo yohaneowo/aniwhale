@@ -422,8 +422,51 @@ fn last_check(db: &Db, account: &str) -> Result<Option<DateTime<Utc>>> {
     Ok(db.cache_get(&checked_key(account))?.and_then(|(at, _)| DateTime::parse_from_rfc3339(&at).ok().map(|t| t.to_utc())))
 }
 
-/// Ask Trakt whether anything changed and, if so, read the history and the
-/// ratings again. `force`: 重整 (the check interval does not apply). Reads
+/// Like the unchanged path, this assumes Trakt changes the corresponding
+/// watched_at on every history edit (including removals and backdated plays).
+/// Require identical watch clocks and a strict advance for every rating
+/// clock that changed. Compare instants, since offsets can differ.
+fn can_reuse_history(old: &Snapshot, activities: &Activities, now: DateTime<Utc>) -> bool {
+    let previous = &old.activities;
+    if old.skipped != 0
+        || old.history.is_empty()
+        || old.fetched_at > now
+        || previous.episodes_watched_at != activities.episodes_watched_at
+        || previous.movies_watched_at != activities.movies_watched_at
+    {
+        return false;
+    }
+    let clock = |s: &Option<String>| DateTime::parse_from_rfc3339(s.as_deref()?).ok().map(|t| t.to_utc());
+    let (Some(episodes), Some(movies)) = (clock(&previous.episodes_watched_at), clock(&previous.movies_watched_at)) else {
+        return false;
+    };
+    if episodes > old.fetched_at || movies > old.fetched_at {
+        return false;
+    }
+    let mut advanced = false;
+    for (before, after) in [(&previous.seasons_rated_at, &activities.seasons_rated_at), (&previous.movies_rated_at, &activities.movies_rated_at)] {
+        let (Some(from), Some(to)) = (clock(before), clock(after)) else { return false };
+        if from > old.fetched_at || to > now || (before != after && to <= from) {
+            return false;
+        }
+        advanced |= to > from;
+    }
+    // A repeated play id can indicate a page shifted during the original read.
+    let mut ids = HashSet::with_capacity(old.history.len());
+    advanced
+        && old.history.iter().all(|play| {
+            play.id != 0
+                && ids.insert(play.id)
+                && match play.key {
+                    ItemKey::Episode { show, .. } => show != 0 && play.watched_at <= episodes,
+                    ItemKey::Movie { movie } => movie != 0 && play.watched_at <= movies,
+                }
+        })
+}
+
+/// Ask Trakt whether anything changed. Refresh both ratings lists on any
+/// change, reusing history only for an automatic ratings-only refresh.
+/// `force`: 重整 bypasses the interval and reloads all lists on change. Reads
 /// only: one GET for `last_activities`, then the paginated lists; nothing is
 /// written to Trakt. Only the `cache` table is written (it stays open while
 /// Trakt is being written to).
@@ -453,14 +496,19 @@ fn refresh_in_session(db: &Db, trakt: &Trakt, now: DateTime<Utc>, force: bool) -
     // the check is recorded whatever comes next: a list Trakt refuses (429) is not asked again at once;
     // checked and written in one transaction (H1)
     session.write(db, || db.cache_put(&checked_key(&account), &now.to_rfc3339()))?;
-    let old = load_snapshot(db, &account)?;
+    let old = load_snapshot(db, &account)?.filter(|s| s.account == account);
     if old.as_ref().is_some_and(|o| o.activities == activities) {
         return Ok(Refresh::Unchanged);
     }
-    // the history, however long (H7: by date windows when one list is too many pages), then the ratings
-    let mut items = trakt.episode_history(now, guard)?;
-    items.extend(trakt.movie_history(now, guard)?);
-    let (history, skipped) = parse_history(&items);
+    let (history, skipped) = match old {
+        Some(s) if !force && can_reuse_history(&s, &activities, now) => (s.history, s.skipped),
+        _ => {
+            // H7: by date windows when one list is too many pages
+            let mut items = trakt.episode_history(now, guard)?;
+            items.extend(trakt.movie_history(now, guard)?);
+            parse_history(&items)
+        }
+    };
     let mut ratings = parse_ratings(&trakt.season_ratings(guard)?, Kind::Show);
     ratings.extend(parse_ratings(&trakt.movie_ratings(guard)?, Kind::Movie));
     let s = Snapshot { account, fetched_at: now, activities, history, ratings, skipped };
