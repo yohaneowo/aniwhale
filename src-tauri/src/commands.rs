@@ -407,7 +407,8 @@ pub fn work_detail(state: State<AppState>, id: i64) -> R<WorkDetail> {
     let watched = store::watched_episodes(&db, id).map_err(err)?;
     let (episodes, other_files) = group_episodes(work.eps, files, &watched);
     let folders = store::folders(&db).map_err(err)?.into_iter().filter(|f| f.work_id == Some(id)).collect();
-    let plans = store::plans_of_work(&db, id, 10).map_err(err)?.into_iter().map(|p| plan_view(&work, p)).collect();
+    let title = if work.name_cn.is_empty() { &work.name } else { &work.name_cn };
+    let plans = store::plans_of_work(&db, id, 10).map_err(err)?.into_iter().map(|p| plan_view(title.clone(), p)).collect();
     Ok(WorkDetail { mapping: store::mapping(&db, id).map_err(err)?, rating: store::local_rating(&db, id).map_err(err)?, work, episodes, other_files, folders, plans })
 }
 
@@ -573,8 +574,7 @@ pub struct PlanView {
     bodies: Vec<Body>,
 }
 
-fn plan_view(w: &Work, p: StoredPlan) -> PlanView {
-    let work_name = if w.name_cn.is_empty() { w.name.clone() } else { w.name_cn.clone() };
+fn plan_view(work_name: String, p: StoredPlan) -> PlanView {
     PlanView { bodies: bodies(&p.target, &p.ops), work_name, plan: p }
 }
 
@@ -616,12 +616,8 @@ fn history_limit_only_reduces_completed_lists() {
 pub fn plans(state: State<AppState>, statuses: Vec<String>, history_limit: Option<usize>) -> R<Vec<PlanView>> {
     let db = db!(state);
     let s: Vec<&str> = statuses.iter().map(String::as_str).collect();
-    let mut out = vec![];
-    for p in store::plans(&db, &s, plan_limit(&s, history_limit)).map_err(err)? {
-        let w = store::work(&db, p.work_id).map_err(err)?;
-        out.push(plan_view(&w, p));
-    }
-    Ok(out)
+    let rows = store::plans_with_titles(&db, &s, plan_limit(&s, history_limit)).map_err(err)?;
+    Ok(rows.into_iter().map(|(p, title)| plan_view(title, p)).collect())
 }
 
 /// The owner pressed "確認（試跑）" on the diff they were shown (by its hash).
@@ -679,12 +675,8 @@ pub struct HoldView {
 #[tauri::command(async)]
 pub fn holds(state: State<AppState>) -> R<Vec<HoldView>> {
     let db = db!(state);
-    let mut out = vec![];
-    for h in store::holds(&db).map_err(err)? {
-        let work_name = h.work_id.and_then(|w| store::work(&db, w).ok()).map(|w| if w.name_cn.is_empty() { w.name } else { w.name_cn });
-        out.push(HoldView { item: h.atom.describe(), work_name, hold: h });
-    }
-    Ok(out)
+    let rows = store::holds_with_titles(&db).map_err(err)?;
+    Ok(rows.into_iter().map(|(hold, work_name)| HoldView { item: hold.atom.describe(), work_name, hold }).collect())
 }
 
 /// The owner checked the Trakt website: the item may be written again.
