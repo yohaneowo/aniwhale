@@ -70,8 +70,12 @@ pub struct NewWork {
 }
 
 fn work_row(r: &Row) -> rusqlite::Result<Work> {
+    work_fields(r, r.get("id")?)
+}
+
+fn work_fields(r: &Row, id: i64) -> rusqlite::Result<Work> {
     Ok(Work {
-        id: r.get("id")?,
+        id,
         uid: r.get("uid")?,
         bgm_id: r.get("bgm_id")?,
         name: r.get("name")?,
@@ -589,6 +593,23 @@ pub fn holds(db: &Db) -> Result<Vec<Hold>> {
     Ok(rows)
 }
 
+// Keep work()'s decoding rules even for malformed non-title fields. The
+// review row already has an id of its own, so give the work id an alias.
+const REVIEW_WORK: &str = "w.id AS linked_id, w.uid, w.bgm_id, w.name, w.name_cn, w.air_date, w.platform, w.eps, w.image_url, w.shelf";
+
+fn review_title(r: &Row) -> rusqlite::Result<String> {
+    let id = r.get::<_, Option<i64>>("linked_id")?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let w = work_fields(r, id)?;
+    Ok(if w.name_cn.is_empty() { w.name } else { w.name_cn })
+}
+
+/// Keep holds visible even if the work was deleted or cannot be read.
+pub fn holds_with_titles(db: &Db) -> Result<Vec<(Hold, Option<String>)>> {
+    let mut st = db.conn.prepare(&format!("SELECT h.*, {REVIEW_WORK} FROM holds h LEFT JOIN works w ON w.id = h.work_id ORDER BY h.id DESC"))?;
+    let rows = st.query_map([], |r| Ok((hold_row(r)?, review_title(r).ok())))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 /// The owner checked Trakt, found the item is not there, and lets it be
 /// written again. `id` is the hold the page showed; one that is gone (read
 /// back, released, replaced) releases nothing (5H3). A show-rating hold
@@ -744,7 +765,30 @@ pub fn plans_of_work(db: &Db, work_id: i64, limit: usize) -> Result<Vec<StoredPl
     plans_where(db, &[], Some(work_id), limit)
 }
 
+/// As in plans(), decode the entire selected page before surfacing a
+/// missing or unreadable work. A broken reference must not shorten the list.
+pub fn plans_with_titles(db: &Db, statuses: &[&str], limit: usize) -> Result<Vec<(StoredPlan, String)>> {
+    // Limit before joining so a short history page only reads its own works.
+    let (page, args) = plans_query(statuses, None, limit);
+    let sql = format!("SELECT p.*, {REVIEW_WORK} FROM ({page}) p LEFT JOIN works w ON w.id = p.work_id ORDER BY p.id DESC");
+    let mut st = db.conn.prepare(&sql)?;
+    let rows = st.query_map(rusqlite::params_from_iter(args), |r| Ok((plan_row(r)?, review_title(r))))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(p, title)| {
+            let title = title.with_context(|| format!("work {}", p.work_id))?;
+            Ok((p, title))
+        })
+        .collect()
+}
+
 fn plans_where(db: &Db, statuses: &[&str], work_id: Option<i64>, limit: usize) -> Result<Vec<StoredPlan>> {
+    let (sql, args) = plans_query(statuses, work_id, limit);
+    let mut st = db.conn.prepare(&sql)?;
+    let rows = st.query_map(rusqlite::params_from_iter(args), plan_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn plans_query(statuses: &[&str], work_id: Option<i64>, limit: usize) -> (String, Vec<rusqlite::types::Value>) {
     use rusqlite::types::Value as V;
     let mut sql = "SELECT * FROM write_plans WHERE 1 = 1".to_string();
     let mut args: Vec<V> = vec![];
@@ -758,9 +802,7 @@ fn plans_where(db: &Db, statuses: &[&str], work_id: Option<i64>, limit: usize) -
     }
     sql.push_str(" ORDER BY id DESC LIMIT ?");
     args.push(V::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
-    let mut st = db.conn.prepare(&sql)?;
-    let rows = st.query_map(rusqlite::params_from_iter(args), plan_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+    (sql, args)
 }
 
 pub fn count_plans(db: &Db, status: &str) -> Result<usize> {
@@ -1328,6 +1370,51 @@ mod tests {
         let version = map_show(&db, id, target.trakt_id);
         let pending = insert_plan(&db, id, &target, &plan, version, "uuid-me").unwrap();
         (db, id, version, target, plan, pending)
+    }
+
+    #[test]
+    fn review_plans_match_filtered_page_and_keep_work_errors() -> Result<()> {
+        let (db, first, version, target, plan, old) = pending_watchlist();
+        transition_plan(&db, old, "pending", "written", None)?;
+        let recent = insert_plan(&db, first, &target, &plan, version, "uuid-me")?;
+        transition_plan(&db, recent, "pending", "failed", None)?;
+        let second = upsert_work(&db, &NewWork { name: "second".into(), name_cn: "localized".into(), ..Default::default() })?;
+        let v = map_show(&db, second, target.trakt_id);
+        let pending = insert_plan(&db, second, &target, &plan, v, "uuid-me")?;
+        let history = ["written", "failed"];
+        assert_eq!(plans_with_titles(&db, &history, 1)?, [(get_plan(&db, recent)?, work(&db, first)?.name)]);
+        assert_eq!(plans_with_titles(&db, &["pending"], usize::MAX)?, [(get_plan(&db, pending)?, "localized".into())]);
+        assert_eq!(plans_with_titles(&db, &[], 3)?.into_iter().map(|(p, _)| p).collect::<Vec<_>>(), plans(&db, &[], 3)?);
+
+        db.conn.execute_batch("PRAGMA foreign_keys = OFF")?;
+        db.conn.execute("UPDATE write_plans SET work_id = 999 WHERE id = ?1", [old])?;
+        assert_eq!(plans_with_titles(&db, &history, 1)?.len(), 1);
+        let error = plans_with_titles(&db, &history, 2).unwrap_err();
+        assert_eq!(format!("{error:#}"), format!("{:#}", work(&db, 999).unwrap_err()));
+        db.conn.execute("UPDATE write_plans SET ops_json = 'bad' WHERE id = ?1", [old])?;
+        assert_eq!(plans_with_titles(&db, &history, 1)?.len(), 1);
+        assert_eq!(plans_with_titles(&db, &history, 2).unwrap_err().to_string(), plans(&db, &history, 2).unwrap_err().to_string());
+        Ok(())
+    }
+
+    #[test]
+    fn review_holds_keep_orphans_and_only_tolerate_work_errors() -> Result<()> {
+        let (db, id, _, target, _, plan) = pending_watchlist();
+        for (episode, work) in [(1, id), (2, 999), (3, id)] {
+            add_hold(&db, "me", &target, &Atom::HistoryEpisode { season: 1, episode, watched_at: None }, "unknown", plan, work, "r")?;
+        }
+        db.conn.execute("UPDATE holds SET work_id = NULL WHERE id = (SELECT MAX(id) FROM holds)", [])?;
+        let rows = holds_with_titles(&db)?;
+        assert_eq!(rows.iter().map(|(h, _)| h.clone()).collect::<Vec<_>>(), holds(&db)?);
+        assert_eq!(rows.into_iter().map(|(_, title)| title).collect::<Vec<_>>(), [None, None, Some(work(&db, id)?.name)]);
+        db.conn.execute("UPDATE works SET name_cn = 'translated'", [])?;
+        assert_eq!(holds_with_titles(&db)?[2].1.as_deref(), Some("translated"));
+        db.conn.execute("UPDATE works SET eps = 'invalid'", [])?;
+        assert_eq!(holds_with_titles(&db)?[2].1, None);
+        assert_eq!(plans_with_titles(&db, &[], 1).unwrap_err().to_string(), format!("work {id}"));
+        db.conn.execute("UPDATE holds SET atom_json = 'bad' WHERE work_id IS NULL", [])?;
+        assert_eq!(holds_with_titles(&db).unwrap_err().to_string(), holds(&db).unwrap_err().to_string());
+        Ok(())
     }
 
     #[test]
