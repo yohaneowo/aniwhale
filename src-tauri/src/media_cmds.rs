@@ -41,7 +41,7 @@ use anime_core::sources::{self, feeds, rss, score::ScoringTable, SourceList};
 use anime_core::store;
 use anyhow::{bail, Context};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -889,11 +889,22 @@ fn cache_dir_sizes() -> impl FnMut(&str) -> u64 {
 pub fn cache_list(state: State<AppState>) -> R<Vec<CacheRow>> {
     let db = db!(state);
     let playing: Vec<i64> = state.plays.all().iter().filter_map(|a| a.item_id).collect();
-    let mut out = vec![];
+    cache_rows(&db, &state.cache_root, &playing).map_err(err)
+}
+
+fn cache_rows(db: &Db, root: &Path, playing: &[i64]) -> anyhow::Result<Vec<CacheRow>> {
+    let mut out: Vec<CacheRow> = vec![];
     let mut dir_size = cache_dir_sizes();
-    for row in media::bt_display(&state.cache_root, media::bt_items(&db).map_err(err)?) {
+    // Reuse the previous episode's lookup (including a missing name) without
+    // keeping a second copy of every title for works that appear only once.
+    let mut last_row = HashMap::<i64, usize>::new();
+    for row in media::bt_display(root, media::bt_items(db)?) {
         let item = &row.item;
-        out.push(CacheRow { bytes: dir_size(&item.dir), running: playing.contains(&item.id), finished: row.finished(), work_name: work_name(&db, item.work_id), item: row.item });
+        let work_name = match item.work_id.and_then(|id| last_row.insert(id, out.len())) {
+            Some(i) => out[i].work_name.clone(),
+            None => work_name(db, item.work_id),
+        };
+        out.push(CacheRow { bytes: dir_size(&item.dir), running: playing.contains(&item.id), finished: row.finished(), work_name, item: row.item });
     }
     Ok(out)
 }
@@ -1657,6 +1668,38 @@ pub fn shelf_media_of(state: &AppState, db: &Db) -> anyhow::Result<BTreeMap<i64,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_list_reuses_names_by_work_only_within_one_request() -> anyhow::Result<()> {
+        let db = Db::open_in_memory()?;
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("shared");
+        std::fs::create_dir(&dir)?;
+        std::fs::write(dir.join("video.mkv"), b"123")?;
+        db.conn.execute_batch(
+            "INSERT INTO works(id,uid,name,name_cn,added_at,updated_at) VALUES
+             (1,'local:1','Same','Translated','n','n'), (2,'local:2','Same','','n','n'),
+             (3,'local:3','Broken','','n','n');
+             UPDATE works SET platform = CAST(X'FF' AS TEXT) WHERE id = 3;",
+        )?;
+        for (id, work, updated) in [(1, Some(1), "b"), (2, Some(2), "b"), (3, Some(1), "c"), (4, None, "a"), (5, Some(3), "a")] {
+            db.conn.execute(
+                "INSERT INTO bt_items(id,work_id,site,title,source_url,dir,state,added_at,updated_at,file_name,file_len,have_bytes)
+                 VALUES(?1,?2,'feed','Release','url'||?1,?3,'complete','n',?4,'video.mkv',3,3)",
+                (id, work, dir.to_str().unwrap(), updated),
+            )?;
+        }
+        let rows = cache_rows(&db, root.path(), &[1])?;
+        let names: Vec<_> = rows.iter().map(|r| (r.item.id, r.work_name.as_deref(), r.running)).collect();
+        assert_eq!(names, [(3, Some("Translated"), false), (2, Some("Same"), false), (1, Some("Translated"), true), (5, None, false), (4, None, false)]);
+        assert!(rows.iter().all(|r| r.bytes == 3 && r.finished));
+
+        db.conn.execute("UPDATE works SET name_cn = 'New' WHERE id = 1", [])?;
+        let next = cache_rows(&db, root.path(), &[])?;
+        assert_eq!(next[0].work_name.as_deref(), Some("New"));
+        assert_eq!(next[2].work_name.as_deref(), Some("New"));
+        Ok(())
+    }
 
     #[test]
     fn cache_list_reuses_sizes_only_for_the_same_directory_and_request() {
