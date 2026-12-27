@@ -5,12 +5,15 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "@/App";
 import { api } from "@/lib/api";
 import * as format from "@/lib/format";
+import * as media from "@/lib/media";
 import { list } from "@/lib/media-fixtures";
-import type { NowPlaying } from "@/lib/media-types";
+import type { NowPlaying, NowSnapshot } from "@/lib/media-types";
 import { NavProvider, type Route } from "@/lib/nav";
+import { planView } from "@/lib/plan-fixtures";
 import { setRemoteSending } from "@/lib/sending";
 import { theaterApi } from "@/lib/theater";
 import { resetTheaterIdentity } from "@/lib/theater-identity";
+import type { Settings } from "@/lib/types";
 
 const listeners = new Map<string, (event: { payload: unknown }) => void>();
 vi.mock("@tauri-apps/api/event", () => ({
@@ -111,6 +114,96 @@ it.each(["library", "work"] as const)("keeps %s rows out of App polls and plays 
   expect(box.querySelector('[role="status"]')?.textContent).toContain("1:15");
   expect(box.querySelector("main")?.textContent).toContain("Second");
   expect(miniPlayer()).toBeNull();
+});
+
+async function checkPagePolls(page: "cache" | "plans", selector: string) {
+  // These run during render even when React can reuse the existing DOM.
+  const render = page === "cache" ? vi.spyOn(media, "formatBytes") : vi.spyOn(format, "planCounts");
+  let reply!: (snapshot: NowSnapshot) => void;
+  const now = vi.spyOn(api, "nowPlaying")
+    .mockResolvedValueOnce({ version: 1, now: playing })
+    .mockImplementationOnce(() => new Promise((resolve) => { reply = resolve; }))
+    .mockResolvedValueOnce({ version: 3, now: { ...playing, title: "Latest" } })
+    .mockResolvedValue({ version: 5, now: null });
+  await mount({ page });
+  const action = box.querySelector<HTMLButtonElement>(selector)!;
+  expect(action.disabled).toBe(true);
+  expect(render).toHaveBeenCalled();
+  render.mockClear();
+
+  await advance(1500);
+  expect(api.appStatus).toHaveBeenCalledTimes(2);
+  expect(now).not.toHaveBeenCalled();
+  expect(render).not.toHaveBeenCalled();
+
+  await fire("now-playing", null);
+  await advance(3000);
+  await advance(3000);
+  expect(now).toHaveBeenCalledTimes(3);
+  expect(api.appStatus).toHaveBeenCalledTimes(6);
+  await act(async () => reply({ version: 2, now: null }));
+  expect(miniPlayer()?.textContent).toContain("Latest");
+  expect(render).not.toHaveBeenCalled();
+
+  vi.mocked(api.appStatus).mockRejectedValueOnce(new Error("busy")).mockResolvedValue({ ...locked, sending: false });
+  await advance(1500);
+  expect(action.disabled).toBe(true);
+  await advance(1500);
+  expect(action.disabled).toBe(false);
+  expect(render).toHaveBeenCalled();
+
+  await fire("playback-ended", { play_id: 1, version: 4, episode: 1, percent: 40, watched: false });
+  expect(miniPlayer()).toBeNull();
+  expect(action.isConnected).toBe(false);
+}
+
+it("skips cache rows during App polls and plays the selected item from the refreshed list", async () => {
+  const rows = files.map((file) => ({
+    item: {
+      id: file.id, work_id: work.id, episode: file.episode, site: "", title: file.path, source_url: "", info_hash: null,
+      file_index: 0, file_name: file.path, file_len: 1, dir: "", state: "complete" as const, have_bytes: 1, uploaded_bytes: 0,
+      error: null, media_key: null, position_sec: null, duration_sec: null, percent: null, added_at: "", updated_at: "",
+    },
+    work_name: work.name, bytes: 1, running: false, finished: true,
+  }));
+  vi.spyOn(api, "cacheList").mockResolvedValueOnce([rows[0]]).mockResolvedValue(rows);
+  await checkPagePolls("cache", "main li button");
+  expect(api.cacheList).toHaveBeenCalledTimes(2);
+  vi.spyOn(api, "cachePlay").mockResolvedValue({
+    file_id: 0, item_id: 12, source: "cache", file_name: "2.mkv", resume_from: 75, already: false, raised: false,
+  });
+  vi.mocked(api.nowPlaying).mockResolvedValue({ version: 6, now: { ...playing, id: 2, title: "Second" } });
+  await act(async () => box.querySelector<HTMLButtonElement>("main li:nth-child(2) button")!.click());
+  expect(api.cachePlay).toHaveBeenCalledWith(12);
+  expect(box.querySelector("main")?.textContent).toContain("Second");
+});
+
+it("skips plan cards during App polls and waits for fresh settings after playback ends", async () => {
+  const settings: Settings = {
+    live_write: false, show_rating_write: false, trakt_client_id: "", trakt_redirect_uri: "", trakt_default_redirect_uri: "", mpv_path: "",
+  };
+  let finish!: (value: Settings) => void;
+  vi.spyOn(api, "settings")
+    .mockResolvedValueOnce(settings)
+    .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+    .mockResolvedValue(settings);
+  const pending = [planView({ id: 9 }), planView({ id: 10, hash: "selected" })];
+  vi.spyOn(api, "plans").mockImplementation(async (statuses) => statuses.includes("pending") ? pending : []);
+  vi.spyOn(api, "recentPlans").mockResolvedValue([]);
+  vi.spyOn(api, "holds").mockResolvedValue([]);
+  await checkPagePolls("plans", "[data-confirm]");
+  expect(api.settings).toHaveBeenCalledTimes(2);
+  const confirm = box.querySelector<HTMLButtonElement>('[data-plan-id="10"] [data-confirm]')!;
+  expect(confirm.disabled).toBe(true);
+  expect(confirm.dataset.confirm).toBe("unknown");
+  await act(async () => finish(settings));
+  expect(confirm.disabled).toBe(false);
+  expect(confirm.dataset.confirm).toBe("dry_run");
+  vi.spyOn(api, "confirmPlanDryRun").mockResolvedValue({ outcome: "dry_run", plan_id: 10, bodies: [] });
+  const reads = vi.mocked(api.appStatus).mock.calls.length;
+  await act(async () => confirm.click());
+  expect(api.confirmPlanDryRun).toHaveBeenCalledWith(10, "selected");
+  expect(api.appStatus).toHaveBeenCalledTimes(reads + 1);
 });
 
 it("updates work confirmation and theater access in place, then reloads the work on playback end", async () => {
