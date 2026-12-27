@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { PlayIcon, Trash2Icon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -49,7 +49,7 @@ export function CacheList({ rows, locked, onPlay, onDelete }: { rows: CacheRow[]
   );
 }
 
-export function CachePage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted) => void }) {
+export const CachePage = memo(function CachePage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted) => void }) {
   const [rows, setRows] = useState<CacheRow[] | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -119,4 +119,4 @@ export function CachePage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted) =
       </Card>
     </div>
   );
-}
+});

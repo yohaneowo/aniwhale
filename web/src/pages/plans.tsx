@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { PlanCard } from "@/components/plan-card";
 import { Button } from "@/components/ui/button";
 import { api, errorText } from "@/lib/api";
@@ -8,7 +8,7 @@ import { useSending } from "@/lib/sending";
 import type { HoldView, PlanView } from "@/lib/types";
 
 // Every Trakt write waits here until the owner confirms it.
-export function PlansPage({ onChange }: { onChange: () => void }) {
+export const PlansPage = memo(function PlansPage({ onChange }: { onChange: () => void }) {
   const [pending, setPending] = useState<PlanView[] | null>(null);
   const [open, setOpen] = useState<PlanView[]>([]);
   const [history, setHistory] = useState<PlanView[]>([]);
@@ -159,4 +159,4 @@ export function PlansPage({ onChange }: { onChange: () => void }) {
       )}
     </div>
   );
-}
+});
