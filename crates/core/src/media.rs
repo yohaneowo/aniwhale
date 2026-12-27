@@ -229,6 +229,42 @@ pub fn bt_items(db: &Db) -> Result<Vec<BtItem>> {
     Ok(rows)
 }
 
+pub struct ShelfBtItems {
+    /// Still require the full cache check in [`bt_display`].
+    pub complete: Vec<BtItem>,
+    /// (work, episode, matched danmaku) for each other release.
+    pub incomplete: Vec<(i64, u32, bool)>,
+}
+
+pub fn shelf_bt_items(db: &Db) -> Result<ShelfBtItems> {
+    // A download finishing between the two reads must not disappear from the shelf.
+    let tx = db.conn.is_autocommit().then(|| db.conn.unchecked_transaction()).transpose()?;
+    let complete = db.conn.prepare("SELECT * FROM bt_items WHERE state = 'complete'")?.query_map([], bt_row)?.collect::<rusqlite::Result<_>>()?;
+    let mut incomplete = Vec::new();
+    {
+        // Unfinished releases can only match by their own key. Keep the BT
+        // column names distinct so danmaku_row validates the entire match.
+        let mut st = db.conn.prepare(
+            "SELECT b.work_id, b.episode, b.media_key AS item_key, d.*
+             FROM bt_items b LEFT JOIN danmaku d ON d.media_key = b.media_key AND d.state = 'matched'
+             WHERE b.state <> 'complete'",
+        )?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let work: Option<i64> = r.get(0)?;
+            let episode: Option<i64> = r.get(1)?;
+            let key: Option<String> = r.get(2)?;
+            if let (Some(w), Some(ep)) = (work, episode) {
+                incomplete.push((w, ep as u32, key.is_some() && danmaku_row(r).is_ok()));
+            }
+        }
+    }
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
+    Ok(ShelfBtItems { complete, incomplete })
+}
+
 pub fn bt_items_of_work(db: &Db, work_id: i64) -> Result<Vec<BtItem>> {
     let mut st = db.conn.prepare("SELECT * FROM bt_items WHERE work_id = ?1 ORDER BY episode, id")?;
     let rows = st.query_map([work_id], bt_row)?.collect::<rusqlite::Result<Vec<_>>>()?;

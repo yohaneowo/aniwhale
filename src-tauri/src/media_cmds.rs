@@ -1626,7 +1626,13 @@ pub fn shelf_media_of(state: &AppState, db: &Db) -> anyhow::Result<BTreeMap<i64,
     }
 
     let mut seen: BTreeMap<(i64, u32), Episode> = BTreeMap::new();
-    let items = media::bt_items(db)?.into_iter().filter(|it| it.work_id.is_some() && it.episode.is_some());
+    let items = media::shelf_bt_items(db)?;
+    for (w, ep, matched) in items.incomplete {
+        let e = seen.entry((w, ep)).or_default();
+        e.bt = true;
+        e.danmaku |= matched;
+    }
+    let items = items.complete.into_iter().filter(|it| it.work_id.is_some() && it.episode.is_some());
     for row in media::bt_display(&state.cache_root, items) {
         let it = &row.item;
         let (Some(w), Some(ep)) = (it.work_id, it.episode) else { continue };
@@ -1739,6 +1745,69 @@ mod tests {
         let now = st.now.lock().unwrap().snapshot().now.unwrap();
         assert_eq!(now.danmaku, "error");
         assert!(now.danmaku_note.is_some());
+    }
+
+    #[test]
+    fn shelf_bt_keeps_non_null_bindings_and_propagates_invalid_episodes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = crate::testkit::app(tmp.path());
+        let db = st.db().unwrap();
+        db.conn
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 INSERT INTO bt_items(work_id, episode, site, title, source_url, dir, state, added_at, updated_at) VALUES
+                 (NULL, 1, 'feed', 'A', 'a', 'dir', 'complete', 'n', 'n'),
+                 (42, NULL, 'feed', 'B', 'b', 'dir', 'new', 'n', 'n'),
+                 (43, 2, 'feed', 'C', 'c', 'dir', 'stopped', 'n', 'n');
+                 PRAGMA foreign_keys = ON;",
+            )
+            .unwrap();
+        let tx = db.conn.unchecked_transaction().unwrap();
+        let shelf = shelf_media_of(&st, &db).unwrap();
+        assert_eq!(shelf.len(), 1);
+        assert_eq!(shelf[&43].bt, 1);
+        tx.execute("UPDATE bt_items SET episode = 'bad' WHERE work_id = 43", []).unwrap();
+        assert!(shelf_media_of(&st, &db).is_err());
+    }
+
+    #[test]
+    fn shelf_bt_badges_merge_releases_with_checked_files_and_local_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = crate::testkit::app(tmp.path());
+        let db = st.db().unwrap();
+        let w = test_work(&db);
+        let (_, legacy) = crate::testkit::cached(&st, &db, w, 1, crate::testkit::HASH_A);
+        let (missing, path) = crate::testkit::cached(&st, &db, w, 2, crate::testkit::HASH_A);
+        std::fs::remove_file(path).unwrap();
+        media::save_media_key(&db, &legacy.to_string_lossy(), "match").unwrap();
+        media::set_bt_media_key(&db, missing, "match").unwrap();
+        for (ep, url, key) in [(1, "a", "pending"), (3, "b", "match"), (3, "c", "missing"), (4, "d", "bad"), (5, "e", "pending"), (6, "f", "missing")] {
+            let item = test_item(&st, &db, w, ep, url);
+            media::set_bt_media_key(&db, item.id, key).unwrap();
+        }
+        for (key, state) in [("match", media::DanmakuState::Matched), ("bad", media::DanmakuState::Matched), ("pending", media::DanmakuState::Confirm)] {
+            media::save_danmaku_match(&db, key, "video", "site", state, None, &serde_json::json!([]), None).unwrap();
+        }
+        media::set_danmaku_enabled(&db, "match", false).unwrap();
+        db.conn.execute_batch("UPDATE danmaku SET offset_sec = 'bad' WHERE media_key = 'bad'; UPDATE danmaku SET candidates_json = '{' WHERE media_key = 'match'").unwrap();
+        let counts = || {
+            let shelf = shelf_media_of(&st, &db).unwrap();
+            let s = &shelf[&w];
+            (s.bt, s.cached, s.danmaku)
+        };
+        assert_eq!(counts(), (6, 1, 3));
+        db.conn.execute("UPDATE media_keys SET mtime = '0'", []).unwrap();
+        assert_eq!(counts(), (6, 1, 2));
+
+        let folder = store::add_folder(&db, "show", Some(w)).unwrap();
+        for (name, ep) in [("overlap", 3), ("local", 4), ("alternate", 4)] {
+            let file = tmp.path().join(name);
+            std::fs::write(&file, b"A").unwrap();
+            let path = file.to_string_lossy();
+            store::upsert_file(&db, folder, &path, 1, Some(ep), &serde_json::json!({})).unwrap();
+            media::save_media_key(&db, &path, "match").unwrap();
+        }
+        assert_eq!(counts(), (6, 1, 3));
     }
 
     fn test_work(db: &Db) -> i64 {
