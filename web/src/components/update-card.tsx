@@ -8,7 +8,7 @@ export function UpdateCard({ s, locked, onAuto, onCheck }: { s: UpdateStatus; lo
       <CardHeader>
         <CardTitle>更新</CardTitle>
         <CardDescription>
-          啟動後會檢查有沒有新版本，有的話會跳出提示。更新檔都有簽章，簽章不對的不會安裝。正在寫入 Trakt 或正在播放時不會安裝，會等結束。
+          啟動後會檢查有沒有新版本，之後每小時再檢查一次（正在播放時等播完），有的話會跳出提示。更新檔都有簽章，簽章不對的不會安裝。正在寫入 Trakt 或正在播放時不會安裝，會等結束。
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-3 text-sm">
