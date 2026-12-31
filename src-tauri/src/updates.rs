@@ -31,6 +31,7 @@ use crate::plays;
 use crate::state::AppState;
 use anime_core::gate;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -155,8 +156,8 @@ pub struct Updates {
     ready: Mutex<Option<Ready>>,
     /// when the last check ended
     checked: Mutex<Option<Instant>>,
-    /// the release (its signature) downloaded in the background, and how many times
-    downloads: Mutex<(String, u32)>,
+    /// how many times each release (by its signature) was downloaded in the background
+    downloads: Mutex<HashMap<String, u32>>,
     /// Serialize offer changes with downloads and installation, including
     /// publishing or invalidating the pending installer on disk.
     operation: tauri::async_runtime::Mutex<()>,
@@ -193,20 +194,18 @@ impl Updates {
     /// Count a background download of the release with this signature.
     /// false: it was tried [`MAX_DOWNLOADS`] times already.
     fn count_download(&self, signature: &str) -> bool {
-        let mut d = self.downloads.lock().unwrap();
-        if d.0 != signature {
-            *d = (signature.into(), 0);
-        }
-        if d.1 >= MAX_DOWNLOADS {
+        let mut downloads = self.downloads.lock().unwrap();
+        let n = downloads.entry(signature.into()).or_default();
+        if *n >= MAX_DOWNLOADS {
             return false;
         }
-        d.1 += 1;
+        *n += 1;
         true
     }
 
     /// The owner asked: the background download may be tried again.
     fn allow_downloads(&self) {
-        *self.downloads.lock().unwrap() = Default::default();
+        self.downloads.lock().unwrap().clear();
     }
 
     fn set(&self, st: &AppState, f: impl FnOnce(&mut Status)) {
@@ -396,11 +395,11 @@ pub fn start<R: Runtime>(app: AppHandle<R>, st: AppState) {
             let _operation = u.operation.lock().await;
             restore(&app, &st, &u);
         }
-        let _ = check(&app, &st).await;
+        let _ = check(&app, &st, false).await;
         loop {
             tokio::time::sleep(CHECK_TICK).await;
             if u.due(&st, Instant::now()) {
-                let _ = check(&app, &st).await;
+                let _ = check(&app, &st, true).await;
             }
         }
     });
@@ -427,10 +426,11 @@ fn restore<R: Runtime>(app: &AppHandle<R>, st: &AppState, u: &Updates) {
 }
 
 /// Ask the update URL. Ok(Some): a newer version (自動更新 starts its
-/// download in the background).
-pub async fn check<R: Runtime>(app: &AppHandle<R>, st: &AppState) -> Result<Option<Available>, String> {
+/// download in the background). `hourly`: only if it is still [`Updates::due`]
+/// once the operation before it is over.
+pub async fn check<R: Runtime>(app: &AppHandle<R>, st: &AppState, hourly: bool) -> Result<Option<Available>, String> {
     let u = app.state::<Updates>();
-    let available = check_with(&u, st, async { updater(app, st)?.check().await.map_err(|e| format!("檢查更新失敗：{e}")) }).await?;
+    let available = check_with(&u, st, hourly, async { updater(app, st)?.check().await.map_err(|e| format!("檢查更新失敗：{e}")) }).await?;
     let status = u.status();
     if available.is_some() && status.auto && !status.downloaded {
         spawn_download(app.clone(), st.clone());
@@ -438,8 +438,12 @@ pub async fn check<R: Runtime>(app: &AppHandle<R>, st: &AppState) -> Result<Opti
     Ok(available)
 }
 
-async fn check_with(u: &Updates, st: &AppState, fetch: impl std::future::Future<Output = Result<Option<Update>, String>>) -> Result<Option<Available>, String> {
+async fn check_with(u: &Updates, st: &AppState, hourly: bool, fetch: impl std::future::Future<Output = Result<Option<Update>, String>>) -> Result<Option<Available>, String> {
     let _operation = u.operation.lock().await;
+    // while it waited, the button may have checked or a play started
+    if hourly && !u.due(st, Instant::now()) {
+        return Ok(None);
+    }
     if !u.status().configured {
         return Err("這一版沒有設定更新網址".into());
     }
@@ -606,7 +610,7 @@ pub fn update_status(app: AppHandle) -> Status {
 #[tauri::command]
 pub async fn update_check(app: AppHandle, state: tauri::State<'_, AppState>) -> R<Option<Available>> {
     app.state::<Updates>().allow_downloads();
-    check(&app, &state).await
+    check(&app, &state, false).await
 }
 
 /// The prompt's 「立即更新」: on success the app closes and the new version opens.
@@ -691,7 +695,7 @@ mod tests {
         let st = app(tmp.path());
         let u = Updates::new(tmp.path().join("updates"), "1", true);
         let downloading = u.operation.try_lock().unwrap();
-        let mut check = std::pin::pin!(check_with(&u, &st, async { Ok(None) }));
+        let mut check = std::pin::pin!(check_with(&u, &st, false, async { Ok(None) }));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(check.as_mut().poll(&mut cx).is_pending());
         std::fs::create_dir_all(&u.dir).unwrap();
@@ -708,7 +712,7 @@ mod tests {
         let (tmp, st, a, _) = app_with_a_play(40.0);
         let u = Updates::new(tmp.path().join("updates"), "1", true);
         // a check that failed counts too: the next one is an hour later
-        assert!(tauri::async_runtime::block_on(check_with(&u, &st, async { Err("offline".into()) })).is_err());
+        assert!(tauri::async_runtime::block_on(check_with(&u, &st, false, async { Err("offline".into()) })).is_err());
         let checked = u.checked.lock().unwrap().unwrap();
         assert!(!u.due(&st, checked + CHECK_EVERY), "something plays");
         end(&st, &a, Cause::Player(Ok(progress(50.0)))).unwrap();
@@ -728,8 +732,51 @@ mod tests {
             assert!(u.count_download("replacement"));
         }
         assert!(!u.count_download("replacement"));
+        assert!(!u.count_download("first"), "offered again, the first keeps its count");
         u.allow_downloads();
-        assert!(u.count_download("replacement"));
+        assert!(u.count_download("first") && u.count_download("replacement"));
+    }
+
+    /// An hourly check that waited for another operation looks again whether
+    /// it is due: the button may have checked meanwhile, or a play started.
+    #[test]
+    fn a_waiting_hourly_check_is_dropped_when_it_is_no_longer_due() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let (tmp, st, a, _) = app_with_a_play(40.0);
+        let u = Updates::new(tmp.path().join("updates"), "1", true);
+        let asked = std::cell::Cell::new(0);
+        let hourly = || {
+            check_with(&u, &st, true, async {
+                asked.set(asked.get() + 1);
+                Ok(None)
+            })
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // never checked, but something plays when its turn comes
+        let running = u.operation.try_lock().unwrap();
+        let mut check = std::pin::pin!(hourly());
+        assert!(check.as_mut().poll(&mut cx).is_pending());
+        drop(running);
+        assert!(matches!(check.as_mut().poll(&mut cx), Poll::Ready(Ok(None))));
+        assert_eq!(asked.get(), 0);
+
+        end(&st, &a, Cause::Player(Ok(progress(50.0)))).unwrap();
+        // the button's check ends while the hourly one waits
+        let running = u.operation.try_lock().unwrap();
+        let mut check = std::pin::pin!(hourly());
+        assert!(check.as_mut().poll(&mut cx).is_pending());
+        *u.checked.lock().unwrap() = Some(Instant::now());
+        drop(running);
+        assert!(matches!(check.as_mut().poll(&mut cx), Poll::Ready(Ok(None))));
+        assert_eq!(asked.get(), 0);
+
+        // still due: it asks
+        *u.checked.lock().unwrap() = None;
+        assert!(tauri::async_runtime::block_on(hourly()).is_ok());
+        assert_eq!(asked.get(), 1);
     }
 
     #[test]
