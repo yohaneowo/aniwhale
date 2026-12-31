@@ -3,7 +3,9 @@
 //! - After start-up the app asks the update URL (`plugins.updater.endpoints`,
 //!   given when the installer is built: the release repo's GitHub Releases)
 //!   for `latest.json`. A newer version is
-//!   shown in a prompt (version, notes, 「立即更新」「稍後」).
+//!   shown in a prompt (version, notes, 「立即更新」「稍後」). While the app
+//!   stays open it asks again every hour ([`CHECK_EVERY`]), but not while
+//!   anything plays: the prompt would come up over the player.
 //! - 「立即更新」 downloads the new installer, checks its signature against
 //!   the public key in the app (`plugins.updater.pubkey`) and installs it;
 //!   the new version opens afterwards.
@@ -31,7 +33,7 @@ use anime_core::gate;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_updater::{Update, Updater, UpdaterExt};
 
@@ -48,6 +50,16 @@ pub const AUTO_DEFAULT: bool = true;
 /// `latest.json`, or `-UpdateUrl`). While the placeholder is set the app
 /// does not ask.
 pub const PLACEHOLDER_HOST: &str = "updates.invalid";
+
+/// While the app stays open, the update URL is asked again this long after
+/// the last check (by the button too).
+const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
+/// How often the app looks whether a check is due.
+const CHECK_TICK: Duration = Duration::from_secs(60);
+/// How many times one release is downloaded in the background in one run: a
+/// package that keeps failing is not fetched every hour. 「檢查更新」 and
+/// switching 自動更新 on start the count again.
+const MAX_DOWNLOADS: u32 = 3;
 
 /// What 播放 says while an update is being installed.
 pub const INSTALLING: &str = "正在安裝更新，app 馬上會關閉";
@@ -141,6 +153,10 @@ pub struct Updates {
     status: Mutex<Status>,
     found: Mutex<Option<Update>>,
     ready: Mutex<Option<Ready>>,
+    /// when the last check ended
+    checked: Mutex<Option<Instant>>,
+    /// the release (its signature) downloaded in the background, and how many times
+    downloads: Mutex<(String, u32)>,
     /// Serialize offer changes with downloads and installation, including
     /// publishing or invalidating the pending installer on disk.
     operation: tauri::async_runtime::Mutex<()>,
@@ -153,6 +169,8 @@ impl Updates {
             status: Mutex::new(Status { current: current.into(), configured, ..Default::default() }),
             found: Mutex::new(None),
             ready: Mutex::new(None),
+            checked: Mutex::new(None),
+            downloads: Mutex::default(),
             operation: tauri::async_runtime::Mutex::new(()),
         }
     }
@@ -164,6 +182,31 @@ impl Updates {
     fn initialize_auto(&self, st: &AppState) {
         let enabled = auto(st);
         self.status.lock().unwrap().auto = enabled;
+    }
+
+    /// Is it time to ask the update URL again? Not while anything plays: a
+    /// check that came due then is made once the play has ended.
+    fn due(&self, st: &AppState, now: Instant) -> bool {
+        st.plays.all().is_empty() && self.checked.lock().unwrap().is_none_or(|t| now.duration_since(t) >= CHECK_EVERY)
+    }
+
+    /// Count a background download of the release with this signature.
+    /// false: it was tried [`MAX_DOWNLOADS`] times already.
+    fn count_download(&self, signature: &str) -> bool {
+        let mut d = self.downloads.lock().unwrap();
+        if d.0 != signature {
+            *d = (signature.into(), 0);
+        }
+        if d.1 >= MAX_DOWNLOADS {
+            return false;
+        }
+        d.1 += 1;
+        true
+    }
+
+    /// The owner asked: the background download may be tried again.
+    fn allow_downloads(&self) {
+        *self.downloads.lock().unwrap() = Default::default();
     }
 
     fn set(&self, st: &AppState, f: impl FnOnce(&mut Status)) {
@@ -339,7 +382,8 @@ fn load(dir: &Path, updater: &Updater) -> Option<(Ready, Vec<u8>)> {
 // ------------------------------------------------------------ what the app does
 
 /// After start-up: an installer the last run downloaded is installed now
-/// (自動更新; the new version opens), then the update URL is asked.
+/// (自動更新; the new version opens), then the update URL is asked, and
+/// again every hour while the app stays open.
 pub fn start<R: Runtime>(app: AppHandle<R>, st: AppState) {
     let Some(u) = app.try_state::<Updates>() else { return };
     u.initialize_auto(&st);
@@ -353,6 +397,12 @@ pub fn start<R: Runtime>(app: AppHandle<R>, st: AppState) {
             restore(&app, &st, &u);
         }
         let _ = check(&app, &st).await;
+        loop {
+            tokio::time::sleep(CHECK_TICK).await;
+            if u.due(&st, Instant::now()) {
+                let _ = check(&app, &st).await;
+            }
+        }
     });
 }
 
@@ -397,7 +447,9 @@ async fn check_with(u: &Updates, st: &AppState, fetch: impl std::future::Future<
         s.checking = true;
         s.error = None;
     });
-    match fetch.await {
+    let answer = fetch.await;
+    *u.checked.lock().unwrap() = Some(Instant::now());
+    match answer {
         Ok(Some(update)) => {
             let a = Available::from(&update);
             let mut cached = u.ready.lock().unwrap();
@@ -507,7 +559,8 @@ fn spawn_download<R: Runtime>(app: AppHandle<R>, st: AppState) {
     tauri::async_runtime::spawn(async move {
         let u = app.state::<Updates>();
         let _operation = u.operation.lock().await;
-        if auto(&st) {
+        let Some(signature) = u.found.lock().unwrap().as_ref().map(|f| f.signature.clone()) else { return };
+        if auto(&st) && u.count_download(&signature) {
             let _ = download(&app, &st).await;
         }
     });
@@ -552,6 +605,7 @@ pub fn update_status(app: AppHandle) -> Status {
 /// 設定 →「檢查更新」.
 #[tauri::command]
 pub async fn update_check(app: AppHandle, state: tauri::State<'_, AppState>) -> R<Option<Available>> {
+    app.state::<Updates>().allow_downloads();
     check(&app, &state).await
 }
 
@@ -581,6 +635,9 @@ pub fn set_auto_update(app: AppHandle, state: tauri::State<AppState>, enabled: b
         s.auto = enabled;
         s.downloaded = cached.is_some();
     });
+    if enabled {
+        u.allow_downloads();
+    }
     if enabled && cached.is_none() && u.found.lock().unwrap().is_some() {
         spawn_download(app.clone(), (*state).clone());
     }
@@ -644,6 +701,35 @@ mod tests {
         assert!(matches!(check.as_mut().poll(&mut cx), std::task::Poll::Ready(Ok(None))));
         assert!(!u.status().downloaded);
         assert!(!u.dir.join(PACKAGE).exists());
+    }
+
+    #[test]
+    fn asks_again_an_hour_after_the_last_check_but_not_during_a_play() {
+        let (tmp, st, a, _) = app_with_a_play(40.0);
+        let u = Updates::new(tmp.path().join("updates"), "1", true);
+        // a check that failed counts too: the next one is an hour later
+        assert!(tauri::async_runtime::block_on(check_with(&u, &st, async { Err("offline".into()) })).is_err());
+        let checked = u.checked.lock().unwrap().unwrap();
+        assert!(!u.due(&st, checked + CHECK_EVERY), "something plays");
+        end(&st, &a, Cause::Player(Ok(progress(50.0)))).unwrap();
+        assert!(!u.due(&st, checked + CHECK_EVERY - Duration::from_secs(1)));
+        assert!(u.due(&st, checked + CHECK_EVERY));
+    }
+
+    #[test]
+    fn a_release_that_keeps_failing_is_not_downloaded_every_hour() {
+        let u = Updates::new(PathBuf::new(), "1", true);
+        for _ in 0..MAX_DOWNLOADS {
+            assert!(u.count_download("first"));
+        }
+        assert!(!u.count_download("first"));
+        assert!(u.count_download("replacement"), "another release starts its own count");
+        for _ in 1..MAX_DOWNLOADS {
+            assert!(u.count_download("replacement"));
+        }
+        assert!(!u.count_download("replacement"));
+        u.allow_downloads();
+        assert!(u.count_download("replacement"));
     }
 
     #[test]
