@@ -17,7 +17,7 @@ For a quick first pass on Tauri configuration, command guards, NSIS or release w
 run `cargo test --locked -p desktop-checks`. It runs the app's `config_tests` and `installer_tests`
 without building Tauri. Keep the full desktop checks for app behavior and embedded resources.
 
-Stage new Rust files first. Set `$crate` to each affected crate (`anime-core`, `anime-bt` or `anime-desktop`).
+Stage new Rust files first. Set `$crate` to each affected crate (`anime-core`, `anime-bt`, `aniwhale-mpv` with `--all-features`, or `anime-desktop`).
 
 ```powershell
 git fetch origin main

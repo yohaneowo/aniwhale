@@ -39,9 +39,6 @@
 //! The signed URL and the cookie never leave memory: errors are fixed
 //! words, Debug output hides them.
 
-use crate::danmaku::site::USER_AGENT;
-use crate::member::theater::Plan;
-use rand::RngCore;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -74,13 +71,28 @@ pub struct Media {
 }
 
 impl Media {
-    pub fn of(plan: &Plan) -> Media {
-        Media { url: plan.url().to_string(), cookie: plan.cookie(), size: plan.size, container: plan.container.clone() }
-    }
-
-    /// For tests of other modules: a media at `url` with `cookie`.
+    /// The file at `url`, asked for with `cookie`; `size` in bytes.
     pub fn new(url: &str, cookie: &str, size: u64, container: &str) -> Media {
         Media { url: url.into(), cookie: cookie.into(), size, container: container.into() }
+    }
+
+    /// [`Media::new`] for a file whose size only the edge knows: asks for its
+    /// first byte.
+    pub fn probe(upstream: &dyn Upstream, url: &str, cookie: &str, container: &str) -> anyhow::Result<Media> {
+        let Ok(a) = upstream.get(url, cookie, 0, 0) else { anyhow::bail!("連不上放映廳") };
+        if a.status != 206 {
+            anyhow::bail!("放映廳拒絕了這次播放的影片請求（{}）", a.status);
+        }
+        let size = match a.content_range.as_deref().and_then(content_range) {
+            Some((0, 0, size)) if size > 0 && a.content_length.is_none_or(|n| n == 1) => size,
+            _ => anyhow::bail!("放映廳的回應不正確"),
+        };
+        // that one byte and nothing after it, as for every piece
+        let mut body = vec![];
+        if a.body.take(2).read_to_end(&mut body).is_err() || body.len() != 1 {
+            anyhow::bail!("放映廳的回應不正確");
+        }
+        Ok(Media::new(url, cookie, size, container))
     }
 }
 
@@ -111,19 +123,26 @@ pub trait Upstream: Send + Sync {
 /// The real edge, over ureq: no redirects, 15 s to connect, 30 s per read.
 pub struct UreqUpstream {
     agent: ureq::Agent,
+    user_agent: String,
+    origin: Option<String>,
 }
 
-impl Default for UreqUpstream {
-    fn default() -> Self {
+impl UreqUpstream {
+    /// `origin`: the site the grant was given to, when the edge checks it.
+    pub fn new(user_agent: &str, origin: Option<&str>) -> UreqUpstream {
         let agent =
             ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout_read(Duration::from_secs(30)).timeout_write(Duration::from_secs(30)).redirects(0).build();
-        UreqUpstream { agent }
+        UreqUpstream { agent, user_agent: user_agent.into(), origin: origin.map(String::from) }
     }
 }
 
 impl Upstream for UreqUpstream {
     fn get(&self, url: &str, cookie: &str, start: u64, end: u64) -> Result<UpstreamAnswer, UpstreamDown> {
-        let req = self.agent.get(url).set("Cookie", cookie).set("Range", &format!("bytes={start}-{end}")).set("User-Agent", USER_AGENT).set("Accept-Encoding", "identity");
+        let mut req =
+            self.agent.get(url).set("Cookie", cookie).set("Range", &format!("bytes={start}-{end}")).set("User-Agent", &self.user_agent).set("Accept-Encoding", "identity");
+        if let Some(origin) = &self.origin {
+            req = req.set("Origin", origin);
+        }
         let resp = match req.call() {
             Ok(r) => r,
             Err(ureq::Error::Status(_, r)) => r,
@@ -224,28 +243,26 @@ impl std::fmt::Debug for TheaterProxy {
     }
 }
 
-fn random_token() -> String {
-    let mut b = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut b);
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
 impl TheaterProxy {
     /// Serve `media` on 127.0.0.1:<random port>. `current` is asked before
     /// every upstream request (false: the play stops, `IdentityChanged`);
-    /// `on_stop` hears the first reason the proxy stopped, once.
+    /// `on_stop` hears the first reason the proxy stopped, once. An empty
+    /// file is refused (`InvalidInput`): it has no byte to ask for.
     pub fn start(
         media: Media,
         upstream: Arc<dyn Upstream>,
         current: impl Fn() -> bool + Send + Sync + 'static,
         on_stop: impl Fn(ProxyStop) + Send + Sync + 'static,
     ) -> std::io::Result<TheaterProxy> {
+        if media.size == 0 {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
         let inner = Arc::new(Inner {
             media,
             upstream,
-            token: random_token(),
+            token: crate::random_hex(32),
             port,
             current: Box::new(current),
             on_stop: Box::new(on_stop),
@@ -869,6 +886,27 @@ mod tests {
         stops: Arc<Mutex<Vec<ProxyStop>>>,
     }
 
+    #[test]
+    fn a_size_only_the_edge_knows_is_asked_for() {
+        let fake = Fake::new(1234, 64);
+        let media = Media::probe(fake.as_ref(), URL, COOKIE, "mkv").unwrap();
+        assert_eq!((media.size, media.container.as_str()), (1234, "mkv"));
+        assert_eq!(fake.asked.lock().unwrap().as_slice(), [(URL.to_string(), COOKIE.to_string(), 0, 0)]);
+        fake.set(Mode::NoLength);
+        assert!(Media::probe(fake.as_ref(), URL, COOKIE, "mkv").is_ok());
+        for mode in [Mode::Status(403), Mode::NoRange, Mode::Garbled, Mode::LengthOff, Mode::Short, Mode::Long] {
+            fake.set(mode);
+            let e = Media::probe(fake.as_ref(), URL, COOKIE, "mkv").unwrap_err().to_string();
+            assert!(!e.contains("SECRET"), "{e}");
+        }
+    }
+
+    #[test]
+    fn an_empty_file_is_not_served() {
+        let e = TheaterProxy::start(Media::new(URL, COOKIE, 0, "mkv"), Fake::new(0, 1), || true, |_| {}).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
     fn start(fake: &Arc<Fake>, current: impl Fn() -> bool + Send + Sync + 'static) -> Play {
         let stops = Arc::new(Mutex::new(vec![]));
         let s = stops.clone();
@@ -1371,7 +1409,7 @@ mod tests {
             format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{other}/Videos/x/stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
             "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-14/100\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".into(),
         ]);
-        let up = UreqUpstream::default();
+        let up = UreqUpstream::new("test/1", Some("https://studio.example"));
         let url = format!("http://127.0.0.1:{port}/Videos/0123456789abcdef0123456789abcdef/stream.mkv?ApiKey=SECRETAPIKEY&yo=SECRETLINK");
         let a = up.get(&url, COOKIE, 0, 9).ok().unwrap();
         assert_eq!(a.status, 302);
@@ -1386,7 +1424,7 @@ mod tests {
         let heads = heads.lock().unwrap().clone();
         assert!(heads[0].contains(&format!("Cookie: {COOKIE}")) && heads[0].contains("Range: bytes=0-9"), "{}", heads[0]);
         assert!(heads[1].contains("Range: bytes=10-14"));
-        assert!(heads.iter().all(|h| h.contains("User-Agent: anime-desktop/")));
+        assert!(heads.iter().all(|h| h.contains("User-Agent: test/1") && h.contains("Origin: https://studio.example")));
 
         // nobody there: a bare UpstreamDown, nothing of the URL
         let gone = format!("http://127.0.0.1:{port}/Videos/x/stream?ApiKey=SECRETAPIKEY");
@@ -1397,7 +1435,7 @@ mod tests {
     fn d3_a_redirect_from_the_edge_stops_the_play_through_the_real_upstream() {
         let (port, _heads, t) = stand_in(vec!["HTTP/1.1 302 Found\r\nLocation: https://evil.example/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()]);
         let url = format!("http://127.0.0.1:{port}/Videos/0123456789abcdef0123456789abcdef/stream");
-        let proxy = TheaterProxy::start(Media::new(&url, COOKIE, 100, "mp4"), Arc::new(UreqUpstream::default()), || true, |_| {}).unwrap();
+        let proxy = TheaterProxy::start(Media::new(&url, COOKIE, 100, "mp4"), Arc::new(UreqUpstream::new("test", None)), || true, |_| {}).unwrap();
         let (h, _) = get(&proxy, "");
         assert!(!h.starts_with("HTTP/1.1 2"), "{h}");
         assert!(wait(|| proxy.stopped().is_some()));

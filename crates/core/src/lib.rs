@@ -18,7 +18,6 @@ pub mod member;
 pub mod model;
 pub mod origin;
 pub mod parse;
-pub mod player;
 pub mod secrets;
 pub mod sources;
 pub mod stats;
@@ -27,3 +26,5 @@ pub mod sync;
 pub mod tables;
 pub mod trakt;
 pub mod watch;
+
+pub use aniwhale_mpv::player;

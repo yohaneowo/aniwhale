@@ -2,7 +2,7 @@
 //! and delayed HTTP responses. No window opens. The database, watch and
 //! player unit tests live in `anime-core`.
 
-use crate::embed::tests::Recorder;
+use crate::embed::testing::Recorder;
 use crate::media_cmds;
 use crate::osc_tests::Events;
 use crate::plays;

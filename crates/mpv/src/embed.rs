@@ -1,7 +1,7 @@
 //! The player inside the app's window.
 //!
 //! The app makes one child window of its main window (the *host*), black,
-//! and mpv is started with `--wid` on it ([`anime_core::player::PlayRequest::wid`]):
+//! and mpv is started with `--wid` on it ([`crate::player::PlayRequest::wid`]):
 //! mpv's own window becomes a child of the host and fills it, so the video,
 //! mpv's OSC and the danmaku (libass) are drawn by mpv as before, only
 //! inside the app. The web view says where the video area is on the page
@@ -11,7 +11,7 @@
 //! plays, or the page has no video area) it is hidden.
 //!
 //! Full screen: mpv's own `fullscreen` does nothing to an embedded window,
-//! so the app follows the property instead ([`anime_core::player::Progress::fullscreen`]):
+//! so the app follows the property instead ([`crate::player::Progress::fullscreen`]):
 //! mpv's OSC button, its `f` key and a double-click flip the property, the
 //! app puts its window into full screen (the display the window is on) and
 //! the page lets the video area cover everything; `ESC` in mpv flips it
@@ -79,7 +79,8 @@ impl View {
         true
     }
 
-    fn device(&self, scale: f64) -> Option<DeviceRect> {
+    /// Where the host goes now, for a window at `scale`; `None`: hide it.
+    pub fn device(&self, scale: f64) -> Option<DeviceRect> {
         self.current().and_then(|r| to_device(r, scale))
     }
 }
@@ -174,7 +175,7 @@ impl Embed {
 }
 
 /// The real host: a black child window of the main window (Win32).
-#[cfg(windows)]
+#[cfg(all(windows, feature = "tauri"))]
 pub mod win {
     use super::{Host, View};
     use tauri::{AppHandle, Manager};
@@ -307,8 +308,8 @@ pub mod win {
     }
 }
 
-#[cfg(test)]
-pub mod tests {
+#[cfg(any(test, feature = "testing"))]
+pub mod testing {
     use super::*;
 
     /// A host that records what it was asked (tests).
@@ -344,6 +345,12 @@ pub mod tests {
             *self.focused.lock().unwrap() += 1;
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::Recorder;
+    use super::*;
 
     /// CSS → device pixels: edges rounded on their own; nothing for an
     /// empty area or a bad scale.
