@@ -63,9 +63,10 @@
 
 pub mod login;
 pub mod theater;
-pub mod theater_proxy;
 pub mod theater_rows;
 pub mod watch;
+
+pub use aniwhale_mpv::proxy as theater_proxy;
 
 use crate::danmaku::site::{self, USER_AGENT};
 use crate::http::{Http, Method, Request, Response};

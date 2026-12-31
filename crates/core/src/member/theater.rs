@@ -432,6 +432,10 @@ impl Plan {
     pub fn cookie(&self) -> String {
         format!("{}={}", self.cookie_name, self.media_key)
     }
+    /// What the local proxy serves.
+    pub fn media(&self) -> super::theater_proxy::Media {
+        super::theater_proxy::Media::new(&self.url, &self.cookie(), self.size, &self.container)
+    }
 }
 
 impl std::fmt::Debug for Plan {

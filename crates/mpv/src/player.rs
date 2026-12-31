@@ -3,7 +3,7 @@
 //!
 //! Phase 3a (owner 2026-11-29): mpv draws inside the app's window. The app
 //! makes a child window of its own ([`PlayRequest::wid`], see
-//! `src-tauri/src/embed.rs`) and mpv is started with `--wid` on it: mpv's
+//! [`crate::embed`]) and mpv is started with `--wid` on it: mpv's
 //! window is then a child of that one and fills it (mpv follows the size of
 //! the window it was given). mpv's own `fullscreen` cannot cover anything
 //! when it is embedded, so the app follows that property instead and makes
@@ -122,7 +122,7 @@ pub const OSC_SCRIPT: &str = "aniwhale";
 pub const NO_CONFIG_MSG: &str = "找不到 app 的播放控制列（mpv-config 資料夾），改用 mpv 內建控制列";
 
 pub fn pipe_name() -> String {
-    format!(r"\\.\pipe\anime-desktop-mpv-{}-{}", std::process::id(), crate::trakt::auth::random_token(6))
+    format!(r"\\.\pipe\anime-desktop-mpv-{}-{}", std::process::id(), crate::random_hex(6))
 }
 
 /// The command line (file always after `--` so a name starting with `-` is not an option).
@@ -1488,8 +1488,9 @@ mod tests {
             .unwrap();
         assert!(st.success());
         let ass = tmp.path().join("k.ass");
-        let cs = vec![crate::danmaku::Comment { time: 1.0, mode: crate::danmaku::Mode::Scroll, color: 0xffffff, text: "hello".into() }];
-        std::fs::write(&ass, crate::danmaku::ass::render(&cs, &Default::default()).ass).unwrap();
+        let script = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,48\n\n\
+                      [Events]\nFormat: Layer, Start, End, Style, Text\nDialogue: 0,0:00:01.00,0:00:09.00,Default,{\\move(1920,40,-200,40)}hello\n";
+        std::fs::write(&ass, script).unwrap();
         let req = PlayRequest {
             mpv,
             file: video,

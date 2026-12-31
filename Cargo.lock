@@ -77,6 +77,7 @@ dependencies = [
 name = "anime-core"
 version = "0.1.3"
 dependencies = [
+ "aniwhale-mpv",
  "anyhow",
  "base64 0.22.1",
  "chrono",
@@ -101,6 +102,7 @@ version = "0.1.3"
 dependencies = [
  "anime-bt",
  "anime-core",
+ "aniwhale-mpv",
  "anyhow",
  "chrono",
  "librqbit",
@@ -115,6 +117,21 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "aniwhale-mpv"
+version = "0.1.3"
+dependencies = [
+ "anyhow",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tempfile",
+ "ureq",
+ "url",
  "windows-sys 0.61.2",
 ]
 

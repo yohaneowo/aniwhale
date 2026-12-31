@@ -1,11 +1,11 @@
 //! Phase 3a (owner 2026-11-29): the player inside the app's window, the
 //! 正在播放 page's commands, and the seconds actually watched — through the
 //! app's own code with the stand-in mpv (`crate::testkit`) and a host that
-//! records what it is asked (`crate::embed::tests::Recorder`). Nothing
+//! records what it is asked (`crate::embed::testing::Recorder`). Nothing
 //! leaves the machine and no window opens.
 
 use crate::danmaku_recheck_tests::local_episode;
-use crate::embed::tests::Recorder;
+use crate::embed::testing::Recorder;
 use crate::embed::ViewRect;
 use crate::media_cmds;
 use crate::osc_tests::{episode_file, names, Events};

@@ -11,7 +11,6 @@ mod danmaku_recheck_tests;
 #[cfg(test)]
 mod danmaku_smooth_tests;
 mod downgrade;
-mod embed;
 #[cfg(test)]
 mod fix3_tests;
 #[cfg(test)]
@@ -50,6 +49,7 @@ mod theater;
 mod theater_tests;
 mod updates;
 
+use aniwhale_mpv::embed;
 use tauri::{Emitter, Manager};
 
 /// What the start says when it does not go on: the database message as it

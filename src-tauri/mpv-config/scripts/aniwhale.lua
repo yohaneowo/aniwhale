@@ -16,7 +16,7 @@
 -- Messages understood (script-message-to aniwhale …):
 --   aniwhale-state <json>       the app's state (see `apply_state`)
 --   aniwhale-show [seconds]     show the bar now (tests, screenshots)
---   aniwhale-menu <kind>        open a menu: speed | episodes | danmaku | upscale
+--   aniwhale-menu <kind>        open a menu: speed | episodes | danmaku | upscale | sub | audio
 -- Messages sent (script-message …, read by the app):
 --   aniwhale-ready              repeated every second until a state arrives
 --   aniwhale-next               play the next episode
@@ -125,6 +125,17 @@ local function alpha(a)
     return string.format("&H%02X&", clamp(math.floor(a + 0.5), 0, 255))
 end
 
+-- the first `n` characters
+local function utf8_cut(s, n)
+    local out, i = {}, 0
+    for c in s:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+        i = i + 1
+        if i > n then return table.concat(out) .. "…" end
+        out[i] = c
+    end
+    return s
+end
+
 -- ------------------------------------------------------------------ talking to the app
 
 local function tell(...)
@@ -166,6 +177,8 @@ end
 --   danmaku = { available=true, enabled=true, loaded=true, state="matched", shown=1234 },
 --   style = { opacity=0.8, font_size=48, scroll_secs=8, area=0.75 },
 --   upscale = "off",
+--   tracks = true,                                          (optional) menus for the file's own subtitle and audio tracks
+--   hide = { danmaku=true, mini=true, episodes=true },      (optional) buttons an app has no use for
 -- }
 local function apply_state(json)
     local v, err = utils.parse_json(json)
@@ -194,6 +207,10 @@ end
 
 local function style()
     return app().style or {}
+end
+
+local function hidden(id)
+    return type(app().hide) == "table" and app().hide[id] or false
 end
 
 -- ------------------------------------------------------------------ visibility
@@ -429,11 +446,46 @@ local function danmaku_menu(anchor)
     end)
 end
 
+-- the file's own tracks; mpv holds the choice
+local function tracks_menu(kind, anchor)
+    local prop = kind == "sub" and "sid" or "aid"
+    local items = {}
+    local function add(id, label, hint, active)
+        items[#items + 1] = {
+            label = label,
+            hint = hint,
+            active = active,
+            on = function()
+                mp.set_property(prop, id)
+                close_menu()
+            end,
+        }
+    end
+    local chosen = false
+    for _, t in ipairs(mp.get_property_native("track-list") or {}) do
+        if t.type == kind and not t.albumart then
+            local name = t.title or t.lang or string.format("第 %d 軌", t.id)
+            local hint = (t.codec or ""):upper():gsub("^HDMV_PGS_SUBTITLE$", "PGS"):gsub("^SUBRIP$", "SRT")
+            if t.title and t.lang then hint = t.lang .. " · " .. hint end
+            if t["demux-channel-count"] then hint = string.format("%s %d 聲道", hint, t["demux-channel-count"]) end
+            chosen = chosen or t.selected
+            add(tostring(t.id), utf8_cut(name, 16), hint, t.selected and true or false)
+        end
+    end
+    if #items == 0 then
+        items[1] = { label = kind == "sub" and "沒有字幕" or "沒有音軌", disabled = true }
+    elseif kind == "sub" then
+        add("no", "關閉字幕", nil, not chosen)
+    end
+    open_menu(kind, anchor, kind == "sub" and "字幕" or "音軌", items)
+end
+
 local function open_menu_kind(kind)
     if kind == "speed" then speed_menu("speed")
     elseif kind == "episodes" then episodes_menu("episodes")
     elseif kind == "danmaku" then danmaku_menu("danmaku_settings")
     elseif kind == "upscale" then upscale_menu("upscale")
+    elseif kind == "sub" or kind == "audio" then tracks_menu(kind, kind)
     end
 end
 
@@ -470,6 +522,8 @@ local ACTIONS = {
     danmaku_settings = function() toggle_menu("danmaku") end,
     upscale = function() toggle_menu("upscale") end,
     speed = function() toggle_menu("speed") end,
+    sub = function() toggle_menu("sub") end,
+    audio = function() toggle_menu("audio") end,
     mini = function()
         mp.set_property_bool("fullscreen", false)
         tell("aniwhale-mini")
@@ -508,6 +562,8 @@ local function tooltip_of(id)
         return "超分辨率"
     end
     if id == "speed" then return "倍速" end
+    if id == "sub" then return "字幕" end
+    if id == "audio" then return "音軌" end
     if id == "mini" then return "小窗（回到書架，影片在右下角繼續播）" end
     if id == "episodes" then return "選集" end
     if id == "fullscreen" then return state.fullscreen and "離開全螢幕（f）" or "全螢幕（f）" end
@@ -788,7 +844,7 @@ local function render_menu(ass)
     if not m then return end
     local s = state.scale
     local row_h = 34 * s
-    local width = (m.kind == "danmaku" and 260 or (m.kind == "episodes" and 220 or 230)) * s
+    local width = (m.kind == "danmaku" and 260 or (m.kind == "episodes" and 220 or ((m.kind == "sub" or m.kind == "audio") and 360 or 230))) * s
     local pad = 6 * s
     local title_h = 30 * s
     -- above the anchor button, kept inside the window
@@ -872,28 +928,34 @@ local function render_full(ass, W, H, s)
     -- middle: danmaku on/off, danmaku settings; the place of the "send" box stays empty
     local mid = (x0 + x1) / 2
     local d = danmaku()
-    add_button("danmaku", mid - 60 * s, row_y, half, half, function(b)
-        local name = (d.enabled and d.available) and "danmaku_on" or "danmaku_off"
-        local al = button_alpha("danmaku", d.available)
-        if d.enabled and d.available and not d.loaded then al = math.max(al, 0x70) end
-        draw_icon(ass, name, b.cx, b.cy, icon, (d.enabled and d.loaded) and opts.accent or "FFFFFF", al)
-    end)
-    add_button("danmaku_settings", mid - 20 * s, row_y, half, half, function(b)
-        draw_icon(ass, "danmaku_settings", b.cx, b.cy, icon, "FFFFFF", button_alpha("danmaku_settings", true))
-    end)
+    if not hidden("danmaku") then
+        add_button("danmaku", mid - 60 * s, row_y, half, half, function(b)
+            local name = (d.enabled and d.available) and "danmaku_on" or "danmaku_off"
+            local al = button_alpha("danmaku", d.available)
+            if d.enabled and d.available and not d.loaded then al = math.max(al, 0x70) end
+            draw_icon(ass, name, b.cx, b.cy, icon, (d.enabled and d.loaded) and opts.accent or "FFFFFF", al)
+        end)
+        add_button("danmaku_settings", mid - 20 * s, row_y, half, half, function(b)
+            draw_icon(ass, "danmaku_settings", b.cx, b.cy, icon, "FFFFFF", button_alpha("danmaku_settings", true))
+        end)
+    end
     -- right: 超分辨率, 倍速, 小窗, 選集, 全螢幕
     local rx = x1 - 28 * s
     add_button("fullscreen", rx, row_y, half, half, function(b)
         draw_icon(ass, state.fullscreen and "unfullscreen" or "fullscreen", b.cx, b.cy, icon, "FFFFFF", button_alpha("fullscreen", true))
     end)
-    rx = rx - 40 * s
-    add_button("episodes", rx, row_y, half, half, function(b)
-        draw_icon(ass, "episodes", b.cx, b.cy, icon, state.menu and state.menu.kind == "episodes" and opts.accent or "FFFFFF", button_alpha("episodes", true))
-    end)
-    rx = rx - 40 * s
-    add_button("mini", rx, row_y, half, half, function(b)
-        draw_icon(ass, "mini", b.cx, b.cy, icon, "FFFFFF", button_alpha("mini", true))
-    end)
+    if not hidden("episodes") then
+        rx = rx - 40 * s
+        add_button("episodes", rx, row_y, half, half, function(b)
+            draw_icon(ass, "episodes", b.cx, b.cy, icon, state.menu and state.menu.kind == "episodes" and opts.accent or "FFFFFF", button_alpha("episodes", true))
+        end)
+    end
+    if not hidden("mini") then
+        rx = rx - 40 * s
+        add_button("mini", rx, row_y, half, half, function(b)
+            draw_icon(ass, "mini", b.cx, b.cy, icon, "FFFFFF", button_alpha("mini", true))
+        end)
+    end
     rx = rx - 44 * s
     local speed_label = math.abs(state.speed - 1) < 0.001 and "倍速" or string.format("%g×", state.speed)
     add_button("speed", rx, row_y, 22 * s, half, function(b)
@@ -907,6 +969,16 @@ local function render_full(ass, W, H, s)
         text(ass, b.cx, b.cy, 5, 13 * s, "超分辨率", on and opts.accent or "FFFFFF", button_alpha("upscale", true))
         if cur ~= "off" then shape(ass, circle(b.cx + 30 * s, b.cy - 7 * s, 2.2 * s), opts.accent, 0) end
     end)
+    if a.tracks then
+        rx = rx - 18 * s
+        for _, t in ipairs({ { "audio", "音軌" }, { "sub", "字幕" } }) do
+            local id, label = t[1], t[2]
+            rx = rx - 46 * s
+            add_button(id, rx, row_y, 20 * s, half, function(b)
+                text(ass, b.cx, b.cy, 5, 13 * s, label, state.menu and state.menu.kind == id and opts.accent or "FFFFFF", button_alpha(id, true))
+            end)
+        end
+    end
     -- the tooltip of the hovered button
     if state.hover and not state.menu then
         for _, b in ipairs(state.buttons) do

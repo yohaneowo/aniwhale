@@ -35,8 +35,9 @@ cd src-tauri && cargo tauri dev
 
 | 位置 | 內容 |
 |---|---|
-| `crates/core` | 核心，不依賴 Tauri：資料庫、Trakt 讀寫、作品對照、發佈標題解析、來源搜尋、彈幕、mpv |
+| `crates/core` | 核心，不依賴 Tauri：資料庫、Trakt 讀寫、作品對照、發佈標題解析、來源搜尋、彈幕 |
 | `crates/bt` | BT 下載與上傳上限 |
+| `crates/mpv` | mpv 播放：行程與 IPC、app 視窗內的子視窗、本機串流代理、控制列檔案。Yohaneowo Studio 以固定 commit 引用同一份 |
 | `src-tauri` | 桌面外殼：命令、播放視窗、更新、安裝程式 |
 | `web` | 介面：React 19、Tailwind 4 |
 | `third_party` | 修改過的 librqbit |

@@ -968,8 +968,8 @@ fn d4_the_apps_folder_never_holds_the_link_the_cookie_the_token_or_the_key() {
 // ── review 1: H1, H2, H4 — the generation (§7.5) ──────────────────────────────────────────────────
 
 /// The app with a video area (the host records what it is asked).
-fn with_host(w: &World) -> Arc<crate::embed::tests::Recorder> {
-    let host = crate::embed::tests::Recorder::at(1.0);
+fn with_host(w: &World) -> Arc<crate::embed::testing::Recorder> {
+    let host = crate::embed::testing::Recorder::at(1.0);
     w.st.embed.attach(Box::new(host.clone()));
     host
 }

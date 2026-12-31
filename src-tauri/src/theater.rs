@@ -44,7 +44,7 @@ use anime_core::db::Db;
 use anime_core::gate;
 use anime_core::journal::PlayKind;
 use anime_core::member::theater::{self as core_theater, theater_error_of, Ack, Detail, Item, Plan, Played, SearchHit, Status, TheaterClient};
-use anime_core::member::theater_proxy::{Media, ProxyStop, TheaterProxy, Upstream, UreqUpstream};
+use anime_core::member::theater_proxy::{ProxyStop, TheaterProxy, Upstream, UreqUpstream};
 use anime_core::member::theater_rows as rows;
 use anime_core::player::{self, PlayRequest, Progress};
 use anyhow::{anyhow, Context, Result};
@@ -449,7 +449,7 @@ impl TheaterState {
     }
 
     fn upstream(&self) -> Arc<dyn Upstream> {
-        self.upstream.get_or_init(|| Arc::new(UreqUpstream::default())).clone()
+        self.upstream.get_or_init(|| Arc::new(UreqUpstream::new(anime_core::danmaku::site::USER_AGENT, None))).clone()
     }
 
     /// Tests: the edge is a stand-in (nothing leaves the machine).
@@ -1636,7 +1636,7 @@ fn start(st: &AppState, db: &Db, job: &Arc<Job>, args: &PlayArgs, key: Key, mpv:
     let weak: Weak<Job> = Arc::downgrade(job);
     let w2 = weak.clone();
     let proxy = TheaterProxy::start(
-        Media::of(&job.plan),
+        job.plan.media(),
         st.theater.upstream(),
         move || weak.upgrade().is_some_and(|j| j.current(&theater)),
         move |why| {

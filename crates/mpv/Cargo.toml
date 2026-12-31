@@ -1,0 +1,33 @@
+[package]
+name = "aniwhale-mpv"
+description = "mpv inside a Tauri window: the process and its IPC, the child window it draws into, the local stream proxy and the control bar. Shared with other desktop apps."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# the child window in a Tauri app's main window (`embed::win`)
+tauri = ["dep:tauri", "windows-sys/Win32_Graphics_Gdi", "windows-sys/Win32_System_LibraryLoader", "windows-sys/Win32_UI_WindowsAndMessaging"]
+# the control bar, key bindings and shaders inside the program (`config`)
+config = []
+# the recording window for other crates' tests (`embed::testing`)
+testing = []
+
+[dependencies]
+anyhow = "1"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [], optional = true }
+ureq = "2"
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
+
+[dev-dependencies]
+tempfile = "3"

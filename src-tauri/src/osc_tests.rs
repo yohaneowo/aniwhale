@@ -6,7 +6,7 @@
 
 use crate::danmaku_fix_tests::{use_proxy, Proxy};
 use crate::danmaku_recheck_tests::{local_episode, wait_loaded};
-use crate::embed::tests::Recorder;
+use crate::embed::testing::Recorder;
 use crate::media_cmds;
 use crate::osc;
 use crate::plays;
@@ -205,6 +205,42 @@ for _, width in ipairs({636, 1199, 1200}) do
     state.render()
     assert((#state.buttons == 1) == (width < 1200), "wrong layout at " .. width)
 end
+
+local function ids()
+    state.render()
+    local out = {}
+    for _, b in ipairs(state.buttons) do out[#out + 1] = b.id end
+    table.sort(out)
+    return table.concat(out, " ")
+end
+assert(ids() == "danmaku danmaku_settings episodes fullscreen mini next play speed upscale", ids())
+-- another app's bar: the file's tracks, and none of the buttons it has no use for
+apply_state('{"tracks":true,"hide":{"danmaku":true,"mini":true,"episodes":true}}')
+assert(ids() == "audio fullscreen next play speed sub upscale", ids())
+local tracks, chosen = {}, nil
+local get_native, set_property = mp.get_property_native, mp.set_property
+mp.get_property_native = function(p) if p == "track-list" then return tracks end return get_native(p) end
+mp.set_property = function(p, v) chosen = p .. "=" .. v end
+ACTIONS.audio()
+assert(#state.menu.items == 1 and state.menu.items[1].disabled)
+close_menu()
+tracks = {
+    { type = "audio", id = 1, lang = "ja", codec = "truehd", ["demux-channel-count"] = 8, selected = true },
+    { type = "sub", id = 1, title = "繁體中文", lang = "zh", codec = "hdmv_pgs_subtitle" },
+    { type = "sub", id = 2, codec = "ass", selected = true },
+}
+ACTIONS.audio()
+assert(state.menu.items[1].hint == "TRUEHD 8 聲道" and state.menu.items[1].active)
+ACTIONS.sub()
+state.render()
+assert(state.menu.items[1].hint == "zh · PGS" and state.menu.items[2].active and not state.menu.items[3].active)
+menu_pick(1)
+assert(chosen == "sid=1" and not state.menu)
+ACTIONS.sub()
+menu_pick(3)
+assert(chosen == "sid=no")
+mp.get_property_native, mp.set_property = get_native, set_property
+state.app = nil
 
 local sent
 mp.commandv = function(cmd, name) if cmd == "script-message" then sent = name end end
