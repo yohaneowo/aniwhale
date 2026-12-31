@@ -239,6 +239,16 @@ assert(chosen == "sid=1" and not state.menu)
 ACTIONS.sub()
 menu_pick(3)
 assert(chosen == "sid=no")
+-- two subtitles at once: only the main one is `sid`
+tracks[2].selected, tracks[2]["main-selection"] = true, 1
+tracks[3]["main-selection"] = 0
+ACTIONS.sub()
+assert(not state.menu.items[1].active and state.menu.items[2].active and not state.menu.items[3].active)
+close_menu()
+tracks[3].selected, tracks[3]["main-selection"] = false, nil
+ACTIONS.sub()
+assert(not state.menu.items[1].active and not state.menu.items[2].active and state.menu.items[3].active)
+close_menu()
 mp.get_property_native, mp.set_property = get_native, set_property
 state.app = nil
 

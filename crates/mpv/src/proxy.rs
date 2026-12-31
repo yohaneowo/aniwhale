@@ -83,10 +83,16 @@ impl Media {
         if a.status != 206 {
             anyhow::bail!("放映廳拒絕了這次播放的影片請求（{}）", a.status);
         }
-        match a.content_range.as_deref().and_then(content_range) {
-            Some((0, 0, size)) if size > 0 => Ok(Media::new(url, cookie, size, container)),
+        let size = match a.content_range.as_deref().and_then(content_range) {
+            Some((0, 0, size)) if size > 0 && a.content_length.is_none_or(|n| n == 1) => size,
             _ => anyhow::bail!("放映廳的回應不正確"),
+        };
+        // that one byte and nothing after it, as for every piece
+        let mut body = vec![];
+        if a.body.take(2).read_to_end(&mut body).is_err() || body.len() != 1 {
+            anyhow::bail!("放映廳的回應不正確");
         }
+        Ok(Media::new(url, cookie, size, container))
     }
 }
 
@@ -240,13 +246,17 @@ impl std::fmt::Debug for TheaterProxy {
 impl TheaterProxy {
     /// Serve `media` on 127.0.0.1:<random port>. `current` is asked before
     /// every upstream request (false: the play stops, `IdentityChanged`);
-    /// `on_stop` hears the first reason the proxy stopped, once.
+    /// `on_stop` hears the first reason the proxy stopped, once. An empty
+    /// file is refused (`InvalidInput`): it has no byte to ask for.
     pub fn start(
         media: Media,
         upstream: Arc<dyn Upstream>,
         current: impl Fn() -> bool + Send + Sync + 'static,
         on_stop: impl Fn(ProxyStop) + Send + Sync + 'static,
     ) -> std::io::Result<TheaterProxy> {
+        if media.size == 0 {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
         let inner = Arc::new(Inner {
@@ -882,11 +892,19 @@ mod tests {
         let media = Media::probe(fake.as_ref(), URL, COOKIE, "mkv").unwrap();
         assert_eq!((media.size, media.container.as_str()), (1234, "mkv"));
         assert_eq!(fake.asked.lock().unwrap().as_slice(), [(URL.to_string(), COOKIE.to_string(), 0, 0)]);
-        for mode in [Mode::Status(403), Mode::NoRange, Mode::Garbled] {
+        fake.set(Mode::NoLength);
+        assert!(Media::probe(fake.as_ref(), URL, COOKIE, "mkv").is_ok());
+        for mode in [Mode::Status(403), Mode::NoRange, Mode::Garbled, Mode::LengthOff, Mode::Short, Mode::Long] {
             fake.set(mode);
             let e = Media::probe(fake.as_ref(), URL, COOKIE, "mkv").unwrap_err().to_string();
             assert!(!e.contains("SECRET"), "{e}");
         }
+    }
+
+    #[test]
+    fn an_empty_file_is_not_served() {
+        let e = TheaterProxy::start(Media::new(URL, COOKIE, 0, "mkv"), Fake::new(0, 1), || true, |_| {}).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     fn start(fake: &Arc<Fake>, current: impl Fn() -> bool + Send + Sync + 'static) -> Play {

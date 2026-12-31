@@ -79,7 +79,8 @@ impl View {
         true
     }
 
-    fn device(&self, scale: f64) -> Option<DeviceRect> {
+    /// Where the host goes now, for a window at `scale`; `None`: hide it.
+    pub fn device(&self, scale: f64) -> Option<DeviceRect> {
         self.current().and_then(|r| to_device(r, scale))
     }
 }

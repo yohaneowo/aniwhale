@@ -468,8 +468,10 @@ local function tracks_menu(kind, anchor)
             local hint = (t.codec or ""):upper():gsub("^HDMV_PGS_SUBTITLE$", "PGS"):gsub("^SUBRIP$", "SRT")
             if t.title and t.lang then hint = t.lang .. " · " .. hint end
             if t["demux-channel-count"] then hint = string.format("%s %d 聲道", hint, t["demux-channel-count"]) end
-            chosen = chosen or t.selected
-            add(tostring(t.id), utf8_cut(name, 16), hint, t.selected and true or false)
+            -- a second subtitle is selected too, but `sid` does not hold it
+            local active = t.selected and (t["main-selection"] or 0) == 0 or false
+            chosen = chosen or active
+            add(tostring(t.id), utf8_cut(name, 16), hint, active)
         end
     end
     if #items == 0 then
