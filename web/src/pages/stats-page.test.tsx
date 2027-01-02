@@ -62,6 +62,7 @@ beforeEach(() => {
       return new Promise<T>((resolve, reject) => dashboards.push({ range: args?.range as StatsRange, scope: args?.scope as StatsScope, resolve: resolve as HeldView["resolve"], reject }));
     }
     if (cmd === "stats_refresh") return new Promise<T>((resolve) => refreshes.push({ force: args?.force as boolean, resolve: resolve as HeldRefresh["resolve"] }));
+    if (cmd === "member_statistics") return Promise.resolve(null as T); // not a member: the board alone
     return Promise.reject(new Error(`unexpected command ${cmd}`));
   });
 });

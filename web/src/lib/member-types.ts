@@ -146,6 +146,36 @@ export type MemberCalendar = {
   error: string | null;
 };
 
+/** The anime part of the website's 觀影統計, as admin adds it up (crates/core member/statistics.rs). */
+export type AnimeStatistics = {
+  /** series watched */
+  watched: number;
+  episodes: number;
+  rated: number;
+  mean: number | null;
+  /** ratings 1 to 10 */
+  distribution: number[];
+  /** the series with both a rating and a score on Bangumi; above: rated higher than Bangumi */
+  compared: { count: number; mine: number; bangumi: number; above: number } | null;
+  /** biggest first, adding up to 1; AniList's English names, null is 其他 */
+  genres: { name: string | null; share: number }[];
+  /** 0 to 100; null when there is nothing to measure it with */
+  style: Record<"bite" | "fresh" | "volume" | "depth" | "diversity", number | null>;
+  favourites: { role: string; name: string; average: number; count: number }[];
+};
+
+export type MemberStatistics = {
+  /** null: the website has not added anything up yet */
+  synced_at: string | null;
+  syncing: boolean;
+  /** null: no anime on the account */
+  anime: AnimeStatistics | null;
+  /** older than an hour: worth asking again */
+  stale: boolean;
+  /** the website could not be asked; these are the numbers kept */
+  error: string | null;
+};
+
 export type MemberStatus = {
   site_base: string;
   admin_base: string | null;

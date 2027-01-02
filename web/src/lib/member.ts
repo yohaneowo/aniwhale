@@ -1,5 +1,5 @@
 import { invokeCommand as call } from "@/lib/api";
-import type { DrawFilters, Flush, MemberCalendar, MemberQueue, MemberStatus, PickCard, PicksView, Quota } from "@/lib/member-types";
+import type { DrawFilters, Flush, MemberCalendar, MemberQueue, MemberStatistics, MemberStatus, PickCard, PicksView, Quota } from "@/lib/member-types";
 
 // Member mode (phase 3c). None of these commands writes Trakt: member_draw spends one of the
 // website's shared daily picks (admin's rules, may grant owo there); member_login keeps the
@@ -17,6 +17,8 @@ export const memberApi = {
   logout: () => call<MemberStatus>("member_logout"),
   setAdminBase: (base: string) => call<MemberStatus>("member_set_admin_base", { base }),
   calendar: (start: string | null, days: number, refresh = false) => call<MemberCalendar>("member_calendar", { start, days, lang: "zh", refresh }),
+  // null: not a confirmed member, or this site has no statistics for the app
+  statistics: (refresh = false) => call<MemberStatistics | null>("member_statistics", { refresh }),
   picks: () => call<PicksView>("member_picks"),
   draw: (filters: DrawFilters) => call<PickCard>("member_draw", { filters }),
   watchQueue: () => call<MemberQueue>("member_watch_queue"),

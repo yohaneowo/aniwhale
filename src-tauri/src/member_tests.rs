@@ -117,6 +117,10 @@ impl Fake {
                     json!({"pickId": "p-1", "title": "かぐや様", "remainingToday": 3, "bonusLeft": 13, "owoReward": 2, "mode": "sequel", "modeLabel": "续作", "reason": "因為"}),
                 ),
                 (Method::Get, "/picks/anime/progress") => envelope(json!({"stage": null, "at": null})),
+                (Method::Get, "/statistics") => envelope(
+                    json!({"syncedAt": "2027-01-02T03:04:05+00:00", "syncing": false, "anime": {"watched": if bearer(r).as_deref() == Some(TOKEN_B) { 7 } else { 386 }, "episodes": 4912, "rated": 0, "mean": null,
+                        "distribution": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "compared": null, "genres": [], "style": {"bite": null, "fresh": 0, "volume": null, "depth": null, "diversity": 0}, "favourites": []}}),
+                ),
                 // 3c-M5: member B's own calendar is another show, so a window shown to the wrong member is seen
                 (Method::Get, p) if p.starts_with("/calendar?") => {
                     let title = if bearer(r).as_deref() == Some(TOKEN_B) { CAL_B } else { "转生贵族" };
@@ -1522,6 +1526,45 @@ fn m5_after_logout_the_calendar_ipc_returns_no_cached_window() {
     db.cache_put("member_calendar:https://admin-dev.example.test:2026-11-29:7:zh", r#"{"items":[],"updated_at":null}"#).unwrap();
     admin_down(&w);
     assert!(week(&w, &db, false).is_err(), "the old key is nobody's: not shown");
+}
+
+/// 觀影統計: the kept numbers are answered at once and only to the member
+/// they are of; an old admin, a stranger and a logout have none.
+#[test]
+fn the_websites_statistics_are_kept_for_their_member_only() {
+    let w = world();
+    let db = w.st.db().unwrap();
+    let read = |refresh| member_cmds::statistics_of(&w.st, &db, refresh);
+    let watched = |refresh| read(refresh).unwrap().map(|s| (s.statistics.anime.unwrap().watched, s.stale, s.error.is_some()));
+    let asked = || admin_requests(&w).iter().filter(|r| r.url.ends_with("/statistics")).count();
+    assert_eq!(watched(true), None, "not logged in");
+    assert_eq!(asked(), 0);
+    login(&w, &db);
+    assert_eq!(watched(false), Some((386, false, false)));
+    assert_eq!(watched(false), Some((386, false, false)));
+    assert_eq!(asked(), 1, "the second from the cache");
+    // an hour later: at once, marked; asked only when told to
+    rusqlite::Connection::open(w._tmp.path().join(crate::state::DB_FILE))
+        .unwrap()
+        .execute("UPDATE cache SET fetched_at = '2026-01-01T00:00:00Z' WHERE key LIKE 'member_statistics:%'", [])
+        .unwrap();
+    assert_eq!(watched(false), Some((386, true, false)));
+    assert_eq!(asked(), 1);
+    admin_down(&w);
+    assert_eq!(watched(true), Some((386, true, true)), "admin down: the numbers kept, and why");
+    assert_eq!(watched(true), Some((386, false, false)));
+    // an admin without the route: the app's own numbers
+    w.fake.admin_next.lock().unwrap().push(refused(404, "Not Found"));
+    assert_eq!(watched(true), None);
+    // B never sees A's
+    *w.fake.me.lock().unwrap() = Some(me_b());
+    member_cmds::login(&w.st, &db, DEV, TOKEN_B, "x").unwrap();
+    admin_down(&w);
+    assert!(read(false).is_err(), "nothing kept for B, admin down");
+    assert_eq!(watched(false), Some((7, false, false)));
+    member_cmds::logout(&w.st, &db).unwrap();
+    assert_eq!(watched(false), None);
+    assert_eq!(db.cache_delete_prefix("member_statistics:").unwrap(), 0, "logout left none in the cache table");
 }
 
 /// 3c-M5 (two threads): A's calendar request is at admin when the owner

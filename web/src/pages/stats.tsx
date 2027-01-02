@@ -3,21 +3,37 @@ import { ExternalLinkIcon, RefreshCwIcon } from "lucide-react";
 import { cn } from "cn";
 import { HeroArt } from "@/components/hero";
 import { Notice, PageHeader } from "@/components/page";
+import { GenreRing, StyleRadar } from "@/components/taste";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { TEXT_TAB } from "@/components/ui/segmented";
+import { Segmented, TEXT_TAB } from "@/components/ui/segmented";
 import { NativeSelect } from "@/components/ui/select";
 import { api, errorText } from "@/lib/api";
+import type { AnimeStatistics } from "@/lib/member-types";
 import { useNav } from "@/lib/nav";
 import { useSending } from "@/lib/sending";
-import { airedAsOfText, barHeights, boardNotice, compareText, episodesNote, openBar, pendingText, progressPercent, progressText, rangeDates, RANGES, refreshMessage, SCOPE_LABEL, stalledText, syncText } from "@/lib/stats";
+import { airedAsOfText, barHeights, boardNotice, compareText, episodesNote, openBar, pendingText, progressPercent, progressText, rangeDates, RANGES, refreshMessage, SCOPE_LABEL, stalledText, syncText, timeText } from "@/lib/stats";
 import type { BoardFetch } from "@/lib/stats";
 import type { Bar, DayRow, StatsRange, StatsScope, StatsView } from "@/lib/stats-types";
+import { AXIS_LABEL, meansOf, ROLE_LABEL, styleTitle, useTaste } from "@/lib/taste";
+
+const PANEL_KEY = "anime-desktop.stats-panel";
+type Panel = "taste" | "board";
+
+function storedPanel(): Panel {
+  try {
+    return window.localStorage.getItem(PANEL_KEY) === "board" ? "board" : "taste";
+  } catch {
+    return "taste";
+  }
+}
 
 /**
  * 統計 (phase 3b, 方案一): the owner's Trakt history plus what the app keeps, computed in Rust
  * (crates/core/src/stats.rs); this page only shows it. The default range is 本季, the default
  * scope the mapped works on the shelf. Nothing here writes to Trakt.
+ *
+ * A website member also has 觀影風格, the website's own sums of everything ever watched, and sees it first.
  */
 export function StatsPage() {
   const [range, setRange] = useState<StatsRange>("season");
@@ -28,6 +44,16 @@ export function StatsPage() {
   // the newest `stats_dashboard` request for the selection in the toolbar: on its way, failed (and why), or answered
   const [fetch, setFetch] = useState<BoardFetch>({ state: "loading" });
   const sending = useSending();
+  const [panel, setPanel] = useState<Panel>(storedPanel);
+  const { taste, busy: tasteBusy, reload } = useTaste();
+  const pickPanel = (next: Panel) => {
+    setPanel(next);
+    try {
+      window.localStorage.setItem(PANEL_KEY, next);
+    } catch {
+      /* private mode: the choice lasts until reload */
+    }
+  };
   // 3b fix 1 (review 1, H2): the answers to `stats_dashboard` are separate IPC calls and can come back in
   // any order; a background refresh finishing late used to re-read the selection of the moment it started.
   // The selection the page shows lives in a ref every answer is checked against, each request carries a
@@ -79,10 +105,44 @@ export function StatsPage() {
   const shown = view ? { range: view.dashboard.range, scope: view.dashboard.scope } : null;
   const notice = boardNotice(fetch, { range, scope }, shown);
 
+  const site = taste?.statistics;
+  const failed = taste?.error;
+  const tabs = (site || failed) && (
+    <Segmented
+      label="統計"
+      className="on-art"
+      value={panel}
+      onChange={pickPanel}
+      items={[
+        { value: "taste", label: "觀影風格" },
+        { value: "board", label: "追番進度" },
+      ]}
+    />
+  );
+  const page = "flex flex-col gap-6 pt-[clamp(0rem,6vh,4rem)]";
+  const art = view && <StatsArt days={view.dashboard.days} />;
+  if (panel === "taste" && !taste) return <div className={page}>{art}</div>;
+  if (panel === "taste" && tabs)
+    return (
+      <div className={page}>
+        {art}
+        <PageHeader title={site?.anime ? styleTitle(site.anime.style).title : "觀影風格"} note={site?.anime && <StyleNote style={site.anime.style} />}>
+          <Button size="icon-sm" variant="ghost" aria-label="重整" disabled={tasteBusy} title="讀網站上最新的統計" onClick={reload}>
+            <RefreshCwIcon className={cn(tasteBusy && "animate-spin")} />
+          </Button>
+          {tabs}
+        </PageHeader>
+        {failed && <Notice>{site ? `讀不到網站，先顯示上次的數字：${failed}` : `讀不到網站的統計：${failed}`}</Notice>}
+        {site && (site.anime ? <TasteBoard anime={site.anime} syncedAt={site.synced_at} /> : <p className="text-sm text-muted-foreground">{site.synced_at ? "網站上還沒有動漫的觀看紀錄。" : "網站還在整理你的觀看紀錄，過一會再來看。"}</p>)}
+      </div>
+    );
+
   return (
-    <div className="flex flex-col gap-6 pt-[clamp(0rem,6vh,4rem)]">
-      {view && <StatsArt days={view.dashboard.days} />}
-      <PageHeader title="統計" note={view && <span className="text-xs text-muted-foreground">{syncText(view.dashboard.sync)}</span>} />
+    <div className={page}>
+      {art}
+      <PageHeader title="統計" note={view && <span className="min-h-7 text-xs text-muted-foreground">{syncText(view.dashboard.sync)}</span>}>
+        {tabs}
+      </PageHeader>
       <div className="flex flex-wrap items-center gap-3">
         <div role="tablist" aria-label="時間範圍" className="mr-4 inline-flex h-9 items-center gap-6">
           {RANGES.map((r) => (
@@ -117,7 +177,7 @@ export function StatsPage() {
         fetch.state !== "failed" && <p className="text-sm text-muted-foreground">讀取中…</p>
       ) : (
         <div aria-busy={fetch.state === "loading" || undefined}>
-          <StatsBoard view={view} />
+          <StatsBoard view={view} moviehub={!site} />
         </div>
       )}
     </div>
@@ -138,8 +198,84 @@ function StatsArt({ days }: { days: DayRow[] }) {
   return last == null ? null : <HeroArt work={{ id: last, image_url: covers.get(last) ?? "" }} className="h-[70dvh] min-h-[34rem] [--shade-most:42%] [--shade-none:92%]" />;
 }
 
-/** The dashboard itself (what the tests render). */
-export function StatsBoard({ view }: { view: StatsView }) {
+function StyleNote({ style }: { style: AnimeStatistics["style"] }) {
+  const { top } = styleTitle(style);
+  return top.length > 0 && <p className="min-h-7 text-base">最突出：{top.map((a) => AXIS_LABEL[a]).join("、")}</p>;
+}
+
+/** 觀影風格: the anime part of the website's 觀影統計, everything ever watched. */
+export function TasteBoard({ anime, syncedAt }: { anime: AnimeStatistics; syncedAt: string | null }) {
+  const means = meansOf(anime);
+  const c = anime.compared;
+  const above = c && Math.round((c.above / c.count) * 100);
+  return (
+    <div className="flex animate-in flex-col gap-8 duration-400 fade-in" data-slot="taste-board">
+      <div className="flex flex-wrap gap-x-[clamp(2.5rem,5.5vw,6rem)] gap-y-8 pt-2">
+        <Stat label={`看過 ${anime.watched} 部動漫`} value={anime.watched} unit="部動漫" />
+        <Stat label={`${anime.episodes} 集次`} value={anime.episodes} unit="集次" />
+        {means.mine && <Stat label={`均分 ${means.mine}${means.bangumi ? `，Bangumi ${means.bangumi}` : ""}`} value={means.mine} unit={means.bangumi ? `均分，Bangumi ${means.bangumi}` : "均分"} title={c ? `${c.count} 部在 Bangumi 也有分數的作品` : undefined} />}
+        {c && <Stat label={`${above}% 評分高於 Bangumi`} value={`${above}%`} unit="評分高於 Bangumi" title={`${c.count} 部裡有 ${c.above} 部`} />}
+      </div>
+      <div className="grid gap-x-[clamp(2.5rem,4vw,4rem)] gap-y-10 lg:grid-cols-3">
+        <Card>
+          <CardHeader>
+            <CardTitle>類型</CardTitle>
+          </CardHeader>
+          <CardContent>{anime.genres.length > 0 ? <GenreRing genres={anime.genres} className="mx-auto w-full max-w-[26rem]" /> : <p className="text-sm text-muted-foreground">還沒有類型資料。</p>}</CardContent>
+        </Card>
+        <Card>
+          <CardHeader>
+            <CardTitle>風格雷達</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <StyleRadar style={anime.style} className="mx-auto w-full max-w-[26rem]" />
+          </CardContent>
+        </Card>
+        <div className="flex flex-col gap-8">
+          <Card>
+            <CardHeader>
+              <CardTitle>評分分布</CardTitle>
+            </CardHeader>
+            <CardContent>{anime.rated > 0 ? <RatingBars counts={anime.distribution} /> : <p className="text-sm text-muted-foreground">還沒有評分。</p>}</CardContent>
+          </Card>
+          {anime.favourites.length > 0 && (
+            <Card>
+              <CardHeader>
+                <CardTitle>偏愛的人和公司</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <ul className="flex flex-col gap-2 text-sm">
+                  {anime.favourites.map((f) => (
+                    <li key={f.role} className="grid grid-cols-[1fr_1fr_auto] items-baseline gap-4">
+                      <span lang="ja" className="truncate" title={f.name}>
+                        {f.name}
+                      </span>
+                      <span className="truncate text-muted-foreground">
+                        {ROLE_LABEL[f.role] ?? ""}，{f.count} 部
+                      </span>
+                      <span className="num text-xl" title="你給這些作品的平均分">
+                        {f.average.toFixed(1)}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </CardContent>
+            </Card>
+          )}
+        </div>
+      </div>
+      <div className="flex flex-wrap items-center gap-x-6 gap-y-3 border-t pt-5 text-sm">
+        <span className="text-muted-foreground">來自網站的觀影統計，只算動漫影集{syncedAt && `，${timeText(syncedAt)} 更新`}。</span>
+        <Button size="sm" variant="outline" onClick={() => api.statsOpenMoviehub().catch(() => undefined)}>
+          <ExternalLinkIcon /> 在網站上看完整統計
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/** The dashboard itself (what the tests render). `moviehub`: point to the website's page below it. */
+export function StatsBoard({ view, moviehub = true }: { view: StatsView; moviehub?: boolean }) {
   const d = view.dashboard;
   const { go } = useNav();
   const rangeLabel = RANGES.find((r) => r.range === d.range)?.label ?? "";
@@ -239,7 +375,7 @@ export function StatsBoard({ view }: { view: StatsView }) {
         </div>
       </div>
 
-      <Card>
+      {moviehub && <Card>
         <CardContent className="flex flex-wrap items-center gap-x-6 gap-y-3">
           <span className="text-muted-foreground">口味分析、風格雷達和影人統計在 MovieHub 網站上。</span>
           {view.member ? (
@@ -252,19 +388,19 @@ export function StatsBoard({ view }: { view: StatsView }) {
             </Button>
           )}
         </CardContent>
-      </Card>
+      </Card>}
     </div>
   );
 }
 
 /** A large figure; `label` says it in one go for screen readers. */
-function Stat({ label, value, unit, sub }: { label: string; value: number; unit: string; sub: (string | null)[] }) {
+function Stat({ label, value, unit, sub = [], title }: { label: string; value: number | string; unit: string; sub?: (string | null)[]; title?: string }) {
   return (
-    <div data-slot="stat" className="flex flex-col gap-3">
+    <div data-slot="stat" title={title} className="flex flex-col gap-3">
       <p>
         <span className="sr-only">{label}</span>
         <span aria-hidden="true" className="flex items-baseline gap-2.5">
-          <span className="num text-[clamp(3rem,4.9vw,5.25rem)]">{value.toLocaleString("en-US")}</span>
+          <span className="num text-[clamp(3rem,4.9vw,5.25rem)]">{typeof value === "number" ? value.toLocaleString("en-US") : value}</span>
           <span>{unit}</span>
         </span>
       </p>

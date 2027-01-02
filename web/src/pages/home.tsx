@@ -3,6 +3,7 @@ import { PlayIcon } from "lucide-react";
 import { cn } from "cn";
 import { HeroArt, HeroTitle } from "@/components/hero";
 import { Notice, Poster, ProgressBar, titleLang } from "@/components/page";
+import { StyleRadar } from "@/components/taste";
 import { Button } from "@/components/ui/button";
 import { Segmented } from "@/components/ui/segmented";
 import { api, errorText } from "@/lib/api";
@@ -13,7 +14,9 @@ import { useNav } from "@/lib/nav";
 import { type ProgressMap, progressMap, watchedOf } from "@/lib/progress";
 import { remainingText, resumeTitle } from "@/lib/resume";
 import { useSending } from "@/lib/sending";
+import type { AnimeStatistics } from "@/lib/member-types";
 import type { Dashboard, DayRow, ResumeRow } from "@/lib/stats-types";
+import { AXIS_LABEL, meansOf, styleTitle, useTaste } from "@/lib/taste";
 import type { ShelfItem } from "@/lib/types";
 
 const NO_PROGRESS: ProgressMap = new Map();
@@ -38,6 +41,7 @@ export const HomePage = memo(function HomePage({ onPlayStarted }: { onPlayStarte
   const [msg, setMsg] = useState<string | null>(null);
   const [at, setAt] = useState(0);
   const [panel, setPanel] = useState<Panel>(storedPanel);
+  const { taste } = useTaste();
 
   useEffect(() => {
     let active = true;
@@ -137,7 +141,7 @@ export const HomePage = memo(function HomePage({ onPlayStarted }: { onPlayStarte
           />
           <ProgressBar percent={resume?.percent ?? watched?.percent ?? 0} className="mt-1.5" />
           <div key={panel} className="min-h-[17.5rem] animate-in pt-7 duration-400 fade-in slide-in-from-bottom-2">
-            {panel === "overview" ? <Overview board={board} items={items} /> : <Timeline board={board} items={items} onOpen={open} />}
+            {panel === "overview" ? taste && (taste.statistics?.anime ? <SiteOverview anime={taste.statistics.anime} /> : <Overview board={board} items={items} />) : <Timeline board={board} items={items} onOpen={open} />}
           </div>
         </section>
       )}
@@ -161,10 +165,67 @@ function totals(board: Dashboard, items: ShelfItem[]) {
 
 const WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"];
 
+/** The member's 觀影統計 from the website: everything ever watched, not only what the app knows. */
+function SiteOverview({ anime }: { anime: AnimeStatistics }) {
+  const means = meansOf(anime);
+  const { title, top } = styleTitle(anime.style);
+  return (
+    <div className="grid animate-in grid-cols-[1fr_1.3fr_1.3fr] gap-[clamp(2rem,5.5vw,6rem)] duration-400 fade-in">
+      <div className="flex flex-col">
+        <h2 className="text-xs text-muted-foreground">看過的動漫</h2>
+        <p className="mt-5 flex items-baseline gap-3">
+          <span className="num -ml-0.5 text-[clamp(3rem,4.9vw,5.25rem)]">{anime.watched.toLocaleString("en-US")}</span>
+          <span className="text-base">部</span>
+        </p>
+        <p className="mt-4 text-muted-foreground">共 {anime.episodes.toLocaleString("en-US")} 集次</p>
+      </div>
+      <div className="flex flex-col">
+        <div className="flex items-baseline justify-between gap-4 text-xs">
+          <h2 className="text-muted-foreground">你的評分</h2>
+          {means.mine && (
+            <span title={anime.compared ? `${anime.compared.count} 部在 Bangumi 也有分數的作品` : undefined}>
+              均分 {means.mine}
+              {means.bangumi && <span className="ml-3 text-muted-foreground">Bangumi {means.bangumi}</span>}
+            </span>
+          )}
+        </div>
+        {anime.rated > 0 ? <RatingColumns className="mt-5" counts={anime.distribution} /> : <p className="mt-6 text-muted-foreground">還沒有評分。</p>}
+      </div>
+      <div className="flex items-start gap-6">
+        <div className="flex flex-1 flex-col">
+          <h2 className="text-xs text-muted-foreground">觀影風格</h2>
+          <p className="mt-5 text-[clamp(1.5rem,2vw,2.125rem)] leading-[1.3] font-[700] whitespace-nowrap">
+            {/* every one is two words, the first of two characters */}
+            {title.slice(0, 2)}
+            <br />
+            {title.slice(2)}
+          </p>
+          {top.length > 0 && (
+            <p className="mt-3 text-muted-foreground">
+              最突出：
+              {top.map((a, i) => (
+                <span key={a} className="inline-block">
+                  {AXIS_LABEL[a]}
+                  {i < top.length - 1 && "、"}
+                </span>
+              ))}
+            </p>
+          )}
+        </div>
+        <StyleRadar style={anime.style} className="-mt-1 w-[clamp(11rem,16vw,17rem)] shrink-0" labels="text-[21px] xl:text-[16px]" />
+      </div>
+    </div>
+  );
+}
+
+function RatingColumns({ counts, className }: { counts: number[]; className?: string }) {
+  const top = Math.max(1, ...counts);
+  return <Columns className={className} height="6.5rem" items={counts.map((c, i) => ({ label: String(i + 1), title: `${i + 1} 分：${c} 筆`, percent: (c / top) * 100, strong: c === top }))} />;
+}
+
 function Overview({ board, items }: { board: Dashboard; items: ShelfItem[] }) {
   const { episodes, source, finished } = totals(board, items);
   const mean = ratingMean(board.ratings);
-  const top = Math.max(...board.ratings.counts);
   const week = weekOf(board.days);
   const most = Math.max(1, ...week.days.map((n) => n ?? 0));
   const today = week.days.filter((n) => n !== null).length - 1;
@@ -188,7 +249,7 @@ function Overview({ board, items }: { board: Dashboard; items: ShelfItem[] }) {
           {mean && <span>均分 {mean}</span>}
         </div>
         {mean ? (
-          <Columns className="mt-5" height="6.5rem" items={board.ratings.counts.map((c, i) => ({ label: String(i + 1), title: `${i + 1} 分：${c} 筆`, percent: (c / top) * 100, strong: c === top }))} />
+          <RatingColumns className="mt-5" counts={board.ratings.counts} />
         ) : (
           <p className="mt-6 text-muted-foreground">評分還不夠多{board.ratings.total > 0 && `（${board.ratings.total} 筆）`}，滿了就會畫出分布。</p>
         )}

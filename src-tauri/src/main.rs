@@ -278,6 +278,7 @@ fn main() {
             member_cmds::member_logout,
             member_cmds::member_set_admin_base,
             member_cmds::member_calendar,
+            member_cmds::member_statistics,
             member_cmds::member_picks,
             member_cmds::member_draw,
             member_cmds::member_pick_progress,
