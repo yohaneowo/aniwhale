@@ -1152,28 +1152,53 @@ struct Watched<'a> {
     item: Result<u32, &'a ItemKey>,
 }
 
+/// Whose episode it is: two works off the shelf may share a title.
+#[derive(PartialEq)]
+enum Whose {
+    Work(Option<i64>),
+    Show(u64),
+    Movie(u64),
+}
+
+impl Watched<'_> {
+    fn whose(&self) -> Whose {
+        match self.item {
+            Ok(_) => Whose::Work(self.work_id),
+            Err(ItemKey::Episode { show, .. }) => Whose::Show(*show),
+            Err(ItemKey::Movie { movie }) => Whose::Movie(*movie),
+        }
+    }
+}
+
 /// The last [`TIMELINE_DAYS`] local days, empty ones too. An episode counts
 /// once a day, however often it was played.
-fn days<Tz: TimeZone>(now: DateTime<Tz>, mut watched: Vec<Watched<'_>>) -> Vec<DayRow> {
-    let today = now.date_naive();
+fn days<Tz: TimeZone>(now: DateTime<Tz>, watched: Vec<Watched<'_>>) -> Vec<DayRow> {
+    let first = now.date_naive() - Duration::days(TIMELINE_DAYS - 1);
     let zone = now.timezone();
-    watched.sort_by_key(|w| std::cmp::Reverse(w.at));
-    (0..TIMELINE_DAYS)
-        .rev()
-        .map(|ago| {
-            let day = today - Duration::days(ago);
+    let mut by_day: Vec<Vec<Watched<'_>>> = (0..TIMELINE_DAYS).map(|_| vec![]).collect();
+    for w in watched {
+        let day = (w.at.with_timezone(&zone).date_naive() - first).num_days();
+        if let Some(list) = usize::try_from(day).ok().and_then(|i| by_day.get_mut(i)) {
+            list.push(w);
+        }
+    }
+    by_day
+        .into_iter()
+        .zip(0..)
+        .map(|(mut list, i)| {
+            list.sort_by_key(|w| std::cmp::Reverse(w.at));
             let mut seen = HashSet::new();
-            let mut works: Vec<DayWork> = vec![];
-            for w in watched.iter().filter(|w| w.at.with_timezone(&zone).date_naive() == day) {
+            let mut works: Vec<(Whose, DayWork)> = vec![];
+            for w in &list {
                 if !seen.insert((w.work_id, w.item)) {
                     continue;
                 }
-                match works.iter_mut().find(|x| x.work_id == w.work_id && x.title == w.title) {
-                    Some(x) => x.episodes += 1,
-                    None => works.push(DayWork { work_id: w.work_id, title: w.title.to_string(), episodes: 1 }),
+                match works.iter_mut().find(|(whose, _)| *whose == w.whose()) {
+                    Some((_, x)) => x.episodes += 1,
+                    None => works.push((w.whose(), DayWork { work_id: w.work_id, title: w.title.to_string(), episodes: 1 })),
                 }
             }
-            DayRow { date: day.to_string(), episodes: seen.len() as u32, works }
+            DayRow { date: (first + Duration::days(i)).to_string(), episodes: seen.len() as u32, works: works.into_iter().map(|(_, w)| w).collect() }
         })
         .collect()
 }
@@ -1445,6 +1470,17 @@ mod tests {
         let all = build(Range::Week, Scope::AllTrakt, Some(&s), &[a, b]);
         assert_eq!(day(&all, "2026-11-28").episodes, 3, "the whole history has the other show too");
         assert_eq!(day(&all, "2026-11-28").works[0].work_id, None);
+    }
+
+    /// Off the shelf only Trakt's id tells works apart: a remake has the same title.
+    #[test]
+    fn the_timeline_keeps_works_with_one_title_apart() {
+        let plays = vec![movie(1, 9, "2026-11-28T01:00:00Z"), movie(2, 10, "2026-11-28T02:00:00Z"), ep(3, 9, 1, 1, "2026-11-28T03:00:00Z"), ep(4, 9, 1, 2, "2026-11-28T04:00:00Z")];
+        let plays = plays.into_iter().map(|p| HistoryItem { title: "Same".into(), ..p }).collect();
+        let d = build(Range::Week, Scope::AllTrakt, Some(&snapshot(plays, vec![])), &[]);
+        let day = d.days.iter().find(|x| x.date == "2026-11-28").unwrap();
+        assert_eq!(day.episodes, 4);
+        assert_eq!(day.works.iter().map(|w| w.episodes).collect::<Vec<_>>(), [2, 1, 1]);
     }
 
     /// 全部 Trakt 歷史 counts plays of shows not on the shelf too; the shelf

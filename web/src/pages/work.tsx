@@ -231,6 +231,7 @@ export const WorkPage = memo(function WorkPage({
         {selected && (
           <div data-slot="episode" className="mt-3 flex flex-col gap-5 border-t pt-6">
             <EpisodeControls
+              key={selected.ep}
               episode={selected}
               workId={w.id}
               media={media}
@@ -405,7 +406,7 @@ const EpisodeControls = memo(function EpisodeControls({
           {others.map((p) => (
             <li key={`${p.kind}-${p.id}`} className="flex items-center gap-3 pt-2.5 pb-2.5 last:pb-0">
               <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground" title={p.title}>
-                {p.title.split(/[\\/]/).pop()} · {p.detail}
+                {p.kind === "file" ? p.title.split(/[\\/]/).pop() : p.title} · {p.detail}
               </span>
               <Button size="xs" variant="outline" title={p.title} disabled={locked || !p.ready} onClick={() => onPlay(p)}>
                 <PlayIcon className="fill-current" /> {p.action}

@@ -19,7 +19,7 @@ export function CalendarPage() {
   const [reload, setReload] = useState(0);
   const today = weekdayOf(new Date());
   const [day, setDay] = useState(today);
-  const { added, failures, add } = useAddWork();
+  const { added, failures, adding, add } = useAddWork();
 
   // Invalidate pending answers synchronously on unmount, before they can start another IPC.
   useLayoutEffect(() => {
@@ -53,7 +53,7 @@ export function CalendarPage() {
   };
 
   // a day Bangumi lists nothing for shows the whole week
-  const picked = cal?.days.filter((d) => d.weekday === day) ?? [];
+  const picked = cal?.days.filter((d) => d.weekday === day && d.items.length > 0) ?? [];
   const days = picked.length > 0 ? picked : (cal?.days ?? []);
   const status = !cal
     ? null
@@ -90,7 +90,7 @@ export function CalendarPage() {
           <ul className="poster-grid">
             {d.items.map((it) => (
               <li key={it.id}>
-                <AirCard item={it} added={added[it.id]} failure={failures[it.id]} onAdd={add} />
+                <AirCard item={it} added={added[it.id]} failure={failures[it.id]} adding={adding.has(it.id)} onAdd={add} />
               </li>
             ))}
           </ul>

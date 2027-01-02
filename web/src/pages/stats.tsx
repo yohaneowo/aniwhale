@@ -299,7 +299,7 @@ export function Bars({ bars }: { bars: Bar[] }) {
             onClick={() => setOpen(open === i ? null : i)}
           >
             <span className="text-xs leading-none text-foreground tabular-nums opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 group-aria-expanded:opacity-100">{b.count || "0"}</span>
-            <span className="flex min-h-0 w-full flex-1 items-end justify-center"><span className={cn("min-h-0.5 w-full max-w-2 transition-colors", open === i ? "bg-tint" : "bg-tint/45 group-hover:bg-tint")} style={{ height: `${Math.max(heights[i], b.count ? 4 : 0)}%` }} /></span>
+            <span className="flex min-h-0 w-full flex-1 items-end justify-center"><span className={cn("w-full max-w-2 transition-colors", b.count > 0 && "min-h-0.5", open === i ? "bg-tint" : "bg-tint/45 group-hover:bg-tint")} style={{ height: `${Math.max(heights[i], b.count ? 4 : 0)}%` }} /></span>
             <span className={cn("w-full truncate text-center text-xs leading-none text-muted-foreground", bars.length > 16 && i % 2 === 1 && "invisible")}>{b.label}</span>
           </button>
         ))}
@@ -335,7 +335,7 @@ export function RatingBars({ counts }: { counts: number[] }) {
       {counts.map((c, i) => (
         <div key={i} role="listitem" className="flex h-full flex-1 flex-col items-center justify-end gap-1" title={`${i + 1} 分：${c} 筆`}>
           <span className="text-xs leading-none text-muted-foreground">{c || ""}</span>
-          <span className={cn("min-h-0.5 w-2", c === max ? "bg-tint" : "bg-tint/45")} style={{ height: `${Math.round((c / max) * 100)}%` }} />
+          <span className={cn("w-2", c > 0 && "min-h-0.5", c === max ? "bg-tint" : "bg-tint/45")} style={{ height: `${Math.round((c / max) * 100)}%` }} />
           <span className="text-xs leading-none text-muted-foreground">{i + 1}</span>
         </div>
       ))}

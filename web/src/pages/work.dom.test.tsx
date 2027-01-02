@@ -98,3 +98,36 @@ it("skips the episode tiles during searches and keeps late results and actions o
     vi.unstubAllGlobals();
   }
 });
+
+it("a danmaku picked for one episode is not offered for the next", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.spyOn(identity, "useTheaterGen").mockReturnValue(null);
+  vi.spyOn(api, "workDetail").mockResolvedValue({
+    work: { id: 7, bgm_id: null, name: "Show", name_cn: "", air_date: null, platform: "TV", eps: 2, image_url: "", shelf: "watching" },
+    episodes: [1, 2].map((ep) => ({ ep, watched: false, files: [] })), folders: [], mapping: null, plans: [], other_files: [], rating: null,
+  });
+  const danmaku = (ep: number) => ({
+    bt: [],
+    danmaku: { media_key: `k${ep}`, state: "confirm" as const, count: null, enabled: true, offset: 0, title: "", candidates: [{ episode_id: `c${ep}`, anime_title: "Show", episode_title: `${ep}`, shift: 0 }] },
+  });
+  vi.spyOn(api, "workMedia").mockResolvedValue({ episodes: { 1: danmaku(1), 2: danmaku(2) }, bt_enabled: true, danmaku_source: { state: "not_configured", reason: "off" } });
+  const box = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(box);
+  try {
+    await act(async () => root.render(<WorkPage workId={7} liveWrite={false} onChange={vi.fn()} onPlayStarted={vi.fn()} />));
+    const use = () => [...box.querySelectorAll("button")].find((b) => b.textContent === "用這個")!;
+    const select = box.querySelector<HTMLSelectElement>('select[aria-label="彈幕候選"]')!;
+    await act(async () => {
+      select.value = "c1";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(use().disabled).toBe(false);
+    await act(async () => box.querySelector<HTMLButtonElement>('button[data-ep="2"]')!.click());
+    expect(use().disabled).toBe(true);
+  } finally {
+    await act(async () => root.unmount());
+    box.remove();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});

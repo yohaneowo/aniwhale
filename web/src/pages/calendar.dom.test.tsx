@@ -67,6 +67,26 @@ it("shows saved titles during revalidation, keeps them offline and replaces them
   expect(load.mock.calls).toEqual([["load"], ["revalidate"], ["refresh"]]);
 });
 
+it("a day without works shows the week, and a work is added once however fast the buttons are pressed", async () => {
+  const item = fresh.days[0].items[0];
+  const weekday = ((new Date().getDay() + 6) % 7) + 1;
+  const other = (weekday % 7) + 1;
+  vi.spyOn(api, "calendar").mockResolvedValue({ ...fresh, days: [{ weekday, label: "Empty", items: [] }, { weekday: other, label: "Other", items: [item] }] });
+  let fail!: (e: unknown) => void;
+  const add = vi.spyOn(api, "addWork").mockReturnValueOnce(new Promise((_, reject) => (fail = reject))).mockResolvedValue(1 as never);
+  await show();
+  expect(box.querySelector("li")?.textContent).toContain("Updated");
+  const buttons = () => [...box.querySelectorAll<HTMLButtonElement>("li button")];
+  await act(async () => buttons().forEach((b) => b.click()));
+  expect(add).toHaveBeenCalledTimes(1);
+  expect(buttons().every((b) => b.disabled)).toBe(true);
+  await act(async () => fail("offline"));
+  expect(box.querySelector('[role="alert"]')?.textContent).toBe("offline");
+  await act(async () => buttons()[1].click());
+  expect(box.querySelector('[role="alert"]')).toBeNull();
+  expect(box.textContent).toContain("已加入在看");
+});
+
 it("replaces the saved list when background revalidation succeeds", async () => {
   const slow = pending();
   const load = vi.spyOn(api, "calendar").mockResolvedValueOnce(saved).mockReturnValueOnce(slow.promise);

@@ -218,7 +218,7 @@ function Columns({ items, height, className }: { items: { label: string; title: 
         <li key={it.label} title={it.title} className={cn("flex min-w-0 flex-1 flex-col items-center gap-2.5 text-xs", it.strong ? "text-foreground" : "text-muted-foreground")}>
           <span className="sr-only">{it.title}</span>
           <span aria-hidden="true" className="flex w-full items-end justify-center" style={{ height }}>
-            <span className={cn("min-h-0.5 w-1.5", it.strong ? "bg-foreground" : "bg-foreground/35")} style={{ height: `${it.percent}%` }} />
+            <span className={cn("w-1.5", it.percent > 0 && "min-h-0.5", it.strong ? "bg-foreground" : "bg-foreground/35")} style={{ height: `${it.percent}%` }} />
           </span>
           <span aria-hidden="true" className="leading-none tabular-nums">
             {it.label}
@@ -294,7 +294,7 @@ function DayPosters({ day, covers, onOpen }: { day: DayRow; covers: ReadonlyMap<
             {poster}
           </button>
         ) : (
-          <span key={w.title} className={cn("w-full", place)}>
+          <span key={`other-${i}`} className={cn("w-full", place)}>
             {poster}
           </span>
         );

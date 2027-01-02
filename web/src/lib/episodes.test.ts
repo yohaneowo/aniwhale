@@ -39,6 +39,11 @@ it("a download goes on where it was stopped, like a local file", () => {
   const resume = cacheResume([row({}), row({ work_id: 8, source: { kind: "cache", item_id: 10 } }), row({ source: { kind: "file", file_id: 11 } })], 7);
   expect([...resume.keys()]).toEqual([9]);
   expect(playables(ep(2), { bt: [bt({ finished: true })], danmaku: null }, false, resume)[0].action).toBe("從 5:24 繼續");
+  // the download stopped midway goes before a file that was never started
+  const both = playables(ep(2, { files: [file()] }), { bt: [bt({ finished: true })], danmaku: null }, false, resume);
+  expect(both.map((p) => [p.kind, p.midway])).toEqual([["cache", true], ["file", false]]);
+  // but not while it cannot be played
+  expect(playables(ep(2, { files: [file()] }), { bt: [bt()], danmaku: null }, false, resume)[0].kind).toBe("file");
   expect(nextEpisode([ep(1), ep(2)], resume)?.ep).toBe(2);
   expect(episodePercent(ep(2), resume)).toBe(23);
   expect(episodePercent(ep(2, { watched: true }), resume)).toBe(0);

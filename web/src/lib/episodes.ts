@@ -14,6 +14,8 @@ export type Playable = {
   detail: string;
   /** false: an unfinished download while BT is off */
   ready: boolean;
+  /** it goes on from where it was stopped */
+  midway: boolean;
 };
 
 const inProgress = (f: EpisodeRow["files"][number]) => !!f.position_sec && f.percent !== null && f.percent < 95;
@@ -26,15 +28,16 @@ export function cacheResume(rows: ResumeRow[], workId: number): CacheResume {
   return new Map(rows.flatMap((r) => (r.work_id === workId && r.source.kind === "cache" ? [[r.source.item_id, r] as const] : [])));
 }
 
-/** Files on this computer, then finished downloads, then unfinished ones. */
+/** What was stopped midway first; then files on this computer, finished downloads and unfinished ones. */
 export function playables(e: EpisodeRow, m: EpisodeMedia | undefined, btEnabled: boolean, resume: CacheResume = NONE): Playable[] {
   const files = e.files.map(
-    (f): Playable => ({ kind: "file", id: f.id, title: f.path, action: inProgress(f) ? `從 ${formatTime(f.position_sec)} 繼續` : "播放", detail: "本機檔案", ready: true }),
+    (f): Playable => ({ kind: "file", id: f.id, title: f.path, action: inProgress(f) ? `從 ${formatTime(f.position_sec)} 繼續` : "播放", detail: "本機檔案", ready: true, midway: inProgress(f) }),
   );
   const bt = [...(m?.bt ?? [])]
     .sort((a, b) => Number(b.finished) - Number(a.finished))
-    .map((b): Playable => ({ kind: "cache", id: b.id, title: b.title, action: resume.has(b.id) ? `從 ${formatTime(resume.get(b.id)!.position_sec)} 繼續` : b.finished ? "播放" : "繼續播放", detail: b.state === "stopped" && b.percent ? `BT · 下載到 ${Math.floor(b.percent)}%` : btLabel(b), ready: b.finished || btEnabled }));
-  return [...files, ...bt];
+    .map((b): Playable => ({ kind: "cache", id: b.id, title: b.title, action: resume.has(b.id) ? `從 ${formatTime(resume.get(b.id)!.position_sec)} 繼續` : b.finished ? "播放" : "繼續播放", detail: b.state === "stopped" && b.percent ? `BT · 下載到 ${Math.floor(b.percent)}%` : btLabel(b), ready: b.finished || btEnabled, midway: resume.has(b.id) }));
+  const goesOn = (p: Playable) => Number(p.midway && p.ready);
+  return [...files, ...bt].sort((a, b) => goesOn(b) - goesOn(a));
 }
 
 /** The episode to go on with: one stopped midway, else the first not watched, else the first. */

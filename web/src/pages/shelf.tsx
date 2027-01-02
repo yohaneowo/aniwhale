@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SearchIcon } from "lucide-react";
 import { Ambient } from "@/components/hero";
 import { Button } from "@/components/ui/button";
@@ -30,11 +30,17 @@ export const ShelfPage = memo(function ShelfPage() {
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>("watching");
   const [query, setQuery] = useState("");
+  // after 再試一次 the slower answers of the first try no longer count
+  const round = useRef(0);
   const load = () => {
+    const mine = ++round.current;
+    const latest = <T,>(use: (v: T) => void) => (v: T) => {
+      if (mine === round.current) use(v);
+    };
     setError(null);
-    api.shelf().then(setItems).catch((e) => setError(errorText(e)));
-    api.shelfMedia().then(setMedia).catch(() => undefined);
-    api.statsDashboard("season", "shelf").then((v) => setProgress(progressMap(v.dashboard.progress))).catch(() => undefined);
+    api.shelf().then(latest(setItems), latest((e: unknown) => setError(errorText(e))));
+    api.shelfMedia().then(latest(setMedia), () => undefined);
+    api.statsDashboard("season", "shelf").then(latest((v) => setProgress(progressMap(v.dashboard.progress))), () => undefined);
   };
   useEffect(load, []);
   const open = useCallback((workId: number) => go({ page: "work", workId }), [go]);

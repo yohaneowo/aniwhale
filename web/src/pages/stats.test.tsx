@@ -2,7 +2,7 @@ import { renderToString } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { NavProvider } from "@/lib/nav";
 import type { Dashboard, StatsView } from "@/lib/stats-types";
-import { Bars, StatsBoard } from "@/pages/stats";
+import { Bars, RatingBars, StatsBoard } from "@/pages/stats";
 
 const dashboard = (over: Partial<Dashboard> = {}): Dashboard => ({
   range: "season",
@@ -89,5 +89,9 @@ describe("StatsBoard (phase 3b)", () => {
     expect(html).toContain('aria-label="10/1：2 集"');
     expect(html).toContain('aria-label="10/8：0 集"');
     expect(renderToString(<Bars bars={[{ start: "x", label: "x", count: 0, items: [] }]} />)).toContain("這段時間沒有觀看紀錄");
+    // nothing watched draws nothing
+    const bar = (label: string, count: number) => ({ start: label, label, count, items: [] });
+    expect(renderToString(<Bars bars={[bar("a", 2), bar("b", 0), bar("c", 1)]} />).match(/min-h-0\.5/g)).toHaveLength(2);
+    expect(renderToString(<RatingBars counts={[0, 0, 0, 0, 0, 1, 3, 2, 0, 0]} />).match(/min-h-0\.5/g)).toHaveLength(3);
   });
 });

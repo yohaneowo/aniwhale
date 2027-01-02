@@ -22,7 +22,7 @@ export function WorkCard({ item, media, progress, onOpen }: { item: ShelfItem; m
   const status = item.mapping_status ? MAP_STATUS[item.mapping_status] : null;
   const sources = shelfMediaLabels(item.files, media);
   const attention = item.pending_plan ? "待確認寫入" : status?.tone === "warn" ? status.label : null;
-  const label = [workTitle(item.work), text, ...sources, ...(status ? [status.label] : []), ...(item.pending_plan ? ["待確認寫入"] : [])].join(" ");
+  const label = [workTitle(item.work), item.rating !== null ? `評分 ${item.rating} 分` : "還沒評分", text, ...sources, ...(status ? [status.label] : []), ...(item.pending_plan ? ["待確認寫入"] : [])].join(" ");
   return (
     <button
       type="button"
