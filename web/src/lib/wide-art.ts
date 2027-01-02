@@ -19,8 +19,12 @@ export function useWideArt(workId: number | null): string | null | undefined {
         if (seen.size > KEEP) seen.delete(seen.keys().next().value!);
         if (active) setAnswer({ id: workId, url });
       },
-      // only a decoration: the cover stays, and the next visit asks again
-      () => active && setAnswer({ id: workId, url: seen.get(workId) ?? null }),
+      // only a decoration: the cover stays, and the next visit asks again. The backend keeps an old
+      // picture by itself as long as it is still the right one.
+      () => {
+        seen.delete(workId);
+        if (active) setAnswer({ id: workId, url: null });
+      },
     );
     return () => {
       active = false;

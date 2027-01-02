@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { cn } from "cn";
 import { useWideArt } from "@/lib/wide-art";
 
@@ -13,7 +14,10 @@ const WIDE_SHADE =
 
 /** The picture behind a page, under everything else of it: the work's wide one, or its cover melted into its own colours. */
 export function HeroArt({ work, className }: { work: { id: number; image_url: string } | null | undefined; className?: string }) {
-  const wide = useWideArt(work?.id ?? null);
+  const found = useWideArt(work?.id ?? null);
+  // a file that cannot be drawn is as good as none
+  const [broken, setBroken] = useState<string | null>(null);
+  const wide = found && found === broken ? null : found;
   const src = work?.image_url;
   if (!work || (!src && !wide)) return null;
   return (
@@ -32,7 +36,7 @@ export function HeroArt({ work, className }: { work: { id: number; image_url: st
       )}
       {wide && (
         <div data-slot="wide-art" className="absolute inset-0 animate-in duration-500 fade-in">
-          <img src={wide} alt="" className="size-full object-cover object-[50%_25%]" />
+          <img src={wide} alt="" className="size-full object-cover object-[50%_25%]" onError={() => setBroken(wide)} />
           <div className={cn("absolute inset-0", WIDE_SHADE)} />
         </div>
       )}

@@ -155,7 +155,7 @@ impl Http for UreqHttp {
         let resp = self.call(req)?;
         let status = resp.status();
         let mut body = vec![];
-        resp.into_reader().take(limit + 1).read_to_end(&mut body)?;
+        resp.into_reader().take(limit.saturating_add(1)).read_to_end(&mut body)?;
         Ok((status, within(body, limit)?))
     }
 }

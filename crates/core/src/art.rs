@@ -36,6 +36,8 @@ type Entry = (Kind, u64);
 struct Known {
     /// the Trakt entry it was looked up with
     entry: Option<Entry>,
+    /// the mapping gave the entry, not a search of our own
+    mapped: bool,
     found: bool,
 }
 
@@ -58,17 +60,32 @@ fn mime(b: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// A picture that arrived to its end: the formats say how long they are, or how they end.
+/// Whether every pixel is right only the web view can tell; it falls back to the cover.
+fn complete(b: &[u8]) -> bool {
+    match mime(b) {
+        Some("image/webp") => b.len() > 20 && b.len() as u64 >= u64::from(u32::from_le_bytes([b[4], b[5], b[6], b[7]])) + 8,
+        Some("image/jpeg") => b.ends_with(&[0xff, 0xd9]),
+        Some("image/png") => b.ends_with(b"IEND\xae\x42\x60\x82"),
+        _ => false,
+    }
+}
+
 fn read(dir: &Path, entry: Entry) -> Option<String> {
     let bytes = fs::read(path_of(dir, entry)).ok()?;
     Some(format!("data:{};base64,{}", mime(&bytes)?, STANDARD.encode(&bytes)))
 }
 
 /// What is kept for the work, and whether it is time to ask again. No network.
-/// `None`: nothing is known, or the mapping is another one now.
+/// `None`: nothing is known, or the mapping is another one now (or none, or in doubt).
 fn kept(db: &Db, dir: &Path, work: &Work, now: DateTime<Utc>) -> Result<Option<(Option<String>, bool)>> {
     let Some((value, at)) = db.cache_get(&format!("{KEY}{}", work.uid))? else { return Ok(None) };
     let Ok(known) = serde_json::from_str::<Known>(&value) else { return Ok(None) };
-    if mapped(db, work.id)?.is_some_and(|m| known.entry != Some(m)) {
+    let same = match mapped(db, work.id)? {
+        Some(m) => known.entry == Some(m),
+        None => !known.mapped,
+    };
+    if !same {
         return Ok(None);
     }
     let picture = known.entry.filter(|_| known.found).and_then(|e| read(dir, e));
@@ -107,7 +124,8 @@ pub fn wide(db: &Db, trakt: &Trakt, dir: &Path, work_id: i64, now: DateTime<Utc>
 }
 
 fn fetch(db: &Db, trakt: &Trakt, dir: &Path, work: &Work) -> Result<Option<String>> {
-    let entry = match mapped(db, work.id)? {
+    let mapping = mapped(db, work.id)?;
+    let entry = match mapping {
         Some(e) => Some(e),
         None => {
             let mut log = MatchLog::default();
@@ -131,7 +149,7 @@ fn fetch(db: &Db, trakt: &Trakt, dir: &Path, work: &Work) -> Result<Option<Strin
             picture = read(dir, e);
         }
     }
-    let known = Known { entry, found: picture.is_some() };
+    let known = Known { entry, mapped: mapping.is_some(), found: picture.is_some() };
     db.cache_put(&format!("{KEY}{}", work.uid), &serde_json::to_string(&known)?)?;
     Ok(picture)
 }
@@ -153,7 +171,8 @@ fn download(trakt: &Trakt, (kind, id): Entry) -> Result<Option<Vec<u8>>> {
     for url in if full == medium { vec![medium] } else { vec![full, medium] } {
         let req = Request { method: Method::Get, url, headers: vec![("User-Agent".into(), USER_AGENT.into())], body: None };
         match trakt.http.bytes(&req, MAX_BYTES) {
-            Ok((200, b)) if mime(&b).is_some() => return Ok(Some(b)),
+            Ok((200, b)) if complete(&b) => return Ok(Some(b)),
+            Ok((200, _)) => last = Some(anyhow::anyhow!("下載的圖片不完整")),
             Ok((status, _)) => last = Some(anyhow::anyhow!("下載圖片失敗：HTTP {status}")),
             Err(e) => last = Some(e),
         }
@@ -164,22 +183,50 @@ fn download(trakt: &Trakt, (kind, id): Entry) -> Result<Option<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::{json_response, Recorder, Response};
+    use crate::http::Http;
     use crate::secrets::MemoryStore;
     use crate::store::{MappingRow, NewWork};
     use serde_json::json;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
-    const PICTURE: &str = "RIFF....WEBPpixels";
+    type Answer = (u16, Vec<u8>);
 
-    fn body(status: u16, body: &str) -> Response {
-        Response { status, headers: vec![], body: body.into() }
+    /// One white pixel.
+    fn picture() -> Vec<u8> {
+        STANDARD.decode("UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA").unwrap()
     }
 
-    fn fixture(answer: impl Fn(&Request) -> Response + Send + Sync + 'static) -> (Db, i64, Arc<Recorder>, Trakt) {
+    fn json_of(v: Value) -> Answer {
+        (200, v.to_string().into_bytes())
+    }
+
+    /// Like `http::Recorder`, for bodies that are not text.
+    struct Net {
+        log: Mutex<Vec<Request>>,
+        answer: Box<dyn Fn(&Request) -> Answer + Send + Sync>,
+    }
+
+    impl Net {
+        fn requests(&self) -> Vec<Request> {
+            self.log.lock().unwrap().clone()
+        }
+    }
+
+    impl Http for Net {
+        fn send(&self, req: &Request) -> Result<crate::http::Response> {
+            let (status, body) = self.bytes(req, MAX_BYTES)?;
+            Ok(crate::http::Response { status, headers: vec![], body: String::from_utf8(body)? })
+        }
+        fn bytes(&self, req: &Request, _: u64) -> Result<Answer> {
+            self.log.lock().unwrap().push(req.clone());
+            Ok((self.answer)(req))
+        }
+    }
+
+    fn fixture(answer: impl Fn(&Request) -> Answer + Send + Sync + 'static) -> (Db, i64, Arc<Net>, Trakt) {
         let db = Db::open_in_memory().unwrap();
         let work = store::upsert_work(&db, &NewWork { bgm_id: Some(7), name: "テスト".into(), ..Default::default() }).unwrap();
-        let http = Arc::new(Recorder::new(answer));
+        let http = Arc::new(Net { log: Default::default(), answer: Box::new(answer) });
         let trakt = Trakt::new(http.clone(), Arc::new(MemoryStore::default()), "cid", "").unpaced();
         (db, work, http, trakt)
     }
@@ -193,13 +240,13 @@ mod tests {
         store::save_mapping(db, work, &row).unwrap();
     }
 
-    fn trakt_says(r: &Request) -> Response {
+    fn trakt_says(r: &Request) -> Answer {
         match r.url.as_str() {
-            "https://api.trakt.tv/shows/5?extended=images" => json_response(200, json!({"images": {"fanart": ["media.trakt.tv/shows/5/medium/fanart.webp"]}})),
-            "https://api.trakt.tv/shows/6?extended=images" => json_response(200, json!({"images": {"fanart": []}})),
-            "https://media.trakt.tv/shows/5/full/fanart.webp" => body(200, PICTURE),
-            u if u.starts_with("https://api.trakt.tv/search/") => json_response(200, json!([])),
-            _ => body(404, ""),
+            "https://api.trakt.tv/shows/5?extended=images" => json_of(json!({"images": {"fanart": ["media.trakt.tv/shows/5/medium/fanart.webp"]}})),
+            "https://api.trakt.tv/shows/6?extended=images" => json_of(json!({"images": {"fanart": []}})),
+            "https://media.trakt.tv/shows/5/full/fanart.webp" => (200, picture()),
+            u if u.starts_with("https://api.trakt.tv/search/") => json_of(json!([])),
+            _ => (404, vec![]),
         }
     }
 
@@ -212,7 +259,7 @@ mod tests {
         assert_eq!(current(&db, dir.path(), work, Utc::now()).unwrap(), None);
         let now = Utc::now();
         let first = wide(&db, &trakt, dir.path(), work, now).unwrap().unwrap();
-        assert_eq!(first, format!("data:image/webp;base64,{}", STANDARD.encode(PICTURE)));
+        assert_eq!(first, format!("data:image/webp;base64,{}", STANDARD.encode(picture())));
         assert_eq!(http.requests().len(), 2);
         assert!(!http.requests()[1].headers.iter().any(|(k, _)| k.starts_with("trakt")), "the picture host gets no key");
         assert_eq!(wide(&db, &trakt, dir.path(), work, now).unwrap().as_ref(), Some(&first));
@@ -241,6 +288,33 @@ mod tests {
     }
 
     #[test]
+    fn a_mapping_that_falls_into_doubt_takes_its_picture_along() {
+        let dir = tempfile::tempdir().unwrap();
+        let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = down.clone();
+        let (db, work, _, trakt) = fixture(move |r| if flag.load(std::sync::atomic::Ordering::SeqCst) { (500, vec![]) } else { trakt_says(r) });
+        map(&db, work, MapStatus::Auto, 5);
+        assert!(wide(&db, &trakt, dir.path(), work, Utc::now()).unwrap().is_some());
+        map(&db, work, MapStatus::Uncertain, 5);
+        assert_eq!(saved(&db, dir.path(), work).unwrap(), None);
+        down.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(wide(&db, &trakt, dir.path(), work, Utc::now()).is_err(), "not the old one when Trakt is down either");
+        down.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(wide(&db, &trakt, dir.path(), work, Utc::now()).unwrap(), None);
+        assert_eq!(current(&db, dir.path(), work, Utc::now()).unwrap(), Some(None), "the answer of our own search is kept");
+    }
+
+    #[test]
+    fn a_cut_off_or_foreign_body_is_no_picture() {
+        assert!(complete(&picture()));
+        assert!(complete(b"\xff\xd8\xff..\xff\xd9"));
+        assert!(complete(b"\x89PNG....IEND\xae\x42\x60\x82"));
+        for bad in [&picture()[..41], b"RIFF\0\0\0\0WEBP", b"\xff\xd8\xff", b"\x89PNG....", b"<html>", b""] {
+            assert!(!complete(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn a_mapping_in_doubt_is_not_used() {
         let dir = tempfile::tempdir().unwrap();
         let (db, work, http, trakt) = fixture(trakt_says);
@@ -256,13 +330,13 @@ mod tests {
         let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = down.clone();
         let (db, work, _, trakt) = fixture(move |r| match r.url.as_str() {
-            _ if flag.load(std::sync::atomic::Ordering::SeqCst) => body(500, ""),
-            "https://media.trakt.tv/shows/5/full/fanart.webp" => body(200, "<html>not a picture"),
-            "https://media.trakt.tv/shows/5/medium/fanart.webp" => body(200, PICTURE),
+            _ if flag.load(std::sync::atomic::Ordering::SeqCst) => (500, vec![]),
+            "https://media.trakt.tv/shows/5/full/fanart.webp" => (200, picture()[..30].to_vec()),
+            "https://media.trakt.tv/shows/5/medium/fanart.webp" => (200, picture()),
             _ => trakt_says(r),
         });
         map(&db, work, MapStatus::Auto, 5);
-        assert!(wide(&db, &trakt, dir.path(), work, Utc::now()).unwrap().is_some());
+        assert_eq!(wide(&db, &trakt, dir.path(), work, Utc::now()).unwrap().unwrap(), format!("data:image/webp;base64,{}", STANDARD.encode(picture())));
         down.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(wide(&db, &trakt, dir.path(), work, Utc::now() + Duration::days(KEEP_DAYS + 1)).unwrap().is_some());
     }

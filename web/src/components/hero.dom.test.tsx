@@ -47,9 +47,22 @@ it("never shows one work's late picture on another, and asks again on the next v
   expect(ask.mock.calls).toEqual([[4], [5], [4]]);
 });
 
+it("drops the picture when asking again fails, or when it cannot be drawn", async () => {
+  vi.spyOn(api, "workArt").mockResolvedValueOnce("data:6").mockRejectedValueOnce("offline").mockRejectedValueOnce("offline").mockResolvedValueOnce("data:broken");
+  await show(6);
+  expect(wide()).toBe("data:6");
+  await show(7);
+  await show(6);
+  expect(wide()).toBeUndefined();
+  await show(8);
+  await act(async () => box.querySelector('[data-slot="wide-art"] img')!.dispatchEvent(new Event("error")));
+  expect(wide()).toBeUndefined();
+  expect(box.querySelector('.hero-cover img[src="cover-8"]')).not.toBeNull();
+});
+
 it("a title of Chinese characters alone is Chinese", () => {
   expect(titleLang({ name: "罗小黑战记 学前篇", name_cn: "" })).toBe("zh-Hans");
   expect(titleLang({ name: "氷の城壁", name_cn: "" })).toBe("ja");
   expect(titleLang({ name: "氷の城壁", name_cn: "冰之城墙" })).toBe("zh-Hans");
-  expect(titleLang({ name: "BLEACH", name_cn: "" })).toBe("ja");
+  for (const name of ["BLEACH", "頭文字D", ""]) expect(titleLang({ name, name_cn: "" })).toBe("ja");
 });
