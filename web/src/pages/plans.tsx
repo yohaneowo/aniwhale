@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, useState } from "react";
+import { Notice, PageHeader, SectionTitle } from "@/components/page";
 import { PlanCard } from "@/components/plan-card";
 import { Button } from "@/components/ui/button";
 import { api, errorText } from "@/lib/api";
@@ -84,31 +85,30 @@ export const PlansPage = memo(function PlansPage({ onChange }: { onChange: () =>
   const discard = (planId: number) => run(() => api.discardPlan(planId));
 
   return (
-    <div className="flex flex-col gap-4">
-      <h1 className="text-xl font-semibold">待確認寫入</h1>
-      <p className="text-sm text-muted-foreground">
-        看完一集或評分後，app 會先讀回 Trakt 現況、算出要寫的差異放在這裡，不會自己送出。
-        {live === null
-          ? "「實寫」設定" in errors ? "確認按鈕先停用。" : "正在讀「實寫」設定…"
-          : live
-            ? "實寫已開啟：按確認就會寫入 Trakt。"
-            : "實寫關閉中（設定頁可開）：按確認只做試跑，記下會送出的內容。"}
-      </p>
+    <div className="flex flex-col gap-6">
+      <PageHeader
+        title="待確認寫入"
+        note={
+          <p className={live ? "text-destructive" : "text-muted-foreground"}>
+            {live === null
+              ? "「實寫」設定" in errors ? "確認按鈕先停用。" : "正在讀「實寫」設定…"
+              : live
+                ? "實寫已開啟：按確認就會寫入 Trakt。"
+                : "實寫關閉中：按確認只做試跑，不會送出。"}
+          </p>
+        }
+      />
       {Object.keys(errors).length > 0 && (
         <div role="alert" className="text-sm text-destructive">
           {Object.entries(errors).map(([label, error]) => <p key={label}>讀不到{label}：{error}</p>)}
           <Button variant="outline" size="sm" disabled={busy} onClick={load}>再試一次</Button>
         </div>
       )}
-      {msg && (
-        <p role="status" className="rounded-lg border px-3 py-2 text-sm">
-          {msg}
-        </p>
-      )}
+      {msg && <Notice>{msg}</Notice>}
       {open.length > 0 && (
-        <section className="flex flex-col gap-2" aria-label="未結案">
-          <h2 className="font-medium">未結案的寫入</h2>
-          <p className="text-sm text-muted-foreground">
+        <section className="flex flex-col gap-4" aria-label="未結案">
+          <SectionTitle>未結案的寫入</SectionTitle>
+          <p className="max-w-[72ch] text-xs text-muted-foreground">
             「送出中」是正在送；「送出中斷」是上次 app 在送出途中關閉或出錯，已送出的請求結果不明。按「重新對帳」會重新讀 Trakt，還缺的項目變成新的差異等你確認。
           </p>
           {open.map((v) => (
@@ -124,14 +124,14 @@ export const PlansPage = memo(function PlansPage({ onChange }: { onChange: () =>
         </section>
       )}
       {holds.length > 0 && (
-        <section className="flex flex-col gap-2" aria-label="待對帳">
-          <h2 className="font-medium">待對帳（{holds.length}）</h2>
-          <p className="text-sm text-muted-foreground">
+        <section className="flex flex-col gap-4" aria-label="待對帳">
+          <SectionTitle>待對帳（{holds.length}）</SectionTitle>
+          <p className="max-w-[72ch] text-xs text-muted-foreground">
             這些項目送出後沒收到 Trakt 的明確回覆，或 Trakt 讀回還看不到。在讀回確認之前，app 不會再寫它們；每次產生差異都會自動核對。你在 Trakt 網站確認「沒有這筆」時，可以按「重新開放寫入」。
           </p>
-          <ul className="flex flex-col divide-y rounded-lg border text-sm">
+          <ul className="flex flex-col divide-y border-y">
             {holds.map((h) => (
-              <li key={h.hold.id} className="flex flex-wrap items-center gap-2 px-3 py-2">
+              <li key={h.hold.id} className="flex flex-wrap items-center gap-3 py-3.5">
                 <span className="flex-1">
                   {h.work_name ? `${h.work_name}：` : ""}
                   {h.item}（{h.hold.state === "unknown" ? "沒有收到回覆" : "已送出，Trakt 讀回還看不到"}，{h.hold.created_at}）
@@ -145,13 +145,13 @@ export const PlansPage = memo(function PlansPage({ onChange }: { onChange: () =>
         </section>
       )}
       {pending === null && !("待確認差異" in errors) && <p className="text-sm text-muted-foreground">讀取中…</p>}
-      {pending?.length === 0 && <p className="text-sm text-muted-foreground">沒有待確認的差異。</p>}
+      {pending?.length === 0 && <p className="py-6 text-muted-foreground">沒有待確認的差異。看完一集或評分後，要寫的內容會先出現在這裡。</p>}
       {pending?.map((v) => (
         <PlanCard key={v.plan.id} view={v} liveWrite={live} busy={busy} onConfirm={confirm} onDiscard={discard} />
       ))}
       {history.length > 0 && (
         <>
-          <h2 className="pt-4 font-medium">最近處理過的</h2>
+          <SectionTitle className="pt-4">最近處理過的</SectionTitle>
           {history.map((v) => (
             <PlanCard key={v.plan.id} view={v} liveWrite={live} />
           ))}

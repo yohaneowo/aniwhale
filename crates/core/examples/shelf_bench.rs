@@ -39,8 +39,9 @@ fn original_shelf(db: &Db) -> Result<Vec<ShelfItem>> {
         let status = store::mapping(db, work.id)?.map(|m| m.status.as_str().to_string());
         let files = store::files_of_work(db, work.id)?.len();
         let watched = store::watched_episodes(db, work.id)?.len();
+        let rating = store::local_rating(db, work.id)?;
         let planned = pending.contains(&work.id);
-        out.push(ShelfItem { work, mapping_status: status, files, watched, pending_plan: planned });
+        out.push(ShelfItem { work, mapping_status: status, files, watched, rating, pending_plan: planned });
     }
     Ok(out)
 }

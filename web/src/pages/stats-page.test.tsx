@@ -6,6 +6,7 @@ vi.mock("react", () => mockReact());
 
 import { setInvoker } from "@/lib/api";
 import type { Dashboard, StatsRange, StatsRefresh, StatsScope, StatsView } from "@/lib/stats-types";
+import { Notice } from "@/components/page";
 import { StatsBoard, StatsPage } from "@/pages/stats";
 
 // ---- the IPC stand-in: every dashboard and refresh answer is held until the test releases it
@@ -30,13 +31,14 @@ const dashboard = (range: StatsRange, scope: StatsScope, distinct: number): Dash
   unmapped: 0,
   resume: [],
   bars: [],
+  days: [],
   progress: [],
   stalled: [],
   ratings: { counts: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], total: 0, enough: false },
 });
 const view = (range: StatsRange, scope: StatsScope, distinct: number): StatsView => ({ dashboard: dashboard(range, scope, distinct), member: false, moviehub_url: "" });
 
-const { render, settle } = renderer(() => StatsPage({ onPlayStarted: () => undefined }));
+const { render, settle } = renderer(() => StatsPage());
 /** The board shown (what the numbers below the toolbar are of), or none. */
 const board = (tree: ReactElement) => [...elements(tree)].find((e) => e.type === StatsBoard)?.props as { view: StatsView } | undefined;
 /** The range tab that is selected in the toolbar. */
@@ -140,7 +142,7 @@ describe("StatsPage (phase 3b fix 1, review 1 H2: late and out-of-order answers 
     refreshes[0].resolve({ outcome: "session_changed" });
     const tree = await settle();
     expect(dashboards.slice(1).map((d) => d.range)).toEqual(["season"]);
-    const status = [...elements(tree)].find((e) => (e.props as { role?: string }).role === "status" && String((e.props as { children?: unknown }).children).includes("登入換了"));
+    const status = [...elements(tree)].find((e) => e.type === Notice && String((e.props as { children?: unknown }).children).includes("登入換了"));
     expect(status).toBeDefined();
   });
 });

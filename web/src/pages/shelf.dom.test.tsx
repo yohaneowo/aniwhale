@@ -16,6 +16,7 @@ it("skips grid work on parent refreshes but applies late badges, navigation and 
     mapping_status: "uncertain",
     files: 1,
     watched: 0,
+    rating: null,
     pending_plan: true,
   };
   const go = vi.fn();
@@ -49,7 +50,7 @@ it("skips grid work on parent refreshes but applies late badges, navigation and 
 
     await act(async () => loadMedia({ 7: { cached: 2, bt: 3, danmaku: 4 } }));
     expect(document.activeElement).toBe(button);
-    expect(box.textContent).toContain("快取 2");
+    expect(button.title).toBe("本機 1 · 快取 2 · BT 1 · 彈幕 4");
     expect(button.getAttribute("aria-label")).toBe("First 0/12 集 本機 1 快取 2 BT 1 彈幕 4 對照待確認 待確認寫入");
     await act(async () => button.click());
     expect(go).toHaveBeenCalledWith({ page: "work", workId: 7 });
@@ -57,7 +58,7 @@ it("skips grid work on parent refreshes but applies late badges, navigation and 
     await render(1);
     expect(shelf).toHaveBeenCalledTimes(2);
     expect(box.textContent).toContain("1/12 集");
-    expect(box.textContent).not.toContain("快取 2");
+    expect(box.querySelector("li button")!.getAttribute("title")).toBe("本機 1");
   } finally {
     await act(async () => root.unmount());
     box.remove();

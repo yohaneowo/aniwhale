@@ -38,7 +38,7 @@ export function TheaterReminder({ movie, onCancel, onConfirm }: { movie: boolean
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="theater-reminder-title"
-        className="flex w-full max-w-md flex-col gap-3 rounded-xl bg-popover p-4 text-sm text-popover-foreground ring-1 ring-foreground/10"
+        className="flex w-full max-w-md flex-col gap-4 rounded-2xl bg-popover p-6 text-sm text-popover-foreground ring-1 ring-foreground/10"
         onKeyDown={(e) => {
           if (e.key === "Tab") {
             e.preventDefault();
@@ -53,7 +53,7 @@ export function TheaterReminder({ movie, onCancel, onConfirm }: { movie: boolean
           }
         }}
       >
-        <h2 id="theater-reminder-title" className="font-semibold">
+        <h2 id="theater-reminder-title" className="text-base font-semibold">
           {t.title}
         </h2>
         {t.lines.map((l, i) => (

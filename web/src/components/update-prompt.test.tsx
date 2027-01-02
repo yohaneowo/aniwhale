@@ -49,8 +49,9 @@ describe("update prompt", () => {
 describe("設定 → 更新", () => {
   it("shows the switch and the state", () => {
     const h = renderToString(<UpdateCard s={status({ downloaded: true })} locked={false} onAuto={() => undefined} onCheck={() => undefined} />).replaceAll("<!-- -->", "");
-    expect(h).toContain("自動更新：<strong>開</strong>");
-    expect(h).toContain("關閉自動更新");
+    const auto = h.match(/<[^>]*role="switch"[^>]*>/)?.[0];
+    expect(auto).toContain('aria-label="自動更新"');
+    expect(auto).toContain('aria-checked="true"');
     expect(h).toContain("新版本 0.1.1 已下載好，關閉 app 時會自動安裝");
     expect(updateSummary(status({ available: null }))).toBe("已經是最新版本");
     expect(updateSummary(status({ configured: false }))).toContain("沒有設定更新網址");

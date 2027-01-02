@@ -132,6 +132,7 @@ export function btLabel(b: BtView): string {
   if (b.finished) return "快取（已下載）";
   if (b.state === "running") return `BT 下載中 ${b.percent === null ? "" : `${Math.floor(b.percent)}%`}`.trim();
   if (b.state === "error") return "BT 出錯";
+  if (b.state === "complete") return "找不到下載的檔案";
   if (b.percent && b.percent > 0) return `BT 未完成 ${Math.floor(b.percent)}%`;
   return "BT（還沒開始）";
 }

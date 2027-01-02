@@ -26,9 +26,9 @@ export function MemberWatches({ queue, notify, note, busy, onFlush }: Props) {
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center gap-2">
-        <h2 className="text-lg font-semibold">觀看通知</h2>
+        <h2 className="text-xl font-semibold">觀看通知</h2>
         <span className="text-xs text-muted-foreground">
-          app 寫完 Trakt 後順便告訴伺服器看完哪一集；只用來在網站顯示和統計，不算 owo、不退幣。只有網站綁的 Trakt 和 app 登入的 Trakt 是同一個帳號時才會產生，而且只以當時登入的會員身分送出。
+          寫完 Trakt 後通知網站你看完哪一集，只用來顯示和統計，不算 owo、不退幣。網站和 app 的 Trakt 要是同一個帳號。
         </span>
       </div>
       {!ready && (
@@ -55,7 +55,7 @@ export function MemberWatches({ queue, notify, note, busy, onFlush }: Props) {
       {queue.items.length > 0 && (
         <ul className="flex flex-col gap-1 text-sm">
           {queue.items.map((it) => (
-            <li key={it.event.event_id} className="flex flex-wrap gap-x-3 rounded-lg border px-3 py-1.5">
+            <li key={it.event.event_id} className="flex flex-wrap gap-x-3 rounded-xl bg-card px-4 py-2.5">
               <span className="font-medium">{watchLine(it.event)}</span>
               {it.held && <span className="text-destructive">暫停（別的會員身分的）</span>}
               <span className="text-muted-foreground">看完 {new Date(it.event.watched_at).toLocaleString()}</span>

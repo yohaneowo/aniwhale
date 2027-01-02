@@ -88,6 +88,7 @@ it.each(["library", "work"] as const)("keeps %s rows out of App polls and plays 
     version: ++version, now: { ...playing, position: version * 3 },
   }));
   await mount(page === "library" ? { page } : { page, workId: 7 });
+  if (page === "work") await act(async () => box.querySelector<HTMLButtonElement>('button[data-ep="2"]')!.click());
   const play = box.querySelector<HTMLButtonElement>(page === "library" ? "main li:nth-child(2) button" : 'button[title="2.mkv"]')!;
   expect(play.disabled).toBe(true);
   expect(render).toHaveBeenCalled();

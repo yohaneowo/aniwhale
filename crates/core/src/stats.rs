@@ -37,7 +37,7 @@
 //!   does not read it yet — owner decision).
 
 use crate::db::Db;
-use crate::model::{Air, Kind, MapStatus, WATCHED_THRESHOLD};
+use crate::model::{next_state, Air, EpisodeState, Kind, MapStatus, WATCHED_THRESHOLD};
 use crate::store::{self, Shelf};
 use crate::trakt::{Guard, Trakt};
 use anyhow::{bail, Result};
@@ -60,6 +60,8 @@ pub const CHECK_INTERVAL: Duration = Duration::minutes(10);
 pub const RESUME_LIMIT: usize = 5;
 /// How many episode labels one bar keeps for its details.
 pub const BAR_DETAIL_LIMIT: usize = 40;
+/// how many days the home page's timeline shows
+pub const TIMELINE_DAYS: i64 = 14;
 
 // ------------------------------------------------------------ the time range
 
@@ -656,6 +658,8 @@ pub struct ShelfWork {
     pub mapping_status: Option<MapStatus>,
     /// episodes the app recorded as watched (local events)
     pub local_watched: BTreeSet<u32>,
+    /// when each of them was first recorded as watched
+    pub local_at: BTreeMap<u32, DateTime<Utc>>,
     /// the newest local progress or mark event
     pub last_local_at: Option<DateTime<Utc>>,
 }
@@ -679,11 +683,17 @@ pub fn shelf_works(db: &Db) -> Result<Vec<ShelfWork>> {
         let movie = crate::mapping::MOVIE_PLATFORMS.contains(&w.platform.as_str()) || mapping.as_ref().is_some_and(|m| m.kind == Kind::Movie);
         let eps = if movie { Some(1) } else { w.eps };
         let local_watched = store::watched_episodes(db, w.id)?;
-        let last_local_at = store::events(db, w.id)?
-            .into_iter()
-            .filter(|e| matches!(e.event, crate::model::EpisodeEvent::Progress(_) | crate::model::EpisodeEvent::MarkWatched))
-            .filter_map(|e| e.at.and_then(|a| DateTime::parse_from_rfc3339(&a).ok()).map(|t| t.to_utc()))
-            .max();
+        let events = store::events(db, w.id)?;
+        let time = |e: &crate::model::LocalEvent| e.at.as_deref().and_then(|a| DateTime::parse_from_rfc3339(a).ok()).map(|t| t.to_utc());
+        let mut local_at = BTreeMap::new();
+        for e in &events {
+            if next_state(EpisodeState::None, e.event) == EpisodeState::Watched {
+                if let Some(t) = time(e) {
+                    local_at.entry(e.ep).or_insert(t);
+                }
+            }
+        }
+        let last_local_at = events.iter().filter(|e| matches!(e.event, crate::model::EpisodeEvent::Progress(_) | crate::model::EpisodeEvent::MarkWatched)).filter_map(time).max();
         out.push(ShelfWork {
             id: w.id,
             title: if w.name_cn.is_empty() { w.name.clone() } else { w.name_cn.clone() },
@@ -692,6 +702,7 @@ pub fn shelf_works(db: &Db) -> Result<Vec<ShelfWork>> {
             mapping,
             mapping_status,
             local_watched,
+            local_at,
             last_local_at,
         });
     }
@@ -796,6 +807,25 @@ pub struct Bar {
     pub items: Vec<String>,
 }
 
+/// A work watched on a day, and how many of its episodes.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DayWork {
+    /// None: a Trakt play of something not on the shelf
+    pub work_id: Option<i64>,
+    pub title: String,
+    pub episodes: u32,
+}
+
+/// One local day of the home page's timeline.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DayRow {
+    /// ISO date
+    pub date: String,
+    pub episodes: u32,
+    /// the one watched last comes first
+    pub works: Vec<DayWork>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ProgressRow {
     pub work_id: i64,
@@ -866,6 +896,8 @@ pub struct Dashboard {
     pub unmapped: u32,
     pub resume: Vec<ResumeRow>,
     pub bars: Vec<Bar>,
+    /// the last [`TIMELINE_DAYS`] days up to today, whatever the range; oldest first
+    pub days: Vec<DayRow>,
     pub progress: Vec<ProgressRow>,
     pub stalled: Vec<StalledRow>,
     pub ratings: Ratings,
@@ -1050,6 +1082,18 @@ pub fn dashboard<Tz: TimeZone>(range: Range, scope: Scope, inp: Inputs<'_, Tz>) 
             (h.watched_at, label)
         })
         .collect();
+    // the timeline: Trakt's plays, plus what was watched here and is not on Trakt yet
+    let mut watched: Vec<Watched> = plays
+        .iter()
+        .map(|(h, x)| match x.first() {
+            Some(x) => Watched { at: h.watched_at, work_id: Some(inp.works[x.work].id), title: &inp.works[x.work].title, item: Ok(x.episode) },
+            None => Watched { at: h.watched_at, work_id: None, title: &h.title, item: Err(&h.key) },
+        })
+        .collect();
+    for (i, w) in inp.works.iter().enumerate() {
+        watched.extend(w.local_at.iter().filter(|(e, _)| !first_play[i].contains_key(e)).map(|(e, t)| Watched { at: *t, work_id: Some(w.id), title: &w.title, item: Ok(*e) }));
+    }
+    let days = days(inp.now.clone(), watched);
     let bars = bars(range, inp.now, &labelled);
 
     // the ratings in scope and in the range
@@ -1092,10 +1136,46 @@ pub fn dashboard<Tz: TimeZone>(range: Range, scope: Scope, inp: Inputs<'_, Tz>) 
         unmapped: inp.works.iter().filter(|w| w.shelf == Some(Shelf::Watching) && w.mapping.is_none() && !w.skipped()).count() as u32,
         resume: inp.resume,
         bars,
+        days,
         progress,
         stalled,
         ratings: Ratings { counts, total, enough: total as usize >= RATINGS_ENOUGH },
     }
+}
+
+/// One episode (or movie) watched, for the timeline.
+struct Watched<'a> {
+    at: DateTime<Utc>,
+    work_id: Option<i64>,
+    title: &'a str,
+    /// the work's own episode, or what Trakt calls it when it is not on the shelf
+    item: Result<u32, &'a ItemKey>,
+}
+
+/// The last [`TIMELINE_DAYS`] local days, empty ones too. An episode counts
+/// once a day, however often it was played.
+fn days<Tz: TimeZone>(now: DateTime<Tz>, mut watched: Vec<Watched<'_>>) -> Vec<DayRow> {
+    let today = now.date_naive();
+    let zone = now.timezone();
+    watched.sort_by_key(|w| std::cmp::Reverse(w.at));
+    (0..TIMELINE_DAYS)
+        .rev()
+        .map(|ago| {
+            let day = today - Duration::days(ago);
+            let mut seen = HashSet::new();
+            let mut works: Vec<DayWork> = vec![];
+            for w in watched.iter().filter(|w| w.at.with_timezone(&zone).date_naive() == day) {
+                if !seen.insert((w.work_id, w.item)) {
+                    continue;
+                }
+                match works.iter_mut().find(|x| x.work_id == w.work_id && x.title == w.title) {
+                    Some(x) => x.episodes += 1,
+                    None => works.push(DayWork { work_id: w.work_id, title: w.title.to_string(), episodes: 1 }),
+                }
+            }
+            DayRow { date: day.to_string(), episodes: seen.len() as u32, works }
+        })
+        .collect()
 }
 
 /// Bucket boundaries of a range, in the owner's zone: days of the week,
@@ -1213,7 +1293,17 @@ mod tests {
     }
 
     fn work(id: i64, title: &str, shelf: Option<Shelf>, eps: Option<u32>, mapping: Option<Mapped>) -> ShelfWork {
-        ShelfWork { id, title: title.into(), shelf, eps, mapping_status: mapping.as_ref().map(|_| MapStatus::Auto), mapping, local_watched: BTreeSet::new(), last_local_at: None }
+        ShelfWork {
+            id,
+            title: title.into(),
+            shelf,
+            eps,
+            mapping_status: mapping.as_ref().map(|_| MapStatus::Auto),
+            mapping,
+            local_watched: BTreeSet::new(),
+            local_at: BTreeMap::new(),
+            last_local_at: None,
+        }
     }
 
     fn build(range: Range, scope: Scope, s: Option<&Snapshot>, works: &[ShelfWork]) -> Dashboard {
@@ -1325,6 +1415,36 @@ mod tests {
         assert_eq!(d.bars[0].items, vec!["A 第 1 集", "A 第 1 集", "A 第 2 集"]);
         assert_eq!(d.bars[1].items, vec!["M（電影）"], "a mapped movie is labelled as one");
         assert_eq!((d.bars[5].label.as_str(), d.bars[5].items.as_slice()), ("11/5", &["M（電影）".to_string()][..]));
+    }
+
+    /// The timeline is the last 14 local days whatever the range: a Trakt play and the local record of
+    /// the same episode count once, one not on Trakt yet counts too, and a rewatch on a day adds nothing.
+    #[test]
+    fn the_timeline_joins_trakt_and_local_records_by_local_day() {
+        let mut a = work(1, "A", Some(Shelf::Watching), Some(12), Some(mapped(42, 1, 1, None)));
+        a.local_at = BTreeMap::from([(2, at("2026-11-20T02:00:00Z")), (3, at("2026-11-27T16:30:00Z"))]);
+        let b = work(2, "B", Some(Shelf::Watching), Some(12), Some(mapped(50, 1, 1, None)));
+        let s = snapshot(
+            vec![
+                ep(1, 42, 1, 2, "2026-11-27T15:59:00Z"), // 23:59 on the 27th in Taipei; on Trakt, so the local record of episode 2 is not used
+                ep(2, 42, 1, 2, "2026-11-27T12:00:00Z"), // the same day again
+                ep(3, 50, 1, 1, "2026-11-27T17:00:00Z"), // the 28th, after A's episode 3
+                ep(4, 77, 1, 1, "2026-11-28T01:00:00Z"), // not on the shelf
+                ep(5, 42, 1, 1, "2026-10-01T12:00:00Z"), // long ago
+            ],
+            vec![],
+        );
+        let d = build(Range::All, Scope::Shelf, Some(&s), &[a.clone(), b.clone()]);
+        assert_eq!(d.days.len(), 14);
+        assert_eq!(d.days[13].date, now().date_naive().to_string(), "today is last");
+        let day = |d: &Dashboard, date: &str| d.days.iter().find(|x| x.date == date).cloned().unwrap();
+        let of = |id, title: &str, episodes| DayWork { work_id: id, title: title.into(), episodes };
+        assert_eq!(day(&d, "2026-11-20").episodes, 0);
+        assert_eq!(day(&d, "2026-11-27"), DayRow { date: "2026-11-27".into(), episodes: 1, works: vec![of(Some(1), "A", 1)] });
+        assert_eq!(day(&d, "2026-11-28"), DayRow { date: "2026-11-28".into(), episodes: 2, works: vec![of(Some(2), "B", 1), of(Some(1), "A", 1)] });
+        let all = build(Range::Week, Scope::AllTrakt, Some(&s), &[a, b]);
+        assert_eq!(day(&all, "2026-11-28").episodes, 3, "the whole history has the other show too");
+        assert_eq!(day(&all, "2026-11-28").works[0].work_id, None);
     }
 
     /// 全部 Trakt 歷史 counts plays of shows not on the shelf too; the shelf

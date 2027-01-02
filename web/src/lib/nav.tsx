@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useMemo, useState } from "react";
 
 // In-app navigation (the web view has no address bar): a page name plus an optional work id.
-export type Page = "shelf" | "calendar" | "library" | "cache" | "playing" | "stats" | "plans" | "member" | "settings" | "work";
+export type Page = "home" | "shelf" | "calendar" | "library" | "cache" | "playing" | "stats" | "plans" | "member" | "settings" | "work";
 export type Route = { page: Page; workId?: number };
 
 type NavValue = { route: Route; go: (route: Route) => void; back: () => void };
@@ -9,7 +9,7 @@ type NavValue = { route: Route; go: (route: Route) => void; back: () => void };
 const NavContext = createContext<NavValue>({ route: { page: "shelf" }, go: () => undefined, back: () => undefined });
 
 export function NavProvider({ children, initial }: { children: React.ReactNode; initial?: Route }) {
-  const [stack, setStack] = useState<Route[]>([initial ?? { page: "shelf" }]);
+  const [stack, setStack] = useState<Route[]>([initial ?? { page: "home" }]);
   const go = useCallback((route: Route) => {
     setStack((s) => [...s.slice(-20), route]);
     window.scrollTo?.(0, 0);

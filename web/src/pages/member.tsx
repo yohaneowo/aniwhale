@@ -1,4 +1,7 @@
+import { ChevronRightIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Notice, PageHeader } from "@/components/page";
+import { TEXT_TAB } from "@/components/ui/segmented";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { MemberCalendarView } from "@/components/member-calendar";
@@ -266,16 +269,9 @@ export function MemberPage() {
   if (!status) return <p className="text-sm text-muted-foreground">{loading ? "讀取中…" : msg ?? "讀不到會員狀態"}</p>;
 
   return (
-    <div className="flex flex-col gap-4">
-      <div className="flex flex-wrap items-center gap-3">
-        <h1 className="text-xl font-semibold">會員</h1>
-        <span className="text-xs text-muted-foreground">yohaneowo.com 會員模式：一般功能不受影響；這裡的東西都不會寫 Trakt</span>
-      </div>
-      {msg && (
-        <p role="status" className="rounded-lg border px-3 py-2 text-sm">
-          {msg}
-        </p>
-      )}
+    <div className="flex flex-col gap-6">
+      <PageHeader title="會員" note={<p className="text-muted-foreground">用 yohaneowo.com 的追番日曆和推薦。這裡不會寫 Trakt。</p>} />
+      {msg && <Notice>{msg}</Notice>}
       {!status.logged_in && (
         <MemberLoginCard
           status={status}
@@ -309,7 +305,7 @@ export function MemberPage() {
       )}
       {status.logged_in && (
         <>
-          <div className="flex flex-wrap items-center gap-2 rounded-lg border px-3 py-2 text-sm">
+          <div className="flex flex-wrap items-center gap-3 rounded-2xl bg-card px-5 py-3.5">
             <span>{signedInLine(status)}</span>
             {quota && <span className="text-muted-foreground">· 推薦今天還剩 {quota.remaining_today} 次</span>}
             {status.error && <span className="text-destructive">· {status.error}</span>}
@@ -331,7 +327,7 @@ export function MemberPage() {
             <p className="text-sm text-destructive">不知道 {status.site_base} 的 admin 網址：到下方「進階」填上。</p>
           ) : (
             <>
-              <nav className="flex gap-1 border-b text-sm" aria-label="會員功能">
+              <nav className="inline-flex h-9 w-fit items-center gap-6" aria-label="會員功能">
                 {(
                   [
                     ["calendar", "追番日曆"],
@@ -343,7 +339,7 @@ export function MemberPage() {
                     key={t}
                     type="button"
                     aria-current={tab === t ? "page" : undefined}
-                    className={tab === t ? "-mb-px border-b-2 border-primary px-3 py-1.5 font-medium" : "px-3 py-1.5 text-muted-foreground hover:text-foreground"}
+                    className={TEXT_TAB}
                     onClick={() => setTab(t)}
                   >
                     {label}
@@ -379,9 +375,9 @@ export function MemberPage() {
           )}
         </>
       )}
-      <details className="rounded-lg border px-3 py-2 text-sm">
-        <summary className="cursor-pointer text-muted-foreground">進階：admin 網址</summary>
-        <div className="mt-3 flex flex-col gap-2">
+      <details className="group max-w-[760px]">
+        <summary className="flex w-fit items-center gap-1 rounded-md px-1 text-tint-text outline-none hover:underline focus-visible:ring-3 focus-visible:ring-ring/50"><ChevronRightIcon aria-hidden="true" className="size-4 transition-transform group-open:rotate-90" />進階：admin 網址</summary>
+        <div className="mt-4 flex flex-col gap-3 rounded-2xl bg-card p-5">
           <p className="text-muted-foreground">
             會員功能打的是網站的 admin。yohaneowo.com → admin.yohaneowo.com 是固定的，改不了；本機測試 http://127.0.0.1 → 同一個網址。別的網站要在這裡填（只填網址本身，不帶路徑）。目前：
             <strong> {status.admin_base ?? "不知道"}</strong>
@@ -391,7 +387,7 @@ export function MemberPage() {
           ) : (
             <>
               <div className="flex items-center gap-2">
-                <Input className="w-96" value={adminBase} onChange={(e) => setAdminBase(e.target.value)} placeholder="留空＝照上面的對應" />
+                <Input className="max-w-md" value={adminBase} onChange={(e) => setAdminBase(e.target.value)} placeholder="留空＝照上面的對應" />
                 <Button variant="outline" size="sm" disabled={locked} onClick={() => run(async () => void (await statusCall(() => memberApi.setAdminBase(adminBase))), "已儲存")}>
                   儲存
                 </Button>

@@ -63,7 +63,7 @@ export function ModeToggle() {
   }
 
   return (
-    <Button variant="ghost" size="icon" aria-label="切換深色／淺色" onClick={toggle} className="theme-toggle">
+    <Button variant="ghost" size="icon-sm" aria-label="切換深色／淺色" onClick={toggle} className="theme-toggle">
       <SunIcon className="dark:hidden" />
       <MoonIcon className="hidden dark:block" />
     </Button>

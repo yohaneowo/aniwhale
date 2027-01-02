@@ -1079,6 +1079,8 @@ pub struct ShelfItem {
     pub mapping_status: Option<String>,
     pub files: usize,
     pub watched: usize,
+    /// The latest in-app rating of the work.
+    pub rating: Option<u8>,
     pub pending_plan: bool,
 }
 
@@ -1109,10 +1111,12 @@ pub fn shelf_items(db: &Db) -> Result<Vec<ShelfItem>> {
     while let Some(row) = rows.next()? {
         let work = work_row(row)?;
         let status: Option<String> = row.get("mapping_status")?;
+        let has_events: bool = row.get("has_events")?;
         out.push(ShelfItem {
             mapping_status: status.map(|s| MapStatus::parse(&s).unwrap_or(MapStatus::Uncertain).as_str().to_string()),
             files: counts.get(&work.id).copied().unwrap_or_default(),
-            watched: if row.get("has_events")? { watched_episodes(db, work.id)?.len() } else { 0 },
+            watched: if has_events { watched_episodes(db, work.id)?.len() } else { 0 },
+            rating: if has_events { local_rating(db, work.id)? } else { None },
             pending_plan: pending.contains(&work.id),
             work,
         });
@@ -1597,6 +1601,7 @@ mod tests {
         assert_eq!(items.iter().map(|i| i.work.id).collect::<Vec<_>>(), [first, third, second]);
         assert_eq!(items.iter().map(|i| i.mapping_status.as_deref()).collect::<Vec<_>>(), [Some("uncertain"), None, Some("not_found")]);
         assert_eq!(items.iter().map(|i| i.watched).collect::<Vec<_>>(), [1, 0, 0]);
+        assert_eq!(items.iter().map(|i| i.rating).collect::<Vec<_>>(), [None, None, Some(8)]);
         Ok(())
     }
 

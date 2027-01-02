@@ -16,6 +16,12 @@ export type Counter = {
 
 export type Bar = { start: string; label: string; count: number; items: string[] };
 
+/** a work watched on a day; work_id null: a Trakt play of something not on the shelf */
+export type DayWork = { work_id: number | null; title: string; episodes: number };
+
+/** One local day ("2026-12-20"); works: the one watched last comes first. */
+export type DayRow = { date: string; episodes: number; works: DayWork[] };
+
 export type ProgressRow = {
   work_id: number;
   title: string;
@@ -70,6 +76,8 @@ export type Dashboard = {
   unmapped: number;
   resume: ResumeRow[];
   bars: Bar[];
+  /** the last 14 days up to today, whatever the range; oldest first */
+  days: DayRow[];
   progress: ProgressRow[];
   stalled: StalledRow[];
   ratings: RatingsDist;

@@ -21,6 +21,8 @@ export type ShelfItem = {
   mapping_status: MapStatus | null;
   files: number;
   watched: number;
+  /** the latest in-app rating */
+  rating: number | null;
   pending_plan: boolean;
 };
 
