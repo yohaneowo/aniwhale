@@ -1215,6 +1215,12 @@ impl Db {
         Ok(())
     }
 
+    /// Drop the one row of exactly this key.
+    pub fn cache_delete(&self, key: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM cache WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
     /// Drop every cache entry whose key starts with `prefix` (compared as
     /// text, no wildcards); returns how many went.
     pub fn cache_delete_prefix(&self, prefix: &str) -> Result<usize> {

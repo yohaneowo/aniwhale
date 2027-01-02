@@ -1553,9 +1553,17 @@ fn the_websites_statistics_are_kept_for_their_member_only() {
     admin_down(&w);
     assert_eq!(watched(true), Some((386, true, true)), "admin down: the numbers kept, and why");
     assert_eq!(watched(true), Some((386, false, false)));
-    // an admin without the route: the app's own numbers
+    // an admin without the route: the app's own numbers; another port of the same site keeps its own
+    let key: String = rusqlite::Connection::open(w._tmp.path().join(crate::state::DB_FILE))
+        .unwrap()
+        .query_row("SELECT key FROM cache WHERE key LIKE 'member_statistics:%'", [], |r| r.get(0))
+        .unwrap();
+    let other = format!("{key}:8443");
+    db.cache_put(&other, "{}").unwrap();
     w.fake.admin_next.lock().unwrap().push(refused(404, "Not Found"));
     assert_eq!(watched(true), None);
+    assert!(db.cache_get(&key).unwrap().is_none());
+    assert!(db.cache_get(&other).unwrap().is_some());
     let before = asked();
     assert_eq!(watched(false), Some((386, false, false)));
     assert_eq!(asked(), before + 1, "nothing was left to answer from");

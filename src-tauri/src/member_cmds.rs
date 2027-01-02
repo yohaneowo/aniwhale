@@ -1117,7 +1117,7 @@ pub fn statistics_of(st: &AppState, db: &Db, refresh: bool) -> R<Option<MemberSt
         }
         Err(e) if error_of(&e) == Some(MemberError::NotFound) => {
             // the route is gone: what was kept would come back as if it were current
-            db.cache_delete_prefix(&key).map_err(err)?;
+            db.cache_delete(&key).map_err(err)?;
             Ok(None)
         }
         Err(e) => match kept {
