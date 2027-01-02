@@ -184,6 +184,8 @@ pub struct Inner {
     pub db_path: PathBuf,
     pub http: Arc<dyn Http>,
     pub calendar: anime_core::bangumi::CalendarLoader,
+    /// one wide picture is looked up at a time: a second page asking for the same one finds it on the disk
+    pub art: Mutex<()>,
     pub secrets: Arc<dyn SecretStore>,
     /// the Trakt login waiting for the browser, if any
     pub login: LoginControl,
@@ -269,6 +271,7 @@ impl AppState {
             db_path,
             http,
             calendar: Default::default(),
+            art: Default::default(),
             secrets,
             login: LoginControl::default(),
             member_login: LoginControl::default(),

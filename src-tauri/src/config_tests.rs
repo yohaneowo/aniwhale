@@ -87,6 +87,7 @@ fn every_changing_command_is_refused_while_sending() {
         "settings_get",
         "trakt_status",
         "calendar",
+        "work_art",
         "bangumi_subject",
         "shelf",
         "work_detail",

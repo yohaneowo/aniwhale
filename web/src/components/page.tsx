@@ -29,9 +29,12 @@ export function Notice({ children }: { children: React.ReactNode }) {
   );
 }
 
-/** Bangumi's Chinese names are Simplified, the original ones Japanese: each needs its own font. */
-export function titleLang(w: Pick<Work, "name_cn">) {
-  return w.name_cn ? "zh-Hans" : "ja";
+/**
+ * Bangumi's Chinese names are Simplified, the original ones Japanese: each needs its own font. A work
+ * without a Chinese name may be a Chinese one; a Japanese font has no 战 or 记 and would mix two faces.
+ */
+export function titleLang(w: Pick<Work, "name" | "name_cn">) {
+  return w.name_cn || (/\p{Script=Han}/u.test(w.name) && !/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(w.name)) ? "zh-Hans" : "ja";
 }
 
 export function WorkTitleText({ work, className }: { work: Pick<Work, "name" | "name_cn">; className?: string }) {

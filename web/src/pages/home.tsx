@@ -83,7 +83,7 @@ export const HomePage = memo(function HomePage({ onPlayStarted }: { onPlayStarte
   return (
     <div className="flex flex-1 flex-col">
       {/* as tall as the page, less the room the small player takes; the shade follows the panel, not the window */}
-      <HeroArt src={work?.image_url} className="bottom-(--below,0px) h-auto min-h-0 [--shade-full:3rem] [--shade-most:19rem] [--shade-none:38rem]" />
+      <HeroArt work={work} className="bottom-(--below,0px) h-auto min-h-0 [--shade-full:3rem] [--shade-most:19rem] [--shade-none:38rem]" />
       {msg && <Notice>{msg}</Notice>}
       <div className="mt-auto flex flex-wrap items-end justify-between gap-x-10 gap-y-6 pt-10">
         {entry ? (
