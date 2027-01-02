@@ -62,7 +62,7 @@
   --font-sans: var(--font-latin), "PingFang TC", "Noto Sans TC", "Noto Sans SC", "Microsoft JhengHei UI", "Microsoft JhengHei", sans-serif;
   /* Bangumi's Chinese titles are Simplified; JhengHei lacks many of those glyphs and would mix two faces in a line. */
   --font-hans: var(--font-latin), "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
-  --font-ja: var(--font-latin), "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", "Meiryo", sans-serif;
+  --font-ja: var(--font-latin), "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", "Meiryo", "Noto Sans SC", sans-serif;
   --font-geist-mono: "Geist Mono Variable", "Cascadia Mono", Consolas, monospace;
   --background: #fbfaf8;
   --foreground: #1a1917;

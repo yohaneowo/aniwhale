@@ -4,6 +4,7 @@
 //! confirmed that exact diff in the app and turned live writing on
 //! ([`gate`]). Everything else here only reads, plans or stores locally.
 
+pub mod art;
 pub mod bangumi;
 pub mod danmaku;
 pub mod db;

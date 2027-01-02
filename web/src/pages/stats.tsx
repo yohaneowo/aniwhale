@@ -135,7 +135,7 @@ function StatsArt({ days }: { days: DayRow[] }) {
       active = false;
     };
   }, []);
-  return last == null ? null : <HeroArt src={covers.get(last)} className="h-[70dvh] min-h-[34rem]" />;
+  return last == null ? null : <HeroArt work={{ id: last, image_url: covers.get(last) ?? "" }} className="h-[70dvh] min-h-[34rem] [--shade-most:42%] [--shade-none:92%]" />;
 }
 
 /** The dashboard itself (what the tests render). */

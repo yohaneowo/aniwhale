@@ -4,6 +4,7 @@
 use anyhow::Result;
 use serde_json::Value;
 use std::fmt;
+use std::io::Read;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -98,6 +99,18 @@ impl Response {
 
 pub trait Http: Send + Sync {
     fn send(&self, req: &Request) -> Result<Response>;
+
+    /// The status and the body as it is, for pictures ([`Response`] holds text).
+    /// A body longer than `limit` is an error.
+    fn bytes(&self, req: &Request, limit: u64) -> Result<(u16, Vec<u8>)> {
+        let resp = self.send(req)?;
+        within(resp.body.into_bytes(), limit).map(|b| (resp.status, b))
+    }
+}
+
+fn within(body: Vec<u8>, limit: u64) -> Result<Vec<u8>> {
+    anyhow::ensure!(body.len() as u64 <= limit, "回應超過 {limit} 位元組");
+    Ok(body)
 }
 
 /// Real transport (rustls via ureq).
@@ -112,8 +125,8 @@ impl Default for UreqHttp {
     }
 }
 
-impl Http for UreqHttp {
-    fn send(&self, req: &Request) -> Result<Response> {
+impl UreqHttp {
+    fn call(&self, req: &Request) -> Result<ureq::Response> {
         let mut r = self.agent.request(req.method.as_str(), &req.url);
         for (k, v) in &req.headers {
             r = r.set(k, v);
@@ -122,15 +135,28 @@ impl Http for UreqHttp {
             Some(b) => r.send_json(b.clone()),
             None => r.call(),
         };
-        let resp = match result {
-            Ok(resp) => resp,
-            Err(ureq::Error::Status(_, resp)) => resp,
-            Err(e) => return Err(anyhow::anyhow!("{} {}: {}", req.method.as_str(), strip_query(&req.url), e)),
-        };
+        match result {
+            Ok(resp) | Err(ureq::Error::Status(_, resp)) => Ok(resp),
+            Err(e) => Err(anyhow::anyhow!("{} {}: {}", req.method.as_str(), strip_query(&req.url), e)),
+        }
+    }
+}
+
+impl Http for UreqHttp {
+    fn send(&self, req: &Request) -> Result<Response> {
+        let resp = self.call(req)?;
         let status = resp.status();
         let headers = resp.headers_names().into_iter().filter_map(|n| resp.header(&n).map(|v| (n.clone(), v.to_string()))).collect();
         let body = resp.into_string()?;
         Ok(Response { status, headers, body })
+    }
+
+    fn bytes(&self, req: &Request, limit: u64) -> Result<(u16, Vec<u8>)> {
+        let resp = self.call(req)?;
+        let status = resp.status();
+        let mut body = vec![];
+        resp.into_reader().take(limit.saturating_add(1)).read_to_end(&mut body)?;
+        Ok((status, within(body, limit)?))
     }
 }
 

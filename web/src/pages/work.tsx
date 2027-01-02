@@ -160,7 +160,7 @@ export const WorkPage = memo(function WorkPage({
 
   return (
     <div className="flex flex-col gap-10">
-      <HeroArt src={w.image_url} />
+      <HeroArt work={w} className="[--shade-most:40%] [--shade-none:74%]" />
       <header className="flex flex-col">
         <Button variant="ghost" size="sm" className="-ml-3 w-fit" onClick={back}>
           <ChevronLeftIcon /> 返回

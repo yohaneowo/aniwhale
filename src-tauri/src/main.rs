@@ -209,6 +209,7 @@ fn main() {
             commands::trakt_login_reopen,
             commands::trakt_logout,
             commands::calendar,
+            commands::work_art,
             commands::bangumi_subject,
             commands::add_work,
             commands::shelf,

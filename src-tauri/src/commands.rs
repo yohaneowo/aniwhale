@@ -10,6 +10,7 @@
 use crate::media_cmds::{self, PlayStarted};
 use crate::plays;
 use crate::state::{AppState, S_CLIENT_ID, S_MPV, S_REDIRECT};
+use anime_core::art;
 use anime_core::bangumi::{self, Calendar, CalendarLoad};
 use anime_core::gate::{self, Outcome};
 use anime_core::library::{self, ScanReport};
@@ -298,6 +299,27 @@ pub fn trakt_logout(state: State<AppState>) -> R<()> {
 #[tauri::command(async)]
 pub fn calendar(state: State<AppState>, mode: CalendarLoad) -> R<Calendar> {
     state.calendar.load(&db!(state), state.http.as_ref(), mode)
+}
+
+/// The wide picture of a work as a `data:` address, or none. Writes only the
+/// (unguarded) cache table and the `art` folder. Trakt is not asked while it is
+/// being written to: what is kept has to do.
+#[tauri::command(async)]
+pub fn work_art(state: State<AppState>, work_id: i64) -> R<Option<String>> {
+    work_art_of(&state, work_id).map_err(err)
+}
+
+pub(crate) fn work_art_of(state: &AppState, work_id: i64) -> anyhow::Result<Option<String>> {
+    let (db, dir) = (state.db()?, state.data_dir.join(art::DIR));
+    let now = chrono::Utc::now();
+    if let Some(known) = art::current(&db, &dir, work_id, now)? {
+        return Ok(known);
+    }
+    let _one = state.art.lock().unwrap_or_else(|e| e.into_inner());
+    if gate::sending(&db)? {
+        return art::saved(&db, &dir, work_id);
+    }
+    art::wide(&db, &state.trakt(&db)?, &dir, work_id, now)
 }
 
 #[tauri::command(async)]
