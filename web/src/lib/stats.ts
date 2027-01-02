@@ -10,6 +10,13 @@ export const RANGES: { range: StatsRange; label: string }[] = [
 
 export const SCOPE_LABEL: Record<StatsScope, string> = { shelf: "書架上已對照的番", all_trakt: "全部 Trakt 歷史" };
 
+/** "11/20 14:05" in the owner's zone; "" for what is no time. */
+export function timeText(iso: string | null): string {
+  const at = iso ? new Date(iso) : null;
+  if (!at || Number.isNaN(at.getTime())) return "";
+  return `${at.getMonth() + 1}/${at.getDate()} ${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
+}
+
 /** "比上季 +8" / "比上季 −1" / "和上季一樣"; nothing for 全部. */
 export function compareText(current: number, previous: number | null, label: string | null): string | null {
   if (previous === null || label === null) return null;
@@ -55,9 +62,8 @@ export function progressText(p: ProgressRow): string {
 /** 3b fix 1 (H8): how old the aired list behind 落後 is — "已播集數是 11/20 14:05 讀到的" (null when unknown). */
 export function airedAsOfText(p: ProgressRow): string | null {
   if (!p.aired_as_of || p.aired === null) return null;
-  const at = new Date(p.aired_as_of);
-  if (Number.isNaN(at.getTime())) return null;
-  return `已播 ${p.aired} 集是 ${at.getMonth() + 1}/${at.getDate()} ${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")} 從 Trakt 讀到的`;
+  const at = timeText(p.aired_as_of);
+  return at === "" ? null : `已播 ${p.aired} 集是 ${at} 從 Trakt 讀到的`;
 }
 
 /** The progress bar's fill, 0–100 (what Trakt has; pending episodes are drawn apart). */
@@ -82,10 +88,8 @@ export function resumeText(r: ResumeRow): string {
 export function syncText(s: SyncState): string {
   if (s.state === "not_logged_in") return "還沒登入 Trakt：登入後可讀取觀看紀錄（下面只有本機的進度）";
   if (s.state === "never") return "還沒讀過 Trakt 的觀看紀錄：連線後可讀取";
-  const at = s.fetched_at ? new Date(s.fetched_at) : null;
-  const when = at && !Number.isNaN(at.getTime()) ? `${at.getMonth() + 1}/${at.getDate()} ${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}` : "";
   const skipped = s.skipped > 0 ? `，${s.skipped} 筆看不懂、沒算` : "";
-  return `同步於 ${when}（${s.items} 筆紀錄${skipped}）`;
+  return `同步於 ${timeText(s.fetched_at)}（${s.items} 筆紀錄${skipped}）`;
 }
 
 /** A range and a scope: what a dashboard is of, or what the toolbar selects. */

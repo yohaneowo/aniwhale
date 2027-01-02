@@ -28,6 +28,7 @@ use crate::state::AppState;
 use anime_core::danmaku::site;
 use anime_core::db::Db;
 use anime_core::gate;
+use anime_core::member::statistics::Statistics;
 use anime_core::member::watch::{self, Flush, Owner, Queue, QueueStatus};
 use anime_core::member::{self, error_of, CalendarWindow, DrawFilters, MemberClient, MemberError, PickCard, PickProgress, PicksView};
 use anime_core::store;
@@ -49,7 +50,7 @@ const TICK: Duration = Duration::from_secs(60);
 /// (what that round did not cover, an event queued meanwhile, goes then)
 const RETRY_SOON: Duration = Duration::from_secs(5);
 /// 60 minutes, as the server caches its calendar.
-const CALENDAR_TTL_MINUTES: i64 = 60;
+const CACHE_TTL_MINUTES: i64 = 60;
 
 /// Setting: `/me` answered 404 for this site's admin the last time it was
 /// asked (`member_me_unsupported@<site origin>`): no identity, no notifications.
@@ -181,6 +182,7 @@ fn forget_identity(db: &Db, origin: &str) -> anyhow::Result<()> {
     db.delete_setting(&member::identity_setting_key(origin))?;
     db.delete_setting(&unsupported_key(origin))?;
     db.cache_delete_prefix(CALENDAR_CACHE_PREFIX)?;
+    db.cache_delete_prefix(STATISTICS_CACHE_PREFIX)?;
     Ok(())
 }
 
@@ -1036,10 +1038,7 @@ pub fn calendar_of(st: &AppState, db: &Db, start: Option<String>, days: Option<u
         Some(k) => db.cache_get(k).map_err(err)?,
         None => None,
     };
-    let fresh_enough = cached
-        .as_ref()
-        .is_some_and(|(_, at)| chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|t| chrono::Utc::now().signed_duration_since(t).num_minutes() < CALENDAR_TTL_MINUTES));
-    if !refresh && fresh_enough {
+    if !refresh && cached.as_ref().is_some_and(|(_, at)| is_fresh(at)) {
         let (v, at) = cached.unwrap();
         let window = serde_json::from_str(&v).map_err(|e| e.to_string())?;
         return Ok(MemberCalendar { start, days, window, fetched_at: at, stale: false, error: None });
@@ -1047,16 +1046,82 @@ pub fn calendar_of(st: &AppState, db: &Db, start: Option<String>, days: Option<u
     match client.calendar(&start, days, &lang) {
         Ok(window) => {
             if let (Some(k), Some(m)) = (&key, &member) {
-                // kept only while that member's token is still the one of record (a logout or another login meanwhile: not kept)
-                let _g = st.credentials();
-                if confirmed_member_locked(st, db).map_err(err)?.is_some_and(|now| same_member(&now, m)) {
-                    db.cache_put(k, &serde_json::to_string(&window).map_err(|e| e.to_string())?).map_err(err)?;
-                }
+                keep_for(st, db, m, k, &window)?;
             }
             Ok(MemberCalendar { start, days, window, fetched_at: anime_core::db::now(), stale: false, error: None })
         }
         Err(e) => match cached {
             Some((v, at)) => Ok(MemberCalendar { start, days, window: serde_json::from_str(&v).map_err(|e| e.to_string())?, fetched_at: at, stale: true, error: Some(err(e)) }),
+            None => Err(err(e)),
+        },
+    }
+}
+
+/// Asked within the last hour (the cached rows' `at`).
+fn is_fresh(at: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|t| chrono::Utc::now().signed_duration_since(t).num_minutes() < CACHE_TTL_MINUTES)
+}
+
+/// Cache `member`'s answer, only while that member's token is still the one
+/// of record (a logout or another login meanwhile: not kept).
+fn keep_for(st: &AppState, db: &Db, member: &Identity, key: &str, value: &impl Serialize) -> R<()> {
+    let value = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    let _g = st.credentials();
+    if confirmed_member_locked(st, db).map_err(err)?.is_some_and(|now| same_member(&now, member)) {
+        db.cache_put(key, &value).map_err(err)?;
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------ 觀影統計
+
+#[derive(Debug, Serialize)]
+pub struct MemberStatistics {
+    #[serde(flatten)]
+    pub statistics: Statistics,
+    /// older than an hour: worth asking again
+    pub stale: bool,
+    /// admin could not be asked; these are the numbers kept
+    pub error: Option<String>,
+}
+
+/// Every cached 觀影統計's key starts with this; they go as the calendar's do.
+const STATISTICS_CACHE_PREFIX: &str = "member_statistics:";
+
+/// The anime part of the website's 觀影統計. None without a confirmed member,
+/// or when this admin has no such route: the app's own numbers stay. What is
+/// kept is answered at once however old it is (`stale`); `refresh` asks admin.
+#[tauri::command(async)]
+pub fn member_statistics(state: State<AppState>, refresh: bool) -> R<Option<MemberStatistics>> {
+    let db = db!(state);
+    statistics_of(&state, &db, refresh)
+}
+
+/// [`member_statistics`]'s work.
+pub fn statistics_of(st: &AppState, db: &Db, refresh: bool) -> R<Option<MemberStatistics>> {
+    let (client, member) = {
+        let _g = st.credentials();
+        let Some(member) = confirmed_member_locked(st, db).map_err(err)? else { return Ok(None) };
+        (client_of_locked(st, db).map_err(err)?, member)
+    };
+    let key = format!("{STATISTICS_CACHE_PREFIX}member={}|admin={}|site={}", member.member_id, member.admin_origin, member.site_origin);
+    // a row of another version is no row
+    let kept = db.cache_get(&key).map_err(err)?.and_then(|(v, at)| Some((serde_json::from_str::<Statistics>(&v).ok()?, at)));
+    if let (false, Some((statistics, at))) = (refresh, &kept) {
+        return Ok(Some(MemberStatistics { statistics: statistics.clone(), stale: !is_fresh(at), error: None }));
+    }
+    match client.statistics() {
+        Ok(statistics) => {
+            keep_for(st, db, &member, &key, &statistics)?;
+            Ok(Some(MemberStatistics { statistics, stale: false, error: None }))
+        }
+        Err(e) if error_of(&e) == Some(MemberError::NotFound) => {
+            // the route is gone: what was kept would come back as if it were current
+            db.cache_delete(&key).map_err(err)?;
+            Ok(None)
+        }
+        Err(e) => match kept {
+            Some((statistics, _)) => Ok(Some(MemberStatistics { statistics, stale: true, error: Some(err(e)) })),
             None => Err(err(e)),
         },
     }

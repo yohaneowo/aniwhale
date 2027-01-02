@@ -15,6 +15,7 @@
 //! | 推薦頁資料 | `GET /api/v1/bot/desktop/picks?kind=anime` |
 //! | 抽一張 | `POST /api/v1/bot/desktop/picks/anime` (the website's daily quota and owo reward) |
 //! | 抽卡進度 | `GET /api/v1/bot/desktop/picks/anime/progress` |
+//! | 觀影統計 | `GET /api/v1/bot/desktop/statistics` ([`statistics`]) |
 //! | 觀看通知 | `POST /api/v1/bot/desktop/watches` ([`watch`]) |
 //!
 //! None of these writes Trakt: the app writes Trakt itself through its gate,
@@ -62,6 +63,7 @@
 //! admin can refuse one that is not the caller's.
 
 pub mod login;
+pub mod statistics;
 pub mod theater;
 pub mod theater_rows;
 pub mod watch;
@@ -518,6 +520,11 @@ impl MemberClient {
         let lang = if lang == "en" { "en" } else { "zh" };
         let d = self.send(Method::Get, &format!("/calendar?start={start}&days={days}&lang={lang}"), None)?;
         Ok(parse_calendar(&d))
+    }
+
+    /// 觀影統計: what the website added up of the member's anime (read only).
+    pub fn statistics(&self) -> Result<statistics::Statistics> {
+        Ok(statistics::parse(&self.send(Method::Get, "/statistics", None)?)?)
     }
 
     /// The anime 推薦 page's data (read only).
@@ -1267,6 +1274,33 @@ mod tests {
         assert!(c.calendar("not a date", 7, "zh").is_err());
         c.calendar("2026-11-29", 99, "fr").unwrap();
         assert!(http.requests().last().unwrap().url.ends_with("/calendar?start=2026-11-29&days=31&lang=zh"));
+    }
+
+    #[test]
+    fn statistics_are_read_as_admin_adds_them_up() {
+        let body = json!({"syncedAt": "2027-01-02T03:04:05+00:00", "syncing": false, "anime": {
+            "watched": 386, "episodes": 4912, "rated": 200, "mean": 6.83, "distribution": [0, 0, 1, 3, 9, 50, 80, 45, 10, 2],
+            "compared": {"count": 190, "mine": 6.8, "bangumi": 7.1, "above": 72},
+            "genres": [{"name": "Fantasy", "share": 0.9}, {"name": null, "share": 0.1}],
+            "style": {"bite": 30, "fresh": 65, "volume": null, "depth": 78, "diversity": 85},
+            "favourites": [{"role": "studio", "name": "長".repeat(300), "average": 8.9, "count": 11}]}});
+        let answer = |v: Value| client(Arc::new(Recorder::new(move |_| envelope(v.clone()))), Some(TOKEN)).statistics();
+        let s = answer(body.clone()).unwrap();
+        assert_eq!(s.synced_at.as_deref(), Some("2027-01-02T03:04:05+00:00"));
+        let a = s.anime.clone().unwrap();
+        assert_eq!((a.watched, a.episodes, a.compared.as_ref().unwrap().above), (386, 4912, 72));
+        assert_eq!((a.genres[1].name.as_deref(), a.style.volume, a.style.depth), (None, None, Some(78)));
+        assert_eq!(a.favourites[0].name.chars().count(), 100);
+        // what the cache keeps is read back the same
+        assert_eq!(serde_json::from_str::<statistics::Statistics>(&serde_json::to_string(&s).unwrap()).unwrap(), s);
+        // nothing added up yet
+        assert_eq!(answer(json!({"syncedAt": null, "syncing": true, "anime": null})).unwrap(), statistics::Statistics { synced_at: None, syncing: true, anime: None });
+        // not the shape agreed on
+        let mut short = body;
+        short["anime"]["distribution"] = json!([1, 2]);
+        for bad in [short, json!({}), json!([])] {
+            assert_eq!(error_of(&answer(bad).unwrap_err()), Some(MemberError::BadAnswer));
+        }
     }
 
     /// 抽一張: the body carries only the filters given, the answer is the
