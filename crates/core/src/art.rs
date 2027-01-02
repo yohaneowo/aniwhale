@@ -60,15 +60,16 @@ fn mime(b: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// A picture that arrived to its end: the formats say how long they are, or how they end.
-/// Whether every pixel is right only the web view can tell; it falls back to the cover.
-fn complete(b: &[u8]) -> bool {
-    match mime(b) {
+/// A picture that arrived to its end and can be drawn. The end is looked at first: the formats say how
+/// long they are, or how they end, and a decoder may fill up a missing rest with grey.
+fn whole(b: &[u8]) -> bool {
+    let ends = match mime(b) {
         Some("image/webp") => b.len() > 20 && b.len() as u64 >= u64::from(u32::from_le_bytes([b[4], b[5], b[6], b[7]])) + 8,
         Some("image/jpeg") => b.ends_with(&[0xff, 0xd9]),
         Some("image/png") => b.ends_with(b"IEND\xae\x42\x60\x82"),
         _ => false,
-    }
+    };
+    ends && image::load_from_memory(b).is_ok()
 }
 
 fn read(dir: &Path, entry: Entry) -> Option<String> {
@@ -171,8 +172,8 @@ fn download(trakt: &Trakt, (kind, id): Entry) -> Result<Option<Vec<u8>>> {
     for url in if full == medium { vec![medium] } else { vec![full, medium] } {
         let req = Request { method: Method::Get, url, headers: vec![("User-Agent".into(), USER_AGENT.into())], body: None };
         match trakt.http.bytes(&req, MAX_BYTES) {
-            Ok((200, b)) if complete(&b) => return Ok(Some(b)),
-            Ok((200, _)) => last = Some(anyhow::anyhow!("下載的圖片不完整")),
+            Ok((200, b)) if whole(&b) => return Ok(Some(b)),
+            Ok((200, _)) => last = Some(anyhow::anyhow!("下載的圖片不完整或已損壞")),
             Ok((status, _)) => last = Some(anyhow::anyhow!("下載圖片失敗：HTTP {status}")),
             Err(e) => last = Some(e),
         }
@@ -305,12 +306,22 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_off_or_foreign_body_is_no_picture() {
-        assert!(complete(&picture()));
-        assert!(complete(b"\xff\xd8\xff..\xff\xd9"));
-        assert!(complete(b"\x89PNG....IEND\xae\x42\x60\x82"));
-        for bad in [&picture()[..41], b"RIFF\0\0\0\0WEBP", b"\xff\xd8\xff", b"\x89PNG....", b"<html>", b""] {
-            assert!(!complete(bad), "{bad:?}");
+    fn a_cut_off_damaged_or_foreign_body_is_no_picture() {
+        assert!(whole(&picture()));
+        for format in [image::ImageFormat::Jpeg, image::ImageFormat::Png] {
+            let mut file = std::io::Cursor::new(vec![]);
+            image::RgbImage::from_fn(64, 64, |x, y| image::Rgb([x as u8 * 4, y as u8 * 4, 90])).write_to(&mut file, format).unwrap();
+            let file = file.into_inner();
+            assert!(whole(&file), "{format:?}");
+            for cut in [3, 20, file.len() / 2, file.len() - 1] {
+                assert!(!whole(&file[..cut]), "{format:?} {cut}");
+            }
+        }
+        // the right head and end, nothing to draw between them
+        let mut hollow = picture();
+        hollow[20..].fill(0);
+        for bad in [&hollow[..], &picture()[..41], b"\xff\xd8\xff..\xff\xd9", b"\x89PNG....IEND\xae\x42\x60\x82", b"<html>", b""] {
+            assert!(!whole(bad), "{bad:?}");
         }
     }
 
