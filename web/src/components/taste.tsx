@@ -1,6 +1,6 @@
 import { cn } from "cn";
 import type { AnimeStatistics } from "@/lib/member-types";
-import { AXES, AXIS_LABEL, AXIS_NOTE, genreSlices } from "@/lib/taste";
+import { AXES, AXIS_LABEL, AXIS_NOTE, genreSlices, ringLabels } from "@/lib/taste";
 
 /** A point `r` from the middle, `turn` of a circle clockwise from the top. */
 const at = (turn: number, r: number) => [Math.sin(turn * 2 * Math.PI) * r, -Math.cos(turn * 2 * Math.PI) * r] as const;
@@ -44,13 +44,17 @@ export function StyleRadar({ style, className, labels = "text-[13px]" }: { style
 export function GenreRing({ genres, className }: { genres: AnimeStatistics["genres"]; className?: string }) {
   const slices = genreSlices(genres);
   const r = 92;
+  const labels = ringLabels(
+    slices.map((s) => s.percent),
+    r + 18,
+  );
   let from = 0;
   return (
     <svg viewBox="-168 -128 336 242" role="img" aria-label={`類型：${slices.map((s) => `${s.label} ${s.percent}%`).join("、")}`} className={cn("overflow-visible", className)} fill="none">
       {slices.map((s, i) => {
         const start = from;
         from += s.percent / 100;
-        const [x, y] = at((start + from) / 2, r + 18);
+        const { x, y, anchor } = labels[i];
         return (
           <g key={s.label}>
             <circle
@@ -63,7 +67,7 @@ export function GenreRing({ genres, className }: { genres: AnimeStatistics["genr
               strokeDasharray={`${Math.max(0.4, s.percent - (slices.length > 1 ? 0.7 : 0))} 100`}
               strokeDashoffset={-start * 100}
             />
-            <text x={x} y={y + 4} textAnchor={anchor(x)} className="fill-foreground/85 text-[13px] tabular-nums">
+            <text x={x} y={y + 4} textAnchor={anchor} className="fill-foreground/85 text-[13px] tabular-nums">
               {s.label} {s.percent}%
             </text>
           </g>

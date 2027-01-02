@@ -1115,7 +1115,11 @@ pub fn statistics_of(st: &AppState, db: &Db, refresh: bool) -> R<Option<MemberSt
             keep_for(st, db, &member, &key, &statistics)?;
             Ok(Some(MemberStatistics { statistics, stale: false, error: None }))
         }
-        Err(e) if error_of(&e) == Some(MemberError::NotFound) => Ok(None),
+        Err(e) if error_of(&e) == Some(MemberError::NotFound) => {
+            // the route is gone: what was kept would come back as if it were current
+            db.cache_delete_prefix(&key).map_err(err)?;
+            Ok(None)
+        }
         Err(e) => match kept {
             Some((statistics, _)) => Ok(Some(MemberStatistics { statistics, stale: true, error: Some(err(e)) })),
             None => Err(err(e)),

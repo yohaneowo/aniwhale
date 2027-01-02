@@ -1556,6 +1556,9 @@ fn the_websites_statistics_are_kept_for_their_member_only() {
     // an admin without the route: the app's own numbers
     w.fake.admin_next.lock().unwrap().push(refused(404, "Not Found"));
     assert_eq!(watched(true), None);
+    let before = asked();
+    assert_eq!(watched(false), Some((386, false, false)));
+    assert_eq!(asked(), before + 1, "nothing was left to answer from");
     // B never sees A's
     *w.fake.me.lock().unwrap() = Some(me_b());
     member_cmds::login(&w.st, &db, DEV, TOKEN_B, "x").unwrap();

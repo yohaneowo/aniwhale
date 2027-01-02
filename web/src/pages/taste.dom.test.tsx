@@ -94,6 +94,16 @@ it("without the website's numbers 統計 is the board alone; before the first sy
   root = createRoot(box);
   await mount(<StatsPage />);
   expect(box.textContent).toContain("網站還在整理你的觀看紀錄");
+  expect(box.textContent).toContain("在網站上看完整統計");
+  await click("追番進度");
+  expect(box.textContent).toContain("MovieHub");
+});
+
+it("the home page says so when its numbers are the last ones it got", async () => {
+  vi.spyOn(memberApi, "statistics").mockResolvedValue(found({ stale: true, error: "連不上伺服器" }));
+  await mount(<HomePage onPlayStarted={vi.fn()} />);
+  expect(box.textContent).toContain("看過的動漫386部");
+  expect(box.textContent).toContain("讀不到網站，這是上次的數字");
 });
 
 it("the home page shows the website's totals, and the app's own while the website is slow", async () => {
@@ -105,6 +115,7 @@ it("the home page shows the website's totals, and the app's own while the websit
   await act(async () => vi.advanceTimersByTime(600));
   expect(box.textContent).toContain("看過的集數");
   await act(async () => answer(found()));
+  expect(box.textContent).not.toContain("讀不到網站");
   for (const text of ["看過的動漫386部", "共 4,912 集次", "均分 6.8Bangumi 7.1", "片海漫遊者"]) expect(box.textContent, text).toContain(text);
   expect(box.textContent).not.toContain("看過的集數");
 });

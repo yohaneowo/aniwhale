@@ -141,7 +141,7 @@ export const HomePage = memo(function HomePage({ onPlayStarted }: { onPlayStarte
           />
           <ProgressBar percent={resume?.percent ?? watched?.percent ?? 0} className="mt-1.5" />
           <div key={panel} className="min-h-[17.5rem] animate-in pt-7 duration-400 fade-in slide-in-from-bottom-2">
-            {panel === "overview" ? taste && (taste.statistics?.anime ? <SiteOverview anime={taste.statistics.anime} /> : <Overview board={board} items={items} />) : <Timeline board={board} items={items} onOpen={open} />}
+            {panel === "overview" ? taste && (taste.statistics?.anime ? <SiteOverview anime={taste.statistics.anime} error={taste.error} /> : <Overview board={board} items={items} />) : <Timeline board={board} items={items} onOpen={open} />}
           </div>
         </section>
       )}
@@ -166,7 +166,7 @@ function totals(board: Dashboard, items: ShelfItem[]) {
 const WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"];
 
 /** The member's 觀影統計 from the website: everything ever watched, not only what the app knows. */
-function SiteOverview({ anime }: { anime: AnimeStatistics }) {
+function SiteOverview({ anime, error }: { anime: AnimeStatistics; error: string | null }) {
   const means = meansOf(anime);
   const { title, top } = styleTitle(anime.style);
   return (
@@ -178,6 +178,11 @@ function SiteOverview({ anime }: { anime: AnimeStatistics }) {
           <span className="text-base">部</span>
         </p>
         <p className="mt-4 text-muted-foreground">共 {anime.episodes.toLocaleString("en-US")} 集次</p>
+        {error && (
+          <p role="status" className="mt-2 text-xs" title={error}>
+            讀不到網站，這是上次的數字
+          </p>
+        )}
       </div>
       <div className="flex flex-col">
         <div className="flex items-baseline justify-between gap-4 text-xs">

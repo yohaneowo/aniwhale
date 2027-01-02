@@ -133,7 +133,13 @@ export function StatsPage() {
           {tabs}
         </PageHeader>
         {failed && <Notice>{site ? `讀不到網站，先顯示上次的數字：${failed}` : `讀不到網站的統計：${failed}`}</Notice>}
-        {site && (site.anime ? <TasteBoard anime={site.anime} syncedAt={site.synced_at} /> : <p className="text-sm text-muted-foreground">{site.synced_at ? "網站上還沒有動漫的觀看紀錄。" : "網站還在整理你的觀看紀錄，過一會再來看。"}</p>)}
+        {site?.anime && <TasteBoard anime={site.anime} syncedAt={site.synced_at} />}
+        {site && !site.anime && (
+          <div className="flex flex-wrap items-center gap-x-6 gap-y-3 text-sm">
+            <span className="text-muted-foreground">{site.synced_at ? "網站上還沒有動漫的觀看紀錄。" : "網站還在整理你的觀看紀錄，過一會再來看。"}</span>
+            <WebsiteButton />
+          </div>
+        )}
       </div>
     );
 
@@ -177,7 +183,7 @@ export function StatsPage() {
         fetch.state !== "failed" && <p className="text-sm text-muted-foreground">讀取中…</p>
       ) : (
         <div aria-busy={fetch.state === "loading" || undefined}>
-          <StatsBoard view={view} moviehub={!site} />
+          <StatsBoard view={view} moviehub={!site?.anime} />
         </div>
       )}
     </div>
@@ -266,11 +272,17 @@ export function TasteBoard({ anime, syncedAt }: { anime: AnimeStatistics; synced
       </div>
       <div className="flex flex-wrap items-center gap-x-6 gap-y-3 border-t pt-5 text-sm">
         <span className="text-muted-foreground">來自網站的觀影統計，只算動漫影集{syncedAt && `，${timeText(syncedAt)} 更新`}。</span>
-        <Button size="sm" variant="outline" onClick={() => api.statsOpenMoviehub().catch(() => undefined)}>
-          <ExternalLinkIcon /> 在網站上看完整統計
-        </Button>
+        <WebsiteButton />
       </div>
     </div>
+  );
+}
+
+function WebsiteButton() {
+  return (
+    <Button size="sm" variant="outline" onClick={() => api.statsOpenMoviehub().catch(() => undefined)}>
+      <ExternalLinkIcon /> 在網站上看完整統計
+    </Button>
   );
 }
 

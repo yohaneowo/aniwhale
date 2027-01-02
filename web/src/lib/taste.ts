@@ -74,6 +74,39 @@ export function genreSlices(genres: AnimeStatistics["genres"], most = 6): { labe
   return slices.filter((s) => s.percent > 0);
 }
 
+/** A line of 13px text and a little air. */
+const LINE = 16;
+
+/**
+ * Where the names of a ring's slices go: beside the middle of each slice, `r` from the centre. Names of thin
+ * neighbours would lie on each other, so on each side they are moved apart along the ring.
+ */
+export function ringLabels(percents: number[], r: number): { x: number; y: number; anchor: "start" | "middle" | "end" }[] {
+  let from = 0;
+  const spots = percents.map((p) => {
+    const turn = ((from + p / 2) / 100) * 2 * Math.PI;
+    from += p;
+    return { x: Math.sin(turn) * r, y: -Math.cos(turn) * r, side: turn <= Math.PI ? 1 : -1 };
+  });
+  for (const side of [1, -1]) {
+    const column = spots.filter((s) => s.side === side).sort((a, b) => a.y - b.y);
+    const at = column.map((s) => s.y);
+    for (let i = 1; i < at.length; i++) at[i] = Math.max(at[i], at[i - 1] + LINE);
+    for (let i = at.length - 1, most = r; i >= 0; most = at[i] - LINE, i--) at[i] = Math.min(at[i], most);
+    column.forEach((s, i) => {
+      if (at[i] === s.y) return;
+      s.y = at[i];
+      s.x = side * Math.sqrt(Math.max(0, r * r - s.y * s.y));
+    });
+  }
+  return spots.map((s) => {
+    const alone = spots.every((o) => o === s || Math.abs(o.y - s.y) >= LINE);
+    if (Math.abs(s.x) < 12 && alone) return { x: s.x, y: s.y, anchor: "middle" };
+    // two at the very top or bottom, one on each side: a gap between them
+    return { x: s.side * Math.max(5, Math.abs(s.x)), y: s.y, anchor: s.side > 0 ? "start" : "end" };
+  });
+}
+
 export const ROLE_LABEL: Record<string, string> = { studio: "動畫製作", director: "監督", original: "原作", music: "音樂", chiefAnimationDirector: "總作畫監督" };
 
 /** The member's mean and Bangumi's, of the same works where they can be compared. */

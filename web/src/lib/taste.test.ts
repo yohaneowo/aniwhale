@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import type { AnimeStatistics } from "@/lib/member-types";
-import { AXES, genreSlices, meansOf, styleTitle } from "@/lib/taste";
+import { AXES, genreSlices, meansOf, ringLabels, styleTitle } from "@/lib/taste";
 
 const style = (over: Partial<AnimeStatistics["style"]> = {}) => ({ bite: 0, fresh: 0, volume: 0, depth: 0, diversity: 0, ...over });
 
@@ -39,6 +39,20 @@ it("the genres shown add up to 100 and the rest is 其他", () => {
   expect(genreSlices(genres, 1).map((s) => s.percent).reduce((a, b) => a + b)).toBe(100);
   expect(genreSlices([])).toEqual([]);
   expect(genreSlices([{ name: "Action", share: 1 }])).toEqual([{ label: "動作", percent: 100 }]);
+});
+
+it("keeps the names around the ring apart, however thin the slices", () => {
+  const wide = 90; // 「魔法少女 24%」, the longest
+  const shares = [[98, 1, 1], [100], [50, 50], [24, 19, 16, 14, 12, 9, 6], [1, 1, 1, 1, 1, 1, 94], [49, 1, 1, 49], [47, 47, 2, 1, 1, 1, 1], [45, 44, 7, 1, 1, 1, 1], [40, 3, 2, 2, 2, 2, 49]];
+  for (const percents of shares) {
+    const boxes = ringLabels(percents, 110).map(({ x, y, anchor }) => ({ y, left: anchor === "start" ? x : anchor === "end" ? x - wide : x - wide / 2 }));
+    boxes.forEach((a, i) => {
+      expect(Math.abs(a.y), `${percents}`).toBeLessThanOrEqual(110.001);
+      for (const b of boxes.slice(i + 1)) expect(Math.abs(a.y - b.y) > 15.9 || Math.abs(a.left - b.left) >= wide, `${percents}`).toBe(true);
+    });
+  }
+  const [only] = ringLabels([100], 110);
+  expect(only.anchor).toBe("middle");
 });
 
 it("compares the means over the same works", () => {
