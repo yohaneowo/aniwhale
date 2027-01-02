@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { MediaCards } from "@/components/media-card";
 import type { MediaSettings } from "@/lib/media-types";
 import { cacheState, CacheList } from "@/pages/cache";
-import { shelfMediaBadges } from "@/pages/shelf";
+import { shelfMediaLabels } from "@/components/work-card";
 
 const settings = (over: Partial<MediaSettings> = {}): MediaSettings => ({
   bt_enabled: false,
@@ -26,27 +26,31 @@ const noop = () => undefined;
 const render = (s: MediaSettings) =>
   renderToString(<MediaCards s={s} locked={false} onFlag={noop} onAddFeed={async () => true} onRemoveFeed={noop} onSaveScoring={noop} onSaveStyle={noop} onSaveSite={noop} onRemoveToken={noop} />);
 
+/** the opening tag of the switch with this name */
+const toggle = (html: string, name: string) => html.match(/<[^>]*role="switch"[^>]*>/g)?.find((b) => b.includes(`aria-label="${name}"`)) ?? "";
+
 describe("media settings", () => {
   it("BT and automatic choice are off by default and say what turning BT on does", () => {
     const html = render(settings());
-    expect(html).toContain("BT：<strong>關閉</strong>");
-    expect(html).toContain(">開啟 BT</button>");
-    expect(html).toContain("自動選源：<strong>關（預設）</strong>");
+    expect(toggle(html, "使用 BT")).toContain('aria-checked="false"');
+    expect(toggle(html, "自動選源")).toContain('aria-checked="false"');
     expect(html).toContain("上傳上限 <!-- -->100 KB<!-- -->/s");
-    expect(html).toContain("播完（關掉 mpv）就停止做種");
+    expect(html).toContain("播完（關掉播放器）就停止做種");
   });
 
   it("turning BT off says it stops everything", () => {
-    expect(render(settings({ bt_enabled: true }))).toContain("關閉 BT（立刻停止所有下載和連線）");
+    const html = render(settings({ bt_enabled: true }));
+    expect(toggle(html, "使用 BT")).toContain('aria-checked="true"');
+    expect(html).toContain("關閉會立刻停止所有下載和連線");
   });
 
   it("danmaku without a device token: 彈幕未啟用, the rest still works", () => {
     const html = render(settings());
-    expect(html).toContain("來源：<strong>彈幕未啟用</strong>");
-    expect(html).toContain("裝置 token：<strong>沒有（https://yohaneowo.com 還沒有 token）</strong>");
+    expect(html).toContain("彈幕未啟用（沒有裝置 token");
+    expect(html).toContain("沒有裝置 token（https://yohaneowo.com 還沒有 token）");
     expect(html).toContain('type="password"');
     expect(html).not.toContain("彈彈play");
-    expect(render(settings({ danmaku_source: { state: "ready", name: "網站的彈幕代理" } }))).toContain("來源：<strong>網站的彈幕代理</strong>");
+    expect(render(settings({ danmaku_source: { state: "ready", name: "網站的彈幕代理" } }))).toContain("來源：網站的彈幕代理");
   });
 
   it("a saved token is shown by its first characters only", () => {
@@ -83,9 +87,9 @@ describe("media settings", () => {
   it("says which site the token is bound to", () => {
     const dev = render(settings({ site_base: "https://dev.example.test", device_token: "ydt_0123", danmaku_source: { state: "ready", name: "網站的彈幕代理" } }));
     expect(dev).toContain("ydt_0123…（綁在 https://dev.example.test，已存在 Windows 認證管理員）");
-    expect(dev).toContain("網站：<strong>https://dev.example.test</strong>");
+    expect(dev).toContain("只會送到 https://dev.example.test");
     const none = render(settings({ site_base: "https://dev.example.test" }));
-    expect(none).toContain("沒有（https://dev.example.test 還沒有 token）");
+    expect(none).toContain("沒有裝置 token（https://dev.example.test 還沒有 token）");
   });
 });
 
@@ -103,7 +107,8 @@ describe("cache page", () => {
     ...over,
   });
   it("labels", () => {
-    expect(cacheState(row())).toBe("下載到 25%（已停止，不做種）");
+    expect(cacheState(row())).toBe("下載到 25%");
+    expect(cacheState(row({}, { state: "complete", have_bytes: 1000 }))).toBe("找不到下載的檔案");
     expect(cacheState(row({ finished: true }))).toBe("已下載完");
     expect(cacheState(row({ finished: true, running: true }))).toBe("播放中");
     expect(cacheState(row({ running: true }))).toBe("播放中（BT 連線中）");
@@ -126,9 +131,10 @@ describe("cache page", () => {
     const buttons = html.match(/<button[^>]*>/g) ?? [];
     expect(buttons.length).toBeGreaterThan(4);
     for (const b of buttons) expect(b).toContain('disabled=""');
+    for (const name of ["使用 BT", "自動選源", "顯示彈幕"]) expect(toggle(html, name)).toContain('aria-disabled="true"');
   });
   it("shelf badges", () => {
-    expect(shelfMediaBadges({ cached: 2, bt: 3, danmaku: 4 })).toEqual(["快取 2", "BT 1", "彈幕 4"]);
-    expect(shelfMediaBadges(undefined)).toEqual([]);
+    expect(shelfMediaLabels(1, { cached: 2, bt: 3, danmaku: 4 })).toEqual(["本機 1", "快取 2", "BT 1", "彈幕 4"]);
+    expect(shelfMediaLabels(0, undefined)).toEqual([]);
   });
 });

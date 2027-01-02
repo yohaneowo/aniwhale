@@ -19,7 +19,7 @@ describe("SourcesPanel", () => {
     expect(html).toContain("1080p");
     expect(html).toContain("簡中／繁中（內封）");
     expect(html).toContain("BT 沒有開啟");
-    expect(html).toContain("自動選源：關（手動選）");
+    expect(html).toContain("自動選源：關");
     const buttons = playButtons(html);
     expect(buttons.length).toBe(1);
     expect(buttons[0]).toContain('disabled=""');

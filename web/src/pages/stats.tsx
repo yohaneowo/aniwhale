@@ -1,23 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ExternalLinkIcon, PlayIcon, RefreshCwIcon } from "lucide-react";
+import { ExternalLinkIcon, RefreshCwIcon } from "lucide-react";
 import { cn } from "cn";
-import { Badge } from "@/components/ui/badge";
+import { HeroArt } from "@/components/hero";
+import { Notice, PageHeader } from "@/components/page";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { TEXT_TAB } from "@/components/ui/segmented";
+import { NativeSelect } from "@/components/ui/select";
 import { api, errorText } from "@/lib/api";
-import type { PlayStarted } from "@/lib/media-types";
 import { useNav } from "@/lib/nav";
 import { useSending } from "@/lib/sending";
-import { airedAsOfText, barHeights, boardNotice, compareText, episodesNote, openBar, pendingText, progressPercent, progressText, rangeDates, RANGES, refreshMessage, resumeText, SCOPE_LABEL, stalledText, syncText } from "@/lib/stats";
+import { airedAsOfText, barHeights, boardNotice, compareText, episodesNote, openBar, pendingText, progressPercent, progressText, rangeDates, RANGES, refreshMessage, SCOPE_LABEL, stalledText, syncText } from "@/lib/stats";
 import type { BoardFetch } from "@/lib/stats";
-import type { Bar, Dashboard, StatsRange, StatsScope, StatsView } from "@/lib/stats-types";
+import type { Bar, DayRow, StatsRange, StatsScope, StatsView } from "@/lib/stats-types";
 
 /**
  * 統計 (phase 3b, 方案一): the owner's Trakt history plus what the app keeps, computed in Rust
  * (crates/core/src/stats.rs); this page only shows it. The default range is 本季, the default
  * scope the mapped works on the shelf. Nothing here writes to Trakt.
  */
-export function StatsPage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted) => void }) {
+export function StatsPage() {
   const [range, setRange] = useState<StatsRange>("season");
   const [scope, setScope] = useState<StatsScope>("shelf");
   const [view, setView] = useState<StatsView | null>(null);
@@ -69,11 +71,6 @@ export function StatsPage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted) =
   );
   useEffect(() => refresh(false), [refresh]);
 
-  const play = (r: Dashboard["resume"][number]) => {
-    const p = r.source.kind === "file" ? api.playFile(r.source.file_id) : api.cachePlay(r.source.item_id);
-    p.then(onPlayStarted).catch((e) => setMsg(errorText(e)));
-  };
-
   // 3b fix 2 (review 2, H2): what the board below is of comes from one source — its own dashboard, whose
   // range and scope the backend echoed — never from the toolbar; the line above it (loading, failed,
   // a failed re-read) is derived from that against the selection, so numbers of another period are
@@ -83,40 +80,31 @@ export function StatsPage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted) =
   const notice = boardNotice(fetch, { range, scope }, shown);
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex flex-col gap-6 pt-[clamp(0rem,6vh,4rem)]">
+      {view && <StatsArt days={view.dashboard.days} />}
+      <PageHeader title="統計" note={view && <span className="text-xs text-muted-foreground">{syncText(view.dashboard.sync)}</span>} />
       <div className="flex flex-wrap items-center gap-3">
-        <h1 className="text-xl font-semibold">統計</h1>
-        <div role="tablist" aria-label="時間範圍" className="inline-flex h-8 items-center rounded-lg bg-muted p-[3px] text-sm">
+        <div role="tablist" aria-label="時間範圍" className="mr-4 inline-flex h-9 items-center gap-6">
           {RANGES.map((r) => (
-            <button
-              key={r.range}
-              type="button"
-              role="tab"
-              aria-selected={range === r.range}
-              className={cn("rounded-md px-2.5 leading-6 text-muted-foreground", range === r.range && "bg-background text-foreground shadow-sm")}
-              onClick={() => setRange(r.range)}
-            >
+            <button key={r.range} type="button" role="tab" aria-selected={range === r.range} className={TEXT_TAB} onClick={() => setRange(r.range)}>
               {r.label}
             </button>
           ))}
         </div>
-        <Button size="sm" variant="outline" title="切換統計哪些作品" onClick={() => setScope(scope === "shelf" ? "all_trakt" : "shelf")}>
-          範圍：{SCOPE_LABEL[scope]}
+        <NativeSelect aria-label="統計哪些作品" value={scope} onChange={(e) => setScope(e.target.value as StatsScope)}>
+          {(["shelf", "all_trakt"] as const).map((v) => (
+            <option key={v} value={v}>
+              {SCOPE_LABEL[v]}
+            </option>
+          ))}
+        </NativeSelect>
+        <Button size="icon-sm" variant="ghost" aria-label="重整" disabled={busy || sending} title="問 Trakt 有沒有新的紀錄（只讀，不寫）" onClick={() => refresh(true)}>
+          <RefreshCwIcon className={cn(busy && "animate-spin")} />
         </Button>
-        <span className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
-          {view && syncText(view.dashboard.sync)}
-          <Button size="xs" variant="outline" disabled={busy || sending} title="問 Trakt 有沒有新的紀錄（只讀，不寫）" onClick={() => refresh(true)}>
-            <RefreshCwIcon className={cn(busy && "animate-spin")} /> 重整
-          </Button>
-        </span>
       </div>
-      {msg && (
-        <p role="status" className="rounded-lg border px-3 py-2 text-sm">
-          {msg}
-        </p>
-      )}
+      {msg && <Notice>{msg}</Notice>}
       {notice && (
-        <div role="status" data-slot="stale" data-reason={notice.reason} className={cn("flex flex-wrap items-center gap-2 rounded-lg border px-3 py-2 text-xs", notice.reason === "failed" ? "border-destructive text-destructive" : "border-dashed text-muted-foreground")}>
+        <div role="status" data-slot="stale" data-reason={notice.reason} className={cn("flex flex-wrap items-center gap-3 border-l-2 py-1 pl-4 text-xs", notice.reason === "failed" ? "border-destructive text-destructive" : "border-foreground/60 text-muted-foreground")}>
           <span>{notice.text}</span>
           {notice.retry && (
             <Button size="xs" variant="outline" onClick={load}>
@@ -129,89 +117,84 @@ export function StatsPage({ onPlayStarted }: { onPlayStarted: (r: PlayStarted) =
         fetch.state !== "failed" && <p className="text-sm text-muted-foreground">讀取中…</p>
       ) : (
         <div aria-busy={fetch.state === "loading" || undefined}>
-          <StatsBoard view={view} locked={sending} onPlay={play} />
+          <StatsBoard view={view} />
         </div>
       )}
     </div>
   );
 }
 
+/** The cover of what was watched last. */
+function StatsArt({ days }: { days: DayRow[] }) {
+  const last = [...days].reverse().flatMap((d) => d.works).find((w) => w.work_id !== null)?.work_id;
+  const [covers, setCovers] = useState<ReadonlyMap<number, string>>(new Map());
+  useEffect(() => {
+    let active = true;
+    api.shelf().then((v) => active && setCovers(new Map(v.map((it) => [it.work.id, it.work.image_url])))).catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+  return last == null ? null : <HeroArt src={covers.get(last)} className="h-[70dvh] min-h-[34rem]" />;
+}
+
 /** The dashboard itself (what the tests render). */
-export function StatsBoard({ view, locked, onPlay }: { view: StatsView; locked: boolean; onPlay: (r: Dashboard["resume"][number]) => void }) {
+export function StatsBoard({ view }: { view: StatsView }) {
   const d = view.dashboard;
   const { go } = useNav();
   const rangeLabel = RANGES.find((r) => r.range === d.range)?.label ?? "";
   return (
-    <div className="flex flex-col gap-4" data-slot="stats-board">
-      <p className="text-xs text-muted-foreground">
-        {rangeLabel}（{rangeDates(d.since, d.until)}）· {SCOPE_LABEL[d.scope]} · 以 Trakt 的觀看紀錄為準，還沒寫進 Trakt 的集數不算、另外標示；時數這一版不顯示
+    <div className="flex flex-col gap-12" data-slot="stats-board">
+      <p className="-mb-6 text-xs text-foreground/70">
+        {rangeLabel}（{rangeDates(d.since, d.until)}）· {SCOPE_LABEL[d.scope]} · 以 Trakt 的觀看紀錄為準，還沒寫進去的另外標示
       </p>
 
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <Stat label={`看了 ${d.episodes.distinct} 集`} sub={[compareText(d.episodes.distinct, d.episodes.previous, d.previous_label), episodesNote(d.episodes.rewatches, d.episodes.movies)]} />
-        <Stat label={`在追 ${d.watching} 部`} sub={[`想看 ${d.want} 部`]} />
-        <Stat label={`追完 ${d.finished} 部`} sub={[compareText(d.finished, d.finished_previous, d.previous_label)]} />
-        <Stat label={pendingText(d.pending_sync, d.unmapped)} sub={[d.pending_sync > 0 ? "到「待確認寫入」處理" : null, d.unmapped > 0 ? "到作品頁完成對照" : null]} tone={d.pending_sync + d.unmapped > 0 ? "warn" : "ok"} />
+      <div className="flex flex-wrap gap-x-[clamp(2.5rem,5.5vw,6rem)] gap-y-8">
+        <Stat label={`看了 ${d.episodes.distinct} 集`} value={d.episodes.distinct} unit="集" sub={[compareText(d.episodes.distinct, d.episodes.previous, d.previous_label), episodesNote(d.episodes.rewatches, d.episodes.movies)]} />
+        <Stat label={`在追 ${d.watching} 部`} value={d.watching} unit="部在追" sub={[`想看 ${d.want} 部`]} />
+        <Stat label={`追完 ${d.finished} 部`} value={d.finished} unit="部追完" sub={[compareText(d.finished, d.finished_previous, d.previous_label)]} />
+        {d.pending_sync > 0 ? (
+          <Stat label={pendingText(d.pending_sync, d.unmapped)} value={d.pending_sync} unit="集待同步" sub={["到「待確認寫入」處理", d.unmapped > 0 ? `${d.unmapped} 部待對照，到作品頁完成` : null]} />
+        ) : d.unmapped > 0 ? (
+          <Stat label={pendingText(0, d.unmapped)} value={d.unmapped} unit="部待對照" sub={["到作品頁完成對照"]} />
+        ) : null}
       </div>
 
-      {d.resume.length > 0 && (
-        <Card size="sm">
-          <CardHeader>
-            <CardTitle>繼續播放</CardTitle>
-            <CardDescription>看到一半的，接著看（本機的續播點）</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <ul className="flex flex-col divide-y text-sm">
-              {d.resume.map((r, i) => (
-                <li key={i} className="flex flex-wrap items-center gap-2 py-2">
-                  <span className="min-w-0 flex-1 truncate">{resumeText(r)}</span>
-                  <Badge variant="outline">{Math.round(r.percent)}%</Badge>
-                  <Button size="xs" variant="outline" disabled={locked} onClick={() => onPlay(r)}>
-                    <PlayIcon /> 繼續播放
-                  </Button>
-                </li>
-              ))}
-            </ul>
-          </CardContent>
-        </Card>
-      )}
-
-      <Card size="sm">
+      <Card>
         <CardHeader>
           <CardTitle>{d.range === "week" ? "每天集數" : d.range === "season" ? "每週集數" : d.range === "year" ? "每月集數" : "每年集數"}</CardTitle>
-          <CardDescription>每一根是那段時間的播放次數（重看也算一次）；點一根看明細</CardDescription>
+          <CardDescription>重看也算一次，點長條看明細</CardDescription>
         </CardHeader>
         <CardContent>
           <Bars key={`${d.range}:${d.scope}`} bars={d.bars} />
         </CardContent>
       </Card>
 
-      <div className="grid gap-4 lg:grid-cols-2">
-        <Card size="sm">
+      <div className="grid gap-x-[clamp(2.5rem,5vw,5rem)] gap-y-12 lg:grid-cols-2">
+        <Card>
           <CardHeader>
             <CardTitle>追番進度</CardTitle>
-            <CardDescription>在看的作品：Trakt 上看到哪、落後幾集；對照未定的不計入總數</CardDescription>
           </CardHeader>
           <CardContent>
             {d.progress.length === 0 ? (
               <p className="text-sm text-muted-foreground">「在看」的書架上沒有作品。</p>
             ) : (
-              <ul className="flex flex-col gap-2 text-sm">
+              <ul className="flex flex-col gap-4 text-sm">
                 {d.progress.map((p) => {
                   const pct = progressPercent(p);
                   return (
-                    <li key={p.work_id} className="flex flex-col gap-1">
+                    <li key={p.work_id} className="flex flex-col gap-2">
                       <div className="flex items-center gap-2">
-                        <button type="button" className="min-w-0 flex-1 truncate text-left font-medium hover:underline" onClick={() => go({ page: "work", workId: p.work_id })}>
+                        <button type="button" className="min-w-0 flex-1 truncate text-left font-medium outline-none hover:underline focus-visible:ring-3 focus-visible:ring-ring/50" onClick={() => go({ page: "work", workId: p.work_id })}>
                           {p.title}
                         </button>
-                        <span className={cn("text-xs", p.counted ? "text-muted-foreground" : "text-destructive")} title={airedAsOfText(p) ?? undefined}>
+                        <span className={cn("text-xs", p.counted ? "text-muted-foreground" : "text-warn")} title={airedAsOfText(p) ?? undefined}>
                           {progressText(p)}
                         </span>
                       </div>
-                      <div className="flex h-1.5 w-full gap-px overflow-hidden rounded-full bg-muted" aria-hidden="true">
-                        <div className={cn("h-full rounded-full", p.counted ? "bg-primary" : "bg-muted-foreground/40")} style={{ width: `${pct.watched}%` }} />
-                        {pct.pending > 0 && <div className="h-full rounded-full bg-primary/40 [background-image:repeating-linear-gradient(45deg,transparent,transparent_2px,var(--background)_2px,var(--background)_4px)]" style={{ width: `${pct.pending}%` }} title="待同步" />}
+                      <div className="flex h-0.5 w-full bg-foreground/15" aria-hidden="true">
+                        <div className={cn("h-full", p.counted ? "bg-tint" : "bg-muted-foreground/40")} style={{ width: `${pct.watched}%` }} />
+                        {pct.pending > 0 && <div className="h-full bg-tint/45" style={{ width: `${pct.pending}%` }} title="待同步" />}
                       </div>
                     </li>
                   );
@@ -221,11 +204,11 @@ export function StatsBoard({ view, locked, onPlay }: { view: StatsView; locked: 
           </CardContent>
         </Card>
 
-        <div className="flex flex-col gap-4">
-          <Card size="sm">
+        <div className="flex flex-col gap-12">
+          <Card>
             <CardHeader>
               <CardTitle>停滯中</CardTitle>
-              <CardDescription>在看、但超過 14 天沒動的作品：續追，或移到別的書架</CardDescription>
+              <CardDescription>超過 14 天沒看</CardDescription>
             </CardHeader>
             <CardContent>
               {d.stalled.length === 0 ? (
@@ -234,7 +217,7 @@ export function StatsBoard({ view, locked, onPlay }: { view: StatsView; locked: 
                 <ul className="flex flex-col divide-y text-sm">
                   {d.stalled.map((s) => (
                     <li key={s.work_id} className="flex items-center gap-2 py-1.5">
-                      <button type="button" className="min-w-0 flex-1 truncate text-left font-medium hover:underline" onClick={() => go({ page: "work", workId: s.work_id })}>
+                      <button type="button" className="min-w-0 flex-1 truncate text-left font-medium outline-none hover:underline focus-visible:ring-3 focus-visible:ring-ring/50" onClick={() => go({ page: "work", workId: s.work_id })}>
                         {s.title}
                       </button>
                       <span className="text-xs text-muted-foreground">{stalledText(s)}</span>
@@ -245,10 +228,9 @@ export function StatsBoard({ view, locked, onPlay }: { view: StatsView; locked: 
             </CardContent>
           </Card>
 
-          <Card size="sm">
+          <Card>
             <CardHeader>
               <CardTitle>評分分布</CardTitle>
-              <CardDescription>這段時間在 Trakt 給的季評分和電影評分</CardDescription>
             </CardHeader>
             <CardContent>
               {d.ratings.enough ? <RatingBars counts={d.ratings.counts} /> : <p className="text-sm text-muted-foreground">資料還不夠{d.ratings.total > 0 ? `（只有 ${d.ratings.total} 筆評分）` : ""}。</p>}
@@ -257,15 +239,17 @@ export function StatsBoard({ view, locked, onPlay }: { view: StatsView; locked: 
         </div>
       </div>
 
-      <Card size="sm">
-        <CardContent className="flex flex-wrap items-center gap-3 text-sm">
-          <span className="text-muted-foreground">口味分析、風格雷達、類型與影人、大眾分數在 MovieHub（網站）上，app 不重算。</span>
+      <Card>
+        <CardContent className="flex flex-wrap items-center gap-x-6 gap-y-3">
+          <span className="text-muted-foreground">口味分析、風格雷達和影人統計在 MovieHub 網站上。</span>
           {view.member ? (
             <Button size="sm" variant="outline" onClick={() => api.statsOpenMoviehub().catch(() => undefined)} title={view.moviehub_url}>
               <ExternalLinkIcon /> 開啟 MovieHub 看完整統計
             </Button>
           ) : (
-            <span className="text-xs text-muted-foreground">網站會員（設定裡存了裝置 token）才有這顆按鈕。</span>
+            <Button size="sm" variant="outline" onClick={() => go({ page: "member" })}>
+              登入網站會員後可開啟
+            </Button>
           )}
         </CardContent>
       </Card>
@@ -273,19 +257,23 @@ export function StatsBoard({ view, locked, onPlay }: { view: StatsView; locked: 
   );
 }
 
-function Stat({ label, sub, tone = "ok" }: { label: string; sub: (string | null)[]; tone?: "ok" | "warn" }) {
-  const lines = sub.filter((s): s is string => !!s);
+/** A large figure; `label` says it in one go for screen readers. */
+function Stat({ label, value, unit, sub }: { label: string; value: number; unit: string; sub: (string | null)[] }) {
   return (
-    <Card size="sm" data-slot="stat">
-      <CardContent className="flex flex-col gap-0.5">
-        <span className={cn("text-lg font-semibold", tone === "warn" && "text-destructive")}>{label}</span>
-        {lines.map((l) => (
-          <span key={l} className="text-xs text-muted-foreground">
-            {l}
-          </span>
+    <div data-slot="stat" className="flex flex-col gap-3">
+      <p>
+        <span className="sr-only">{label}</span>
+        <span aria-hidden="true" className="flex items-baseline gap-2.5">
+          <span className="num text-[clamp(3rem,4.9vw,5.25rem)]">{value.toLocaleString("en-US")}</span>
+          <span>{unit}</span>
+        </span>
+      </p>
+      <p className="flex flex-col text-xs text-foreground/70">
+        {sub.filter((l) => !!l).map((l) => (
+          <span key={l}>{l}</span>
         ))}
-      </CardContent>
-    </Card>
+      </p>
+    </div>
   );
 }
 
@@ -298,26 +286,26 @@ export function Bars({ bars }: { bars: Bar[] }) {
   if (bars.length === 0 || bars.every((b) => b.count === 0)) return <p className="text-sm text-muted-foreground">這段時間沒有觀看紀錄。</p>;
   return (
     <div className="flex flex-col gap-2">
-      <div className="flex h-28 items-end gap-0.5" role="list">
+      <div className="flex h-44 items-end gap-[clamp(0.125rem,0.7vw,0.75rem)]" role="list">
         {bars.map((b, i) => (
           <button
             key={b.start}
             type="button"
             role="listitem"
-            className="group flex h-full flex-1 flex-col items-center justify-end gap-1"
+            className="group flex h-full min-w-0 flex-1 flex-col items-center justify-end gap-2 outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
             title={`${b.label}：${b.count} 集`}
             aria-label={`${b.label}：${b.count} 集`}
             aria-expanded={open === i}
             onClick={() => setOpen(open === i ? null : i)}
           >
-            <span className="text-[10px] leading-none text-muted-foreground opacity-0 group-hover:opacity-100 group-aria-expanded:opacity-100">{b.count || ""}</span>
-            <span className={cn("w-full rounded-t-[4px] bg-primary transition-colors", open === i ? "bg-primary" : "bg-primary/80 group-hover:bg-primary")} style={{ height: `${Math.max(heights[i], b.count ? 4 : 0)}%` }} />
-            <span className={cn("w-full truncate text-center text-[10px] leading-none text-muted-foreground", bars.length > 16 && i % 2 === 1 && "invisible")}>{b.label}</span>
+            <span className="text-xs leading-none text-foreground tabular-nums opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 group-aria-expanded:opacity-100">{b.count || "0"}</span>
+            <span className="flex min-h-0 w-full flex-1 items-end justify-center"><span className={cn("w-full max-w-2 transition-colors", b.count > 0 && "min-h-0.5", open === i ? "bg-tint" : "bg-tint/45 group-hover:bg-tint")} style={{ height: `${Math.max(heights[i], b.count ? 4 : 0)}%` }} /></span>
+            <span className={cn("w-full truncate text-center text-xs leading-none text-muted-foreground", bars.length > 16 && i % 2 === 1 && "invisible")}>{b.label}</span>
           </button>
         ))}
       </div>
       {detail && (
-        <div className="rounded-lg border bg-muted/50 px-3 py-2 text-xs" data-slot="bar-details">
+        <div className="border-t pt-4 text-xs" data-slot="bar-details">
           <p className="font-medium">
             {detail.label}：{detail.count} 集
           </p>
@@ -343,12 +331,12 @@ export function Bars({ bars }: { bars: Bar[] }) {
 export function RatingBars({ counts }: { counts: number[] }) {
   const max = Math.max(1, ...counts);
   return (
-    <div className="flex h-24 items-end gap-1" role="list" aria-label="評分分布">
+    <div className="flex h-36 items-end gap-1" role="list" aria-label="評分分布">
       {counts.map((c, i) => (
         <div key={i} role="listitem" className="flex h-full flex-1 flex-col items-center justify-end gap-1" title={`${i + 1} 分：${c} 筆`}>
-          <span className="text-[10px] leading-none text-muted-foreground">{c || ""}</span>
-          <span className="w-full rounded-t-[4px] bg-primary/80" style={{ height: `${Math.round((c / max) * 100)}%` }} />
-          <span className="text-[10px] leading-none text-muted-foreground">{i + 1}</span>
+          <span className="text-xs leading-none text-muted-foreground">{c || ""}</span>
+          <span className={cn("w-2", c > 0 && "min-h-0.5", c === max ? "bg-tint" : "bg-tint/45")} style={{ height: `${Math.round((c / max) * 100)}%` }} />
+          <span className="text-xs leading-none text-muted-foreground">{i + 1}</span>
         </div>
       ))}
     </div>

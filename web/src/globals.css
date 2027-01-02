@@ -1,5 +1,6 @@
-/* The look of yohaneowo.com: shadcn "base-nova", neutral base color, the same light and dark palettes
-   and radius. Fonts are bundled; nothing loads remotely. */
+/* AniWhale's look: one large picture per screen, hairlines instead of boxes, bold sans titles
+   and figures. The app itself has no colour: selection, progress and focus are the foreground. Red is for
+   live Trakt writes and destructive actions only. Nothing loads remotely. */
 @import "tailwindcss" source("./");
 @import "tw-animate-css";
 @import "./shadcn/variants.css";
@@ -8,9 +9,24 @@
 
 @source "../index.html";
 
-@custom-variant dark (&:is(.dark *));
+/* Pages with a hero ([data-immersive], App.tsx) are dark whatever the theme, and so is what they open. */
+@custom-variant dark (&:is(.dark *, html:has([data-immersive]) *));
 
 @theme inline {
+  --text-xs: 0.8125rem;
+  --text-xs--line-height: 1.5;
+  --text-sm: 0.9375rem;
+  --text-sm--line-height: 1.6;
+  --text-base: 1.0625rem;
+  --text-base--line-height: 1.6;
+  --font-weight-bold: 500;
+  --text-xl: 1.25rem;
+  --text-xl--line-height: 1.3;
+  --text-2xl: 1.75rem;
+  --text-2xl--line-height: 1.15;
+  --color-tint: var(--tint);
+  --color-tint-text: var(--tint-text);
+  --color-warn: var(--warn);
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --font-sans: var(--font-sans);
@@ -40,50 +56,61 @@
 }
 
 :root {
-  --font-sans:
-    "Geist Variable", ui-sans-serif, system-ui, -apple-system, "PingFang TC", "Microsoft JhengHei", "Noto Sans TC",
-    sans-serif;
-  --font-geist-mono: "Geist Mono Variable", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.145 0 0);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.145 0 0);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.145 0 0);
-  --primary: oklch(0.205 0 0);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.97 0 0);
-  --secondary-foreground: oklch(0.205 0 0);
-  --muted: oklch(0.97 0 0);
-  --muted-foreground: oklch(0.556 0 0);
-  --accent: oklch(0.97 0 0);
-  --accent-foreground: oklch(0.205 0 0);
-  --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.922 0 0);
-  --input: oklch(0.922 0 0);
-  --ring: oklch(0.708 0 0);
-  --radius: 0.625rem;
+  /* Latin and digits: bundled Geist. Chinese: Noto Sans, which Windows 11 has as SC with every weight and
+     the Traditional characters too. JhengHei, thinner than Geist and without a medium, is the last resort. */
+  --font-latin: "Geist Variable", "Segoe UI Variable Text", "Segoe UI";
+  --font-sans: var(--font-latin), "PingFang TC", "Noto Sans TC", "Noto Sans SC", "Microsoft JhengHei UI", "Microsoft JhengHei", sans-serif;
+  /* Bangumi's Chinese titles are Simplified; JhengHei lacks many of those glyphs and would mix two faces in a line. */
+  --font-hans: var(--font-latin), "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  --font-ja: var(--font-latin), "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", "Meiryo", sans-serif;
+  --font-geist-mono: "Geist Mono Variable", "Cascadia Mono", Consolas, monospace;
+  --background: #fbfaf8;
+  --foreground: #1a1917;
+  --card: rgb(0 0 0 / 3.5%);
+  --card-foreground: #1a1917;
+  --popover: #ffffff;
+  --popover-foreground: #1a1917;
+  --primary: #1a1917;
+  --primary-foreground: #ffffff;
+  --secondary: rgb(0 0 0 / 7%);
+  --secondary-foreground: #1a1917;
+  --muted: #ebe9e5;
+  --muted-foreground: #66635e;
+  --accent: rgb(0 0 0 / 5%);
+  --accent-foreground: #1a1917;
+  --destructive: #c40014;
+  --border: rgb(0 0 0 / 15%);
+  --input: rgb(0 0 0 / 6%);
+  --ring: #1a1917;
+  --tint: #1a1917;
+  --tint-text: #1a1917;
+  --warn: #8a5200;
+  --radius: 0.75rem;
 }
 
-.dark {
-  --background: oklch(0.145 0 0);
-  --foreground: oklch(0.985 0 0);
-  --card: oklch(0.205 0 0);
-  --card-foreground: oklch(0.985 0 0);
-  --popover: oklch(0.205 0 0);
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: oklch(0.922 0 0);
-  --primary-foreground: oklch(0.205 0 0);
-  --secondary: oklch(0.269 0 0);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.269 0 0);
-  --muted-foreground: oklch(0.708 0 0);
-  --accent: oklch(0.269 0 0);
-  --accent-foreground: oklch(0.985 0 0);
-  --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.556 0 0);
+.dark,
+html:has([data-immersive]) {
+  --background: #0b0b0c;
+  --foreground: #f4f2ee;
+  --card: rgb(255 255 255 / 5%);
+  --card-foreground: #f4f2ee;
+  --popover: #1c1c1e;
+  --popover-foreground: #f4f2ee;
+  --primary: #ffffff;
+  --primary-foreground: #17130c;
+  --secondary: rgb(255 255 255 / 12%);
+  --secondary-foreground: #f4f2ee;
+  --muted: #242426;
+  --muted-foreground: #a8a6a1;
+  --accent: rgb(255 255 255 / 8%);
+  --accent-foreground: #f4f2ee;
+  --destructive: #ff6961;
+  --border: rgb(255 255 255 / 18%);
+  --input: rgb(255 255 255 / 9%);
+  --ring: #f4f2ee;
+  --tint: #f4f2ee;
+  --tint-text: #f4f2ee;
+  --warn: #e5b567;
 }
 
 @layer base {
@@ -95,10 +122,39 @@
   }
   html {
     @apply font-sans;
+    /* App.tsx is as wide as the window, scrollbar or not, so nothing moves between pages */
+    overflow-x: hidden;
+    scrollbar-color: color-mix(in srgb, var(--foreground) 28%, transparent) transparent;
     color-scheme: light;
   }
-  html.dark {
+  html.dark,
+  html:has([data-immersive]) {
     color-scheme: dark;
+  }
+  body {
+    font-size: var(--text-sm);
+    line-height: 1.5;
+  }
+  [lang="zh-Hans"] {
+    font-family: var(--font-hans);
+  }
+  [lang="ja"] {
+    font-family: var(--font-ja);
+  }
+  button:not(:disabled),
+  summary,
+  select:not(:disabled) {
+    cursor: default;
+  }
+  /* lucide outlines its filled triangle, which makes it fat and round */
+  .lucide-play.fill-current {
+    stroke: none;
+  }
+  summary {
+    list-style: none;
+  }
+  summary::-webkit-details-marker {
+    display: none;
   }
 }
 
@@ -136,3 +192,84 @@ html[data-theme-turn] .theme-toggle svg {
   scrollbar-color: var(--border) transparent;
 }
 
+
+/* The page's side margins, also of the bar at the top. */
+.gutter {
+  padding-inline: max(clamp(1.75rem, 4.2vw, 4.5rem), (100vw - 112rem) / 2);
+}
+
+/* The bar lies on the picture, and gets a background once the page moves under it. */
+.app-bar {
+  background: linear-gradient(var(--background) 55%, transparent);
+}
+
+@supports (animation-timeline: scroll()) {
+  .app-bar {
+    background: none;
+  }
+  .app-bar::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 -1rem;
+    z-index: -1;
+    background: linear-gradient(var(--background) 60%, transparent);
+    opacity: 0;
+    animation: app-bar-solid linear both;
+    animation-timeline: scroll();
+    animation-range: 0 5rem;
+  }
+}
+
+@keyframes app-bar-solid {
+  to {
+    opacity: 1;
+  }
+}
+
+/* Large figures, lighter than the titles (700) so that a title stays the first thing read. */
+.num {
+  font-family: var(--font-latin), sans-serif;
+  font-weight: 500;
+  letter-spacing: -0.04em;
+  line-height: 1;
+  font-variant-numeric: lining-nums;
+}
+
+/* Until there is wide art, a portrait cover melts into its own blurred colours. */
+.hero-cover {
+  mask-image: linear-gradient(90deg, transparent 2%, #000 45%);
+}
+
+.hero-cover > div {
+  mask-image: linear-gradient(transparent 4%, #000 24%, #000 55%, transparent 98%);
+}
+
+/* Words that may lie on a bright part of the picture. */
+.on-art {
+  text-shadow:
+    0 0 10px color-mix(in srgb, var(--background) 75%, transparent),
+    0 0 28px var(--background);
+}
+
+/* Works on the shelf: poster, and what is known of it beside. */
+.shelf-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(17rem, 1fr));
+  gap: 3rem 2.25rem;
+}
+
+/* Posters keep one size; more of them fit as the window grows. */
+.poster-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(10.5rem, 1fr));
+  gap: 2rem 1.25rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

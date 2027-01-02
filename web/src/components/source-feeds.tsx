@@ -1,7 +1,8 @@
 import { useState } from "react";
-import { Badge } from "@/components/ui/badge";
+import { Advanced, SettingGroup, SettingRow } from "@/components/setting-row";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Segmented } from "@/components/ui/segmented";
 import type { FeedKind, SourceFeed } from "@/lib/media-types";
 
 const KIND_LABEL: Record<FeedKind, string> = { rss: "RSS", torznab: "Torznab" };
@@ -34,47 +35,40 @@ export function SourceFeeds({
     setKey("");
   };
   return (
-    <div className="flex flex-col gap-2">
-      <p>
-        搜尋來源：<strong>{feeds.length === 0 ? "還沒有加" : `${feeds.length} 個`}</strong>
-      </p>
-      <p className="text-muted-foreground">
-        app 沒有內建任何來源，要搜尋哪些網站由你自己加。種子檔只會從來源自己的網站下載。請只加你有權使用的來源。
-      </p>
-      {feeds.length > 0 && (
-        <ul className="flex flex-col divide-y rounded-lg border">
-          {feeds.map((f) => (
-            <li key={f.id} className="flex flex-wrap items-center gap-2 px-3 py-2">
-              <span className="font-medium">{f.name}</span>
-              <Badge variant="outline">{KIND_LABEL[f.kind]}</Badge>
-              {f.has_key && <Badge variant="secondary">有 API key</Badge>}
-              <span className="min-w-0 flex-1 break-all font-mono text-xs text-muted-foreground">{f.url}</span>
-              <Button size="xs" variant="outline" disabled={locked} aria-label={`移除來源 ${f.name}`} onClick={() => onRemove(f.id)}>
-                移除
-              </Button>
-            </li>
-          ))}
-        </ul>
-      )}
+    <>
+      <SettingGroup title="搜尋來源" note="app 沒有內建任何來源，由你自己加。種子檔只會從來源自己的網站下載。請只加你有權使用的來源。">
+        {feeds.length === 0 && <SettingRow label={<span className="text-muted-foreground">還沒有加</span>} />}
+        {feeds.map((f) => (
+          <SettingRow
+            key={f.id}
+            label={f.name}
+            note={
+              <span className="break-all">
+                {KIND_LABEL[f.kind]}
+                {f.has_key && " · 有 API key"} · {f.url}
+              </span>
+            }
+          >
+            <Button size="sm" variant="destructive" disabled={locked} aria-label={`移除來源 ${f.name}`} onClick={() => onRemove(f.id)}>
+              移除
+            </Button>
+          </SettingRow>
+        ))}
+      </SettingGroup>
+      <Advanced label="加入來源…" open={feeds.length === 0}>
       <form
-        className="flex flex-col gap-2 rounded-lg border p-3"
+        className="flex flex-col gap-4 rounded-2xl bg-card p-5"
         onSubmit={(e) => {
           e.preventDefault();
           void add();
         }}
       >
-        <div className="flex gap-2" role="group" aria-label="來源種類">
-          {(["rss", "torznab"] as const).map((k) => (
-            <Button key={k} type="button" size="sm" variant={kind === k ? "default" : "outline"} aria-pressed={kind === k} disabled={locked} onClick={() => setKind(k)}>
-              {KIND_LABEL[k]}
-            </Button>
-          ))}
-        </div>
-        <label className="flex flex-col gap-1">
+        <Segmented label="來源種類" value={kind} disabled={locked} items={(["rss", "torznab"] as const).map((k) => ({ value: k, label: KIND_LABEL[k] }))} onChange={setKind} />
+        <label className="flex flex-col gap-1.5">
           名稱
           <Input value={name} maxLength={40} onChange={(e) => setName(e.target.value)} />
         </label>
-        <label className="flex flex-col gap-1">
+        <label className="flex flex-col gap-1.5">
           網址
           <Input
             value={url}
@@ -85,12 +79,12 @@ export function SourceFeeds({
         </label>
         <p className="text-xs text-muted-foreground">
           {kind === "rss"
-            ? "填網站的搜尋 RSS，把搜尋文字的位置寫成 {query}。網址要帶 API key 時，把 key 的位置寫成 {apikey}。"
-            : "填 Jackett 或 Prowlarr 給的 Torznab 網址，不要帶 ? 後面的參數。"}
-          網址會存在資料庫並顯示在這裡，帶有私人 key 或 token 的網址不要整串貼上；app 會擋下看起來像 key 的部分，但不一定都認得出來。網址要是 https；這台電腦或家裡區域網路的位址可以用 http。
+            ? "填搜尋 RSS，搜尋文字寫成 {query}，API key 寫成 {apikey}。"
+            : "填 Jackett 或 Prowlarr 的 Torznab 網址，不帶 ? 後面的參數。"}
+          網址會明文保存，不要把私人 key 或 token 貼在裡面。外部網站要用 https。
         </p>
         {needsKey && (
-          <label className="flex flex-col gap-1">
+          <label className="flex flex-col gap-1.5">
             API key（存在 Windows 認證管理員，之後不會再顯示）
             <Input type="password" value={key} autoComplete="off" onChange={(e) => setKey(e.target.value)} />
           </label>
@@ -101,6 +95,7 @@ export function SourceFeeds({
           </Button>
         </div>
       </form>
-    </div>
+      </Advanced>
+    </>
   );
 }

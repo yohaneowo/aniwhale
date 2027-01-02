@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
-import { ExternalLinkIcon, MaximizeIcon, MinimizeIcon, SearchIcon, SquareIcon } from "lucide-react";
+import { MaximizeIcon, MinimizeIcon, SearchIcon, SquareIcon } from "lucide-react";
 import { NowPlayingBar } from "@/components/now-playing";
 import { SourcesPanel } from "@/components/sources-panel";
-import { Badge } from "@/components/ui/badge";
+import { PageHeader } from "@/components/page";
 import { Button } from "@/components/ui/button";
 import { VideoArea } from "@/components/video-area";
 import { api, errorText } from "@/lib/api";
@@ -46,40 +46,40 @@ export function PlayingPage({
   const sending = useSending();
   if (!now) {
     return (
-      <div className="flex flex-col gap-3">
-        <h1 className="text-xl font-semibold">正在播放</h1>
-        <p className="text-sm text-muted-foreground">
-          沒有正在播放的影片。到「書架」的作品頁、「本機影片」或「快取」按播放，影片會在這裡播（mpv 嵌在 app 視窗內，控制列是 mpv 自己的）。
-        </p>
+      <div className="flex flex-col items-start gap-5">
+        <PageHeader title="正在播放" />
+        <p className="text-muted-foreground">沒有正在播放的影片。</p>
+        <Button onClick={() => go({ page: "home" })}>去首頁選一集</Button>
       </div>
     );
   }
   return (
-    <div className="flex flex-col gap-3">
-      <div className="mx-auto w-full max-w-[calc((100vh-260px)*16/9)]">
-        <VideoArea className="aspect-video w-full rounded-lg" label={`正在播放：${now.title}`} />
-      </div>
-      <div className="flex flex-wrap items-center gap-2 text-sm">
-        <Badge variant="outline">{SOURCE[now.source]}</Badge>
-        <span className="font-medium">{now.title}</span>
-        {now.episode !== null && <Badge variant="secondary">第 {now.episode} 集</Badge>}
-        <span className="text-muted-foreground" data-slot="play-state">
-          {playStateLabel(now, formatTime)}
-        </span>
-        <span className="ml-auto flex flex-wrap items-center gap-1">
+    <div className="mx-auto flex w-full max-w-[calc((100vh-270px)*16/9)] min-w-[min(100%,36rem)] flex-col gap-5">
+      <VideoArea className="aspect-video w-full rounded-lg" label={`正在播放：${now.title}`} />
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
+        <div className="flex min-w-48 flex-1 flex-col gap-0.5">
+          <h1 lang="zh-Hans" className="text-xl font-semibold tracking-tight">
+            {now.title}
+          </h1>
+          <p className="text-muted-foreground tabular-nums">
+            {now.episode !== null && `第 ${now.episode} 集 · `}
+            {SOURCE[now.source]} · <span data-slot="play-state">{playStateLabel(now, formatTime)}</span>
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
           {now.work_id !== null && (
-            <Button size="xs" variant="ghost" onClick={() => go({ page: "work", workId: now.work_id! })}>
-              <ExternalLinkIcon /> 作品頁
+            <Button size="sm" variant="ghost" onClick={() => go({ page: "work", workId: now.work_id! })}>
+              作品頁
             </Button>
           )}
-          <Button size="xs" variant="outline" title={now.fullscreen ? "離開全螢幕（mpv 裡按 Esc 也可以）" : "整個視窗變成影片（mpv 裡按 f 或雙擊也可以）"} onClick={() => api.playerFullscreen(!now.fullscreen).catch((e) => onToast(errorText(e)))}>
+          <Button size="sm" variant="outline" title={now.fullscreen ? "離開全螢幕（播放器裡按 Esc 也可以）" : "全螢幕（播放器裡按 f 或雙擊也可以）"} onClick={() => api.playerFullscreen(!now.fullscreen).catch((e) => onToast(errorText(e)))}>
             {now.fullscreen ? <MinimizeIcon /> : <MaximizeIcon />}
             {now.fullscreen ? "離開全螢幕" : "全螢幕"}
           </Button>
-          <Button size="xs" variant="destructive" title="結束這次播放（會記住看到哪裡）" onClick={() => api.playerStop().catch((e) => onToast(errorText(e)))}>
-            <SquareIcon /> 停止播放
+          <Button size="sm" variant="outline" title="結束這次播放（會記住看到哪裡）" onClick={() => api.playerStop().catch((e) => onToast(errorText(e)))}>
+            <SquareIcon className="fill-current" /> 停止播放
           </Button>
-        </span>
+        </div>
       </div>
       <NowPlayingBar
         now={now}
@@ -136,13 +136,13 @@ function EpisodeSources({
   };
   const shown = shownFor(sources, workId, episode);
   return (
-    <div className="flex flex-col gap-2">
-      <Button size="xs" variant="ghost" className="w-fit" onClick={toggle}>
+    <div className={open ? "flex flex-col gap-4 rounded-2xl bg-card p-5" : "flex flex-col"}>
+      <Button size="sm" variant="outline" className="w-fit" aria-expanded={open} onClick={toggle}>
         <SearchIcon /> {open ? "收起來源" : `找第 ${episode} 集的來源`}
       </Button>
       {open &&
         (shown === null ? (
-          <p className="text-xs text-muted-foreground">{msg ?? "搜尋你加的來源中…"}</p>
+          <p className="text-muted-foreground">{msg ?? "搜尋你加的來源中…"}</p>
         ) : (
           <SourcesPanel
             list={shown.list}

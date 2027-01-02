@@ -14,10 +14,10 @@ export function UpdatePromptBody({ s, busy, msg }: { s: UpdateStatus; busy: bool
       <p>
         新版本 <strong>{a.version}</strong>（目前 {s.current}）
       </p>
-      {a.notes && <div className="max-h-56 overflow-y-auto rounded-lg border px-3 py-2 whitespace-pre-wrap">{a.notes}</div>}
+      {a.notes && <div className="max-h-56 overflow-y-auto rounded-xl bg-secondary px-4 py-3 whitespace-pre-wrap">{a.notes}</div>}
       <p className="text-muted-foreground">{busy ? "正在下載並安裝更新，app 馬上會關閉…" : promptNote(s)}</p>
       {(msg ?? s.waiting) && (
-        <p role="alert" className="rounded-lg border border-destructive px-3 py-2">
+        <p role="alert" className="rounded-xl bg-destructive/12 px-4 py-3 text-destructive">
           {msg ?? s.waiting}
         </p>
       )}
@@ -67,7 +67,7 @@ function OfferDialog({ s, postpone }: { s: UpdateStatus; postpone: () => void })
       <DialogContent showCloseButton={false}>
         <DialogHeader>
           <DialogTitle>有新版本</DialogTitle>
-          <DialogDescription>anime-desktop 有新版本可以更新。</DialogDescription>
+          <DialogDescription>鯨番有新版本可以更新。</DialogDescription>
         </DialogHeader>
         <UpdatePromptBody s={s} busy={busy} msg={msg} />
         <DialogFooter>

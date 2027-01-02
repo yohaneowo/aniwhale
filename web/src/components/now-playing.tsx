@@ -32,17 +32,17 @@ export function NowPlayingBar({
   const adjustable = now.danmaku === "matched" && now.media_key !== null;
   const step = (d: number) => onOffset(Math.round((now.offset + d) * 10) / 10);
   return (
-    <div className="flex w-full flex-wrap items-center gap-2 text-sm" role="region" aria-label="彈幕控制">
+    <div className="flex w-full flex-wrap items-center gap-x-3 gap-y-2 rounded-2xl bg-card px-5 py-3" role="region" aria-label="彈幕控制">
       <span className="text-muted-foreground">{nowPlayingDanmaku(now)}</span>
       {now.media_key !== null && RECHECKABLE.includes(now.danmaku) && <DanmakuRecheckButton mediaKey={now.media_key} locked={locked} onRecheck={onRecheck} />}
       {adjustable && (
-        <span className="ml-auto flex flex-wrap items-center gap-1">
+        <span className="ml-auto flex flex-wrap items-center gap-2">
           時間偏移
-          <Button size="xs" variant="outline" disabled={locked} aria-label="彈幕提早 0.5 秒" onClick={() => step(-0.5)}>
+          <Button size="icon-xs" variant="outline" disabled={locked} aria-label="彈幕提早 0.5 秒" onClick={() => step(-0.5)}>
             <MinusIcon />
           </Button>
           <Input
-            className="h-7 w-20"
+            className="h-7 w-16 text-center tabular-nums"
             inputMode="decimal"
             aria-label="彈幕時間偏移（秒）"
             value={text}
@@ -55,7 +55,7 @@ export function NowPlayingBar({
               }
             }}
           />
-          <Button size="xs" variant="outline" disabled={locked} aria-label="彈幕延後 0.5 秒" onClick={() => step(0.5)}>
+          <Button size="icon-xs" variant="outline" disabled={locked} aria-label="彈幕延後 0.5 秒" onClick={() => step(0.5)}>
             <PlusIcon />
           </Button>
           <span className="w-16 text-xs text-muted-foreground">{offsetLabel(now.offset)}</span>

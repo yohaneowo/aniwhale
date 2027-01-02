@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Advanced, SettingField, SettingGroup, SettingRow } from "@/components/setting-row";
 import { Input } from "@/components/ui/input";
 import type { Settings, TraktStatus } from "@/lib/types";
 
@@ -41,74 +41,55 @@ export function TraktCard({ settings: s, status, locked, loggingIn, onLogin, onC
   const waiting = loggingIn || status?.login_pending === true;
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Trakt</CardTitle>
-        <CardDescription>
-          按「登入 Trakt」，在瀏覽器的 trakt.tv 頁面按允許就好，不用填任何東西（PKCE，跟 bangumi2trakt 一樣）。token 只存在 Windows
-          認證管理員，不會寫進任何檔案。
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="flex flex-col gap-3 text-sm">
-        <div className="flex flex-wrap items-center gap-2">
+    <>
+      <SettingGroup title="Trakt 帳號" note="透過瀏覽器登入，登入資料只存在 Windows 認證管理員。">
+        <SettingRow
+          label={status?.logged_in ? `已登入${status.username ? `：${status.username}` : ""}` : "還沒登入"}
+          tone={status?.error ? "danger" : undefined}
+          note={status?.error ?? (own ? "用你自己的 Client ID" : "用內建的 Client ID")}
+        >
           {waiting ? (
             <>
-              <Button variant="outline" onClick={onReopen}>
+              <Button variant="outline" size="sm" onClick={onReopen}>
                 重新打開授權頁
               </Button>
-              <Button variant="destructive" onClick={onCancelLogin}>
+              <Button variant="destructive" size="sm" onClick={onCancelLogin}>
                 取消登入
               </Button>
             </>
           ) : status?.logged_in ? (
-            <Button variant="outline" disabled={locked} onClick={onLogout}>
+            <Button variant="outline" size="sm" disabled={locked} onClick={onLogout}>
               登出
             </Button>
           ) : (
-            <Button disabled={locked} onClick={onLogin}>
+            <Button size="sm" disabled={locked} onClick={onLogin}>
               登入 Trakt（會打開瀏覽器）
             </Button>
           )}
-        </div>
+        </SettingRow>
         {waiting && (
-          <p role="status">
-            等待你在瀏覽器按允許…不小心關掉了就按「重新打開授權頁」；不想登入了按「取消登入」，可以馬上重新登入。
+          <p role="status" className="py-3.5 text-muted-foreground">
+            等待你在瀏覽器按允許…不小心關掉了就按「重新打開授權頁」。
           </p>
         )}
-        <p className="text-muted-foreground">
-          {status?.logged_in ? `已登入${status.username ? `：${status.username}` : ""}` : "還沒登入"}
-          {status?.error && `（${status.error}）`}
-          {" · "}
-          {own ? "用你自己的 Client ID" : "用內建的 Client ID"}
-        </p>
+      </SettingGroup>
 
-        <details open={customised} className="rounded-lg border px-3 py-2">
-          <summary className="cursor-pointer text-muted-foreground">進階：改用自己的 Trakt app</summary>
-          <div className="mt-3 flex flex-col gap-3">
-            <p className="text-muted-foreground">
-              留空就用內建的。換 Client ID 會登出（token 屬於發它的 app）；Redirect URI 要和你那個 Trakt app 設定的一樣。不用也不要填 client secret。
-            </p>
-            <label className="flex flex-col gap-1">
-              Client ID
-              <Input value={clientId} onChange={(e) => setClientId(e.target.value)} placeholder="留空＝用內建的 Client ID" />
-            </label>
-            <label className="flex flex-col gap-1">
-              Redirect URI
-              <Input value={redirect} onChange={(e) => setRedirect(e.target.value)} placeholder={`留空＝${s.trakt_default_redirect_uri}`} />
-            </label>
-            <div className="flex flex-wrap gap-2">
-              <Button variant="outline" disabled={locked} onClick={() => onSave(clientId, redirect)}>
-                儲存
+      <Advanced label="進階：改用自己的 Trakt app" open={customised}>
+        <SettingGroup title="自己的 Trakt app" note="換 Client ID 會登出。Redirect URI 要和那個 Trakt app 的設定一樣；不要填 client secret。">
+          <SettingField label="Client ID">{(id) => <Input id={id} value={clientId} onChange={(e) => setClientId(e.target.value)} placeholder="留空＝用內建的 Client ID" />}</SettingField>
+          <SettingField label="Redirect URI">{(id) => <Input id={id} value={redirect} onChange={(e) => setRedirect(e.target.value)} placeholder={`留空＝${s.trakt_default_redirect_uri}`} />}</SettingField>
+          <div className="flex flex-wrap justify-end gap-2 py-3.5">
+            {customised && (
+              <Button variant="ghost" size="sm" disabled={locked} onClick={() => onSave("", "")}>
+                改回內建
               </Button>
-              {customised && (
-                <Button variant="outline" disabled={locked} onClick={() => onSave("", "")}>
-                  改回內建
-                </Button>
-              )}
-            </div>
+            )}
+            <Button variant="outline" size="sm" disabled={locked} onClick={() => onSave(clientId, redirect)}>
+              儲存
+            </Button>
           </div>
-        </details>
-      </CardContent>
-    </Card>
+        </SettingGroup>
+      </Advanced>
+    </>
   );
 }

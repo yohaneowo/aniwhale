@@ -39,7 +39,7 @@ export function PlanCard({
       <CardHeader>
         <CardTitle className="flex flex-wrap items-center gap-2">
           {work_name}
-          <Badge variant={pending ? "default" : "secondary"}>{PLAN_STATUS[plan.status]}</Badge>
+          <Badge variant="secondary">{PLAN_STATUS[plan.status]}</Badge>
         </CardTitle>
         <CardDescription>
           寫到 Trakt：{plan.target.title}（{plan.target.kind === "movie" ? "電影" : "劇集"} #{plan.target.trakt_id}）· 差異 #{plan.id} ·{" "}
@@ -56,7 +56,7 @@ export function PlanCard({
           ))}
         </ul>
         {!!plan.manual?.length && (
-          <ul className="flex flex-col gap-1 rounded-lg border border-dashed px-3 py-2" aria-label="需要你到 Trakt 網站自己設定">
+          <ul className="flex flex-col gap-1 rounded-xl bg-secondary px-4 py-3" aria-label="需要你到 Trakt 網站自己設定">
             {plan.manual.map((m, i) => (
               <li key={i}>☐ {m}</li>
             ))}
@@ -84,7 +84,7 @@ export function PlanCard({
           實際會送出的請求（{bodies.length}）
         </button>
         {showBodies && (
-          <pre className="thin-scroll max-h-64 overflow-auto rounded-lg bg-muted p-3 font-mono text-xs">
+          <pre className="thin-scroll max-h-64 overflow-auto rounded-xl bg-secondary p-4 font-mono text-xs">
             {bodies.map((b) => `POST ${b.path}\n${JSON.stringify(b.body, null, 2)}`).join("\n\n")}
           </pre>
         )}

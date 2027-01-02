@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { DicesIcon, RefreshCwIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { NativeSelect } from "@/components/ui/select";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { DECADES, GENRES } from "@/lib/member";
 import type { DrawFilters, PickCard, PickItem, PicksView, Quota } from "@/lib/member-types";
@@ -50,8 +51,8 @@ const ACTION: Record<string, string> = {
 
 function PickRow({ p }: { p: PickItem }) {
   return (
-    <li className="flex gap-3 rounded-lg border p-2 text-sm">
-      <div className="h-16 w-11 shrink-0 overflow-hidden rounded bg-muted">{p.poster && <img src={p.poster} alt="" loading="lazy" className="size-full object-cover" />}</div>
+    <li className="flex gap-3 rounded-2xl bg-card p-3 text-sm">
+      <div className="h-16 w-11 shrink-0 overflow-hidden rounded-lg bg-muted">{p.poster && <img src={p.poster} alt="" loading="lazy" className="size-full object-cover" />}</div>
       <div className="flex min-w-0 flex-col gap-0.5">
         <span className="truncate font-medium">
           {p.url ? (
@@ -94,14 +95,14 @@ export function MemberPicks({ view, quota, card, error, busy, sending, onDraw, o
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center gap-2">
-        <h2 className="text-lg font-semibold">推薦</h2>
-        <span className="text-xs text-muted-foreground">網站的 /anime recommend：額度和 owo 獎勵跟網站、Discord 共用，一天一次</span>
+        <h2 className="text-xl font-semibold">推薦</h2>
+        <span className="text-xs text-muted-foreground">額度和 owo 獎勵跟網站、Discord 共用</span>
         <Button variant="outline" size="sm" className="ml-auto" disabled={busy} onClick={onRefresh}>
           <RefreshCwIcon /> 重新整理
         </Button>
       </div>
       {error && (
-        <p role="alert" className="rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive">
+        <p role="alert" className="rounded-2xl bg-destructive/12 px-4 py-3 text-sm text-destructive">
           {error}
         </p>
       )}
@@ -112,7 +113,7 @@ export function MemberPicks({ view, quota, card, error, busy, sending, onDraw, o
         </p>
       )}
       {exhausted && (
-        <p role="status" className="rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive">
+        <p role="status" className="rounded-2xl bg-destructive/12 px-4 py-3 text-sm text-destructive">
           今天的額度用完了（網站、Discord 和 app 共用），明天台北時間 0 點之後再抽。
         </p>
       )}
@@ -127,43 +128,43 @@ export function MemberPicks({ view, quota, card, error, busy, sending, onDraw, o
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
             <label className="flex flex-col gap-1">
               類型
-              <select className="h-8 rounded-lg border bg-background px-2" value={genre} onChange={(e) => setGenre(e.target.value)}>
+              <NativeSelect value={genre} onChange={(e) => setGenre(e.target.value)}>
                 <option value="">不限</option>
                 {GENRES.map((g) => (
                   <option key={g} value={g}>
                     {g}
                   </option>
                 ))}
-              </select>
+              </NativeSelect>
             </label>
             <label className="flex flex-col gap-1">
               年代
-              <select className="h-8 rounded-lg border bg-background px-2" value={decade} onChange={(e) => setDecade(e.target.value)}>
+              <NativeSelect value={decade} onChange={(e) => setDecade(e.target.value)}>
                 <option value="">不限</option>
                 {DECADES.map((d) => (
                   <option key={d} value={d}>
                     {d} 年代
                   </option>
                 ))}
-              </select>
+              </NativeSelect>
             </label>
             <label className="flex flex-col gap-1">
               形式
-              <select className="h-8 rounded-lg border bg-background px-2" value={format} onChange={(e) => setFormat(e.target.value)}>
+              <NativeSelect value={format} onChange={(e) => setFormat(e.target.value)}>
                 <option value="">不限</option>
                 <option value="TV">TV</option>
                 <option value="MOVIE">電影</option>
                 <option value="ONA">ONA</option>
-              </select>
+              </NativeSelect>
             </label>
             <label className="flex flex-col gap-1">
               長度
-              <select className="h-8 rounded-lg border bg-background px-2" value={length} onChange={(e) => setLength(e.target.value)}>
+              <NativeSelect value={length} onChange={(e) => setLength(e.target.value)}>
                 <option value="">不限</option>
                 <option value="short">短（≤13 集）</option>
                 <option value="cour2">兩季（14–26 集）</option>
                 <option value="long">長（&gt;26 集）</option>
-              </select>
+              </NativeSelect>
             </label>
             <label className="flex items-end gap-2 pb-1">
               <input type="checkbox" checked={airing} onChange={(e) => setAiring(e.target.checked)} /> 只要本季新番
@@ -180,8 +181,8 @@ export function MemberPicks({ view, quota, card, error, busy, sending, onDraw, o
             )}
           </div>
           {card && (
-            <div className="flex gap-4 rounded-lg border p-3">
-              <div className="h-40 w-28 shrink-0 overflow-hidden rounded bg-muted">{card.cover && <img src={card.cover} alt="" className="size-full object-cover" />}</div>
+            <div className="flex gap-4 rounded-xl bg-secondary p-4">
+              <div className="h-40 w-28 shrink-0 overflow-hidden rounded-lg bg-muted">{card.cover && <img src={card.cover} alt="" className="size-full object-cover" />}</div>
               <div className="flex min-w-0 flex-col gap-1">
                 <span className="text-base font-semibold">{card.title}</span>
                 {card.title_native && card.title_native !== card.title && <span className="text-muted-foreground">{card.title_native}</span>}
@@ -215,7 +216,7 @@ export function MemberPicks({ view, quota, card, error, busy, sending, onDraw, o
       </Card>
       {view && view.today_picks.length > 0 && (
         <section className="flex flex-col gap-2">
-          <h3 className="font-medium">今天抽到的</h3>
+          <h3 className="text-base font-semibold">今天抽到的</h3>
           <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             {view.today_picks.map((p) => (
               <PickRow key={p.pick_id} p={p} />
@@ -225,7 +226,7 @@ export function MemberPicks({ view, quota, card, error, busy, sending, onDraw, o
       )}
       {view && view.recent.length > 0 && (
         <section className="flex flex-col gap-2">
-          <h3 className="font-medium">最近 30 天</h3>
+          <h3 className="text-base font-semibold">最近 30 天</h3>
           <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             {view.recent.map((p) => (
               <PickRow key={`r-${p.pick_id}`} p={p} />

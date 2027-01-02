@@ -52,9 +52,9 @@ export function MemberCalendarView({ cal, error, busy, onLoad, onShift }: Props)
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center gap-2">
-        <h2 className="text-lg font-semibold">追番日曆</h2>
+        <h2 className="text-xl font-semibold">追番日曆</h2>
         <span className="text-xs text-muted-foreground">
-          你在網站綁的 Trakt 帳號接下來要播的集數（來源 Trakt，動畫以 AniList 校正播出時間；唯讀，一小時內快取）
+          你的 Trakt 帳號接下來要播的集數
           {cal && ` · ${new Date(cal.fetched_at).toLocaleString()}`}
         </span>
         <span className="ml-auto flex items-center gap-1">
@@ -80,13 +80,13 @@ export function MemberCalendarView({ cal, error, busy, onLoad, onShift }: Props)
       {cal && days.length === 0 && <p className="text-sm text-muted-foreground">這幾天沒有要播的集數。</p>}
       {days.map((d) => (
         <section key={d.day} className="flex flex-col gap-2">
-          <h3 className="font-medium">
+          <h3 className="text-base font-semibold">
             {dayLabel(d.day)} <span className="text-xs text-muted-foreground">{d.items.length} 集</span>
           </h3>
           <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
             {d.items.map((it, i) => (
-              <li key={`${it.airs_at}-${it.show_title}-${i}`} className="flex gap-3 rounded-lg border p-2 text-sm">
-                <div className="h-20 w-14 shrink-0 overflow-hidden rounded bg-muted">
+              <li key={`${it.airs_at}-${it.show_title}-${i}`} className="flex gap-3 rounded-2xl bg-card p-3">
+                <div className="h-20 w-15 shrink-0 overflow-hidden rounded-lg bg-muted">
                   {it.poster && <img src={it.poster} alt="" loading="lazy" className="size-full object-cover" />}
                 </div>
                 <div className="flex min-w-0 flex-col gap-0.5">

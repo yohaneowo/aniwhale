@@ -2,7 +2,7 @@ import { renderToString } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { NavProvider } from "@/lib/nav";
 import type { Dashboard, StatsView } from "@/lib/stats-types";
-import { Bars, StatsBoard } from "@/pages/stats";
+import { Bars, RatingBars, StatsBoard } from "@/pages/stats";
 
 const dashboard = (over: Partial<Dashboard> = {}): Dashboard => ({
   range: "season",
@@ -23,6 +23,7 @@ const dashboard = (over: Partial<Dashboard> = {}): Dashboard => ({
     { start: "2026-10-01", label: "10/1", count: 2, items: ["作品A 第 1 集", "作品A 第 2 集"] },
     { start: "2026-10-08", label: "10/8", count: 0, items: [] },
   ],
+  days: [],
   progress: [
     { work_id: 1, title: "作品A", watched: 6, total: 12, aired: 8, behind: 2, pending: 1, unlisted: 0, counted: true, last_at: null, aired_as_of: "2026-11-20T06:05:00Z" },
     { work_id: 2, title: "作品B", watched: 8, total: 12, aired: 8, behind: 0, pending: 0, unlisted: 2, counted: true, last_at: null, aired_as_of: null },
@@ -36,12 +37,12 @@ const dashboard = (over: Partial<Dashboard> = {}): Dashboard => ({
 const render = (view: StatsView) =>
   renderToString(
     <NavProvider>
-      <StatsBoard view={view} locked={false} onPlay={() => undefined} />
+      <StatsBoard view={view} />
     </NavProvider>,
   ).replaceAll("<!-- -->", "");
 
 describe("StatsBoard (phase 3b)", () => {
-  it("shows the four cards, the resume card, the bars, progress, stalled, ratings and the member button", () => {
+  it("shows the four cards, the bars, progress, stalled, ratings and the member button", () => {
     const html = render({ dashboard: dashboard(), member: true, moviehub_url: "https://yohaneowo.com/moviehub" });
     expect(html).toContain("看了 42 集");
     expect(html).toContain("比上季 +8");
@@ -51,8 +52,8 @@ describe("StatsBoard (phase 3b)", () => {
     expect(html).toContain("追完 3 部");
     expect(html).toContain("比上季 −1");
     expect(html).toContain("還有 3 集待同步，2 部待對照");
-    expect(html).toContain("繼續播放");
-    expect(html).toContain("作品A 第 7 集 停在 12:30 / 23:40");
+    // resuming is on the home page only
+    expect(html).not.toContain("繼續播放");
     expect(html).toContain("每週集數");
     expect(html).toContain("10/1：2 集");
     expect(html).toContain("6/12 · 落後 2 集 · 還有 1 集待同步");
@@ -63,7 +64,6 @@ describe("StatsBoard (phase 3b)", () => {
     expect(html).toContain("評分分布");
     expect(html).toContain("8 分：6 筆");
     expect(html).toContain("開啟 MovieHub 看完整統計");
-    expect(html).toContain("時數這一版不顯示");
   });
 
   it("without a member token the button is not there; too few ratings say so; no plays, no bars", () => {
@@ -89,5 +89,9 @@ describe("StatsBoard (phase 3b)", () => {
     expect(html).toContain('aria-label="10/1：2 集"');
     expect(html).toContain('aria-label="10/8：0 集"');
     expect(renderToString(<Bars bars={[{ start: "x", label: "x", count: 0, items: [] }]} />)).toContain("這段時間沒有觀看紀錄");
+    // nothing watched draws nothing
+    const bar = (label: string, count: number) => ({ start: label, label, count, items: [] });
+    expect(renderToString(<Bars bars={[bar("a", 2), bar("b", 0), bar("c", 1)]} />).match(/min-h-0\.5/g)).toHaveLength(2);
+    expect(renderToString(<RatingBars counts={[0, 0, 0, 0, 0, 1, 3, 2, 0, 0]} />).match(/min-h-0\.5/g)).toHaveLength(3);
   });
 });

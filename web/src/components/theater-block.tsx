@@ -3,6 +3,7 @@ import { ExternalLinkIcon, PlayIcon, SearchIcon } from "lucide-react";
 import { TheaterReminder } from "@/components/theater-reminder";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { NativeSelect } from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
 import { errorText } from "@/lib/api";
 import { formatBytes } from "@/lib/media";
@@ -68,9 +69,9 @@ export function TheaterBlockView(p: ViewProps) {
   const mapping = p.loaded?.mapping ?? null;
   const target = detail && mapping ? targetOf(detail, mapping, p.episode, p.rule) : null;
   return (
-    <div className="flex flex-col gap-2 rounded-lg border border-primary/30 p-3 text-sm" data-theater-block="">
+    <div className="flex flex-col gap-3 rounded-xl bg-secondary p-4" data-theater-block="">
       <div className="flex flex-wrap items-center gap-2">
-        <span className="font-medium">放映廳</span>
+        <h3 className="font-semibold">放映廳</h3>
         {detail && <Badge variant="outline">{detail.shape === "series" ? detail.seriesName : detail.item.name}</Badge>}
         {mapping?.itemId && !p.searching && (
           <>
@@ -84,7 +85,7 @@ export function TheaterBlockView(p: ViewProps) {
         )}
       </div>
       {gate && (
-        <p className="text-xs text-amber-600 dark:text-amber-400">
+        <p className="text-xs text-warn">
           {gate}{" "}
           <Button size="xs" variant="link" onClick={() => p.onOpenSite("", null)}>
             到網站處理 <ExternalLinkIcon />
@@ -132,7 +133,7 @@ function SearchBox({ busy, hits, onSearch, onPick }: { busy: boolean; hits: Sear
           if (q.trim()) onSearch(q.trim());
         }}
       >
-        <Input value={q} placeholder="片名" onChange={(e) => setQ(e.target.value)} className="h-7" />
+        <Input value={q} placeholder="片名" onChange={(e) => setQ(e.target.value)} className="max-w-md" />
         <Button size="sm" type="submit" variant="outline" disabled={busy || !q.trim()}>
           <SearchIcon /> 搜尋
         </Button>
@@ -161,14 +162,14 @@ function EpisodePicker({ detail, busy, picked, onPick }: { detail: TheaterDetail
   return (
     <label className="flex flex-wrap items-center gap-2 text-xs">
       {BLOCK_TEXT.pick}
-      <select className="h-7 max-w-full rounded-lg border bg-background px-2" disabled={busy} value={picked ?? ""} onChange={(e) => onPick(e.target.value || null)}>
+      <NativeSelect disabled={busy} value={picked ?? ""} onChange={(e) => onPick(e.target.value || null)}>
         <option value="">（照季對照）</option>
         {allItems(detail).map((i) => (
           <option key={i.id} value={i.id}>
             {itemLabel(i)}
           </option>
         ))}
-      </select>
+      </NativeSelect>
     </label>
   );
 }
@@ -209,13 +210,13 @@ function ItemCard({
       {item.sources.length > 1 ? (
         <label className="flex flex-wrap items-center gap-2 text-xs">
           版本
-          <select className="h-7 rounded-lg border bg-background px-2" disabled={busy} value={source?.id ?? ""} onChange={(e) => onSource(e.target.value)}>
+          <NativeSelect disabled={busy} value={source?.id ?? ""} onChange={(e) => onSource(e.target.value)}>
             {item.sources.map((s) => (
               <option key={s.id} value={s.id}>
                 {s.label || s.container} · {formatBytes(s.size)}
               </option>
             ))}
-          </select>
+          </NativeSelect>
         </label>
       ) : (
         source && (
@@ -235,8 +236,8 @@ function ItemCard({
       {state.kind === "playable" && (
         <div className="flex flex-col gap-1">
           <div>
-            <Button size="xs" disabled={busy || source === null} onClick={() => source && onPlay(item, source.id)}>
-              <PlayIcon /> {BLOCK_TEXT.play}
+            <Button size="sm" disabled={busy || source === null} onClick={() => source && onPlay(item, source.id)}>
+              <PlayIcon className="fill-current" /> {BLOCK_TEXT.play}
             </Button>
           </div>
           {state.charge &&
@@ -250,8 +251,8 @@ function ItemCard({
       {state.kind === "blocked" && (
         <div className="flex flex-col gap-1" data-theater-blocked="">
           <div>
-            <Button size="xs" disabled={busy || source === null} onClick={() => source && onPlay(item, source.id)}>
-              <PlayIcon /> {BLOCK_TEXT.play}
+            <Button size="sm" disabled={busy || source === null} onClick={() => source && onPlay(item, source.id)}>
+              <PlayIcon className="fill-current" /> {BLOCK_TEXT.play}
             </Button>
           </div>
           <span className="text-xs text-destructive">{BLOCK_TEXT.blocked}</span>

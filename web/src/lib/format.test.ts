@@ -68,6 +68,7 @@ describe("groupShelf", () => {
     mapping_status: null,
     files: 0,
     watched: 0,
+    rating: null,
     pending_plan: false,
   });
   it("puts every work in exactly one shelf", () => {

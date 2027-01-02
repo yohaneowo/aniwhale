@@ -20,7 +20,17 @@ pub fn snapshot(history: Vec<HistoryItem>) -> Snapshot {
 }
 
 pub fn work(id: i64, title: &str, shelf: Option<Shelf>, eps: Option<u32>, mapping: Option<Mapped>) -> ShelfWork {
-    ShelfWork { id, title: title.into(), shelf, eps, mapping_status: mapping.as_ref().map(|_| MapStatus::Manual), mapping, local_watched: BTreeSet::new(), last_local_at: None }
+    ShelfWork {
+        id,
+        title: title.into(),
+        shelf,
+        eps,
+        mapping_status: mapping.as_ref().map(|_| MapStatus::Manual),
+        mapping,
+        local_watched: BTreeSet::new(),
+        local_at: Default::default(),
+        last_local_at: None,
+    }
 }
 
 pub fn build(range: Range, s: &Snapshot, works: &[ShelfWork]) -> Dashboard {
